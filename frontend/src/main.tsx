@@ -1,111 +1,37 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError } from './api';
-import { DynamicDetail } from './DynamicDetail';
-import { M1Evidence, m1States, m1Source } from './M1Evidence';
-import { M2Evidence, m2States } from './M2Evidence';
 import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './ModelConfigPanel';
 import { PreviewModal } from './PreviewModal';
-import { Versions, formatBatchTime, formatFullTime, type Version } from './Versions';
+import { Versions, type Version } from './Versions';
+import {
+  classifyJob,
+  fileExt,
+  MAX_FILE_BYTES,
+  Workbench,
+  type Batch,
+  type BatchRef,
+  type DeleteTarget,
+  type DisplayTaskFile,
+  type Progress,
+  type StatusBucket,
+  type Task,
+  type TaskFile,
+} from './Workbench';
 import './style.css';
 
 type User = { id: number; login: string };
 type Project = { id: number; name: string; role: string };
-type BatchRef = { id: number; created_at: string };
-type Progress = { task_id: number; state: string; stage_state: string; error_text: string | null };
-type Product = Progress & { part_number: string; version: string | null; version_id?: number | null };
-type TaskFile = Progress & {
-  id: number;
-  filename: string;
-  sha256: string;
-  workflow: string | null;
-  source_kind: string | null;
-  part_number: string | null;
-  provider_name?: string | null;
-  model_name?: string | null;
-  version_id: number | null;
-  version: string | null;
-  products: Product[];
-};
-type Batch = { id: number; created_at?: string | null; files: TaskFile[] };
-type DisplayTaskFile = TaskFile & { batch_id: number; batch_created_at: string | null };
-type Task = {
-  id: number;
-  sha256: string;
-  state: string;
-  workflow: string | null;
-  part_number: string | null;
-  attempts: number;
-  checkpoint: { page_count: number; pages: { number: number; rotation: number; text: string }[] } | null;
-};
 type Receipt = { task_id: number; reused: boolean; message: string };
 type WorkspaceTab = 'workbench' | 'versions' | 'model';
-type StatusBucket = 'all' | 'active' | 'published' | 'confirm' | 'failed';
-type DeleteTarget = {
-  task_id: number;
-  label: string;
-  part_number: string | null;
-  has_version: boolean;
-  stage_state: string;
-};
 
-const states: Record<string, string> = {
-  queued: '等待队列',
-  processing: '正在预处理',
-  modeling: 'AI 读图建模中',
-  failed: '转化失败',
-  version_deleted: '成品已删除',
-  ...m1States,
-  ...m2States,
-};
-
-const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const ALLOWED_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
 const ALLOWED_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 const ACTIVE_BATCH_POLL_LIMIT = 8;
 
-function fileExt(name: string): string {
-  const idx = name.lastIndexOf('.');
-  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : '';
-}
-
 function isSupportedDrawing(file: File): boolean {
   const ext = fileExt(file.name);
   return ALLOWED_EXTS.has(ext) || ALLOWED_MIMES.has(file.type);
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-}
-
-function classifyJob(job: Progress): 'published' | 'failed' | 'confirm' | 'active' {
-  if (job.state === 'published' || job.state === 'basis_frozen' || job.state === 'version_deleted') {
-    return 'published';
-  }
-  if (
-    job.state === 'failed' ||
-    job.state === 'rejected' ||
-    job.state === 'geometry_rejected' ||
-    job.stage_state === 'failed'
-  ) {
-    return 'failed';
-  }
-  if (
-    job.state === 'needs_confirmation' ||
-    job.state === 'basis_recheck' ||
-    job.state === 'selection_ready' ||
-    job.state === 'awaiting_read' ||
-    job.state === 'read_pending'
-  ) {
-    return 'confirm';
-  }
-  return 'active';
-}
-
-function isRunningJob(job: Progress): boolean {
-  return classifyJob(job) === 'active' && job.state !== 'partial';
 }
 
 function fileMatchesFilter(file: TaskFile, filter: StatusBucket): boolean {
@@ -242,11 +168,17 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [batchesMap, setBatchesMap] = useState<Record<number, Batch>>({});
   const [progressScope, setProgressScope] = useState<'active' | number>('active');
   const [statusFilter, setStatusFilter] = useState<StatusBucket>('all');
+  const [searchText, setSearchText] = useState('');
+  const [newBatchOpen, setNewBatchOpen] = useState(false);
   const [batchesLoading, setBatchesLoading] = useState(true);
 
   const [detail, setDetail] = useState<Task | null>(null);
+  const [focusConfirmTaskId, setFocusConfirmTaskId] = useState<number | null>(null);
   const [previewVersion, setPreviewVersion] = useState<Version | null>(null);
   const [versionCache, setVersionCache] = useState<Record<number, Version>>({});
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerWidth < 1280,
+  );
 
   const [userHint, setUserHint] = useState('');
   const [selected, setSelected] = useState<File[]>([]);
@@ -265,6 +197,15 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
   const dragDepthRef = useRef(0);
   const fetchingVersionsRef = useRef<Set<number>>(new Set());
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1279px)');
+    const sync = () => setIsNarrowViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   useEffect(() => {
     try {
@@ -353,7 +294,10 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     setBatchesMap({});
     setProgressScope('active');
     setStatusFilter('all');
+    setSearchText('');
+    setNewBatchOpen(false);
     setDetail(null);
+    setFocusConfirmTaskId(null);
     setVersionCache({});
     fetchingVersionsRef.current.clear();
     setSelected([]);
@@ -439,11 +383,14 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     };
   }, [batchesMap, versionCache]);
 
-  // Close detail drawer on ESC (only when PreviewModal and delete dialog are NOT open).
+  // Close detail inspector/drawer on ESC; only lock body scroll in narrow modal mode.
   useEffect(() => {
     if (!detail) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    let prevOverflow = '';
+    if (isNarrowViewport) {
+      prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !previewVersion && !pendingDeleteTask) {
@@ -454,9 +401,11 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = prevOverflow;
+      if (isNarrowViewport) {
+        document.body.style.overflow = prevOverflow;
+      }
     };
-  }, [detail, previewVersion, pendingDeleteTask]);
+  }, [detail, previewVersion, pendingDeleteTask, isNarrowViewport]);
 
   useEffect(() => {
     if (!pendingDeleteTask) return;
@@ -590,11 +539,14 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
       }
       if (receipts.length) {
         setLastSubmittedBatchId(created.id);
-        setUploadNotice(`已提交 ${receipts.length} 份图纸进入后台转化队列：\n${receipts.join('\n')}`);
+        setProgressScope(created.id);
+        setStatusFilter('all');
+        setNewBatchOpen(false);
+        setUploadNotice(`已提交 ${receipts.length} 份图纸进入后台转化队列`);
       }
       if (failures.length) setUploadError(failures.join('\n'));
       setSelected([]);
-      await refreshBatchesAndDetails(projectId, 'active');
+      await refreshBatchesAndDetails(projectId, receipts.length ? created.id : progressScope);
     } catch (e) {
       report(e, 'upload');
     } finally {
@@ -711,13 +663,17 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   }
 
-  function statusBadge(job: Progress) {
-    return (
-      <>
-        <span className={`status ${job.state}`}>{states[job.state] || job.state}</span>
-        {job.error_text && <small className="error-text">{job.error_text}</small>}
-      </>
-    );
+  function selectBatchScope(scope: 'active' | number) {
+    setProgressScope(scope);
+    setStatusFilter('all');
+    if (typeof scope === 'number' && !batchesMap[scope] && projectId) {
+      void refreshBatchesAndDetails(projectId, scope).catch((e) => report(e));
+    }
+  }
+
+  function handleFocusConfirm(taskId: number) {
+    setFocusConfirmTaskId(taskId);
+    openTask(taskId);
   }
 
   const pageTitles: Record<WorkspaceTab, string> = {
@@ -735,8 +691,10 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     setStatusFilter(bucket);
   }
 
+  const isWorkbenchDesktop = activeTab === 'workbench' && !isNarrowViewport;
+
   return (
-    <div className={`workspace ${railExpanded ? 'is-rail-expanded' : ''}`}>
+    <div className={`workspace ${railExpanded ? 'is-rail-expanded' : ''} ${isWorkbenchDesktop ? 'is-workbench-desktop' : ''}`}>
       <aside className={`rail ${railExpanded ? 'is-expanded' : ''}`}>
         <div className="wordmark" title="2D → 3D 工作台">
           {railExpanded ? (
@@ -925,7 +883,7 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
           </div>
         )}
 
-        <main className="content">
+        <main className={`content ${activeTab === 'workbench' ? 'content-workbench' : ''}`}>
           {activeTab === 'model' ? (
             projectId > 0 && (
               <ModelConfigPanel
@@ -949,618 +907,98 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
               />
             )
           ) : (
-            <div className="workbench-temp-stack">
-              <section className="card" id="workbench-upload-card">
-                <div className="section-title">
-                  <div>
-                    <h2>批量上传机械图纸</h2>
-                    <p className="muted">支持 PDF / PNG / JPG / WEBP，单文件最大 32 MiB · 提交后自动创建转化任务</p>
-                  </div>
-                  <span className="tag">PDF · 图片</span>
-                </div>
-
-                {!canWrite ? (
-                  <div className="empty">
-                    当前账号为只读权限，不可上传图纸；可在下方或「成品库」查看与下载成品。
-                  </div>
-                ) : (
-                  <form onSubmit={upload}>
-                  <label
-                    className={`dropzone ${isDragging ? 'is-dragging' : ''} ${pickerDisabled ? 'is-disabled' : ''}`}
-                    data-testid="dropzone"
-                    onDragEnter={(e) => {
-                      e.preventDefault();
-                      if (pickerDisabled) return;
-                      dragDepthRef.current += 1;
-                      setIsDragging(true);
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      if (!pickerDisabled) e.dataTransfer.dropEffect = 'copy';
-                    }}
-                    onDragLeave={(e) => {
-                      e.preventDefault();
-                      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-                      if (dragDepthRef.current === 0) setIsDragging(false);
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      dragDepthRef.current = 0;
-                      setIsDragging(false);
-                      if (!pickerDisabled) addFiles(Array.from(e.dataTransfer.files || []));
-                    }}
-                  >
-                    <span className="dropzone-icon" aria-hidden="true">
-                      <svg width="20" height="20" viewBox="0 0 18 18" fill="none">
-                        <path d="M9 12V3M9 3L5.5 6.5M9 3l3.5 3.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-                        <path d="M3 13.5v1a1 1 0 001 1h10a1 1 0 001-1v-1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                      </svg>
-                    </span>
-                    <span className="dropzone-title">
-                      {isDragging ? '松开鼠标添加图纸文件' : '拖拽图纸到此处，或点击选择文件'}
-                    </span>
-                    <span className="dropzone-sub">支持一次多选与多次追加去重 · 提交后后台持续执行</span>
-                    <input
-                      className="sr-only"
-                      type="file"
-                      accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-                      multiple
-                      disabled={pickerDisabled}
-                      onChange={(e) => {
-                        addFiles(Array.from(e.target.files || []));
-                        e.target.value = '';
-                      }}
-                    />
-                  </label>
-
-                  {selected.length > 0 && (
-                    <div className="file-queue" data-testid="selected-files">
-                      <div className="file-queue-head">
-                        <span className="num">已选 {selected.length} 份图纸</span>
-                        <button
-                          type="button"
-                          className="text-button"
-                          data-testid="clear-selected-files"
-                          disabled={uploadBusy}
-                          onClick={() => setSelected([])}
-                        >
-                          清空
-                        </button>
-                      </div>
-                      <ul className="file-queue-list">
-                        {selected.map((file, idx) => {
-                          const oversize = file.size > MAX_FILE_BYTES;
-                          const ext = (fileExt(file.name) || 'FILE').toUpperCase();
-                          return (
-                            <li
-                              key={`${file.name}:${file.size}:${file.lastModified}`}
-                              className={`file-queue-item ${oversize ? 'is-oversize' : ''}`}
-                              data-testid="selected-file-item"
-                            >
-                              <span className="file-ext-badge">{ext}</span>
-                              <span className="file-queue-name" title={file.name}>
-                                {file.name}
-                              </span>
-                              <span className="file-queue-size">{formatFileSize(file.size)}</span>
-                              {oversize && <span className="file-queue-warn">超限</span>}
-                              <button
-                                type="button"
-                                className="icon-btn"
-                                data-testid="remove-selected-file"
-                                aria-label={`移除 ${file.name}`}
-                                disabled={uploadBusy}
-                                onClick={() => removeSelectedFile(idx)}
-                              >
-                                ×
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  )}
-
-                  <div className="upload-fields-row">
-                    <label>
-                      本次使用的模型供应商
-                      <select
-                        value={uploadProfileId}
-                        disabled={uploadBusy || batchesLoading}
-                        onChange={(e) => setUploadProfileId(e.target.value)}
-                      >
-                        <option value="">
-                          默认激活供应商{modelCfg?.configured ? `（${modelCfg.provider_name || modelCfg.model_name}）` : ''}
-                        </option>
-                        {profiles
-                          .filter((p) => p.enabled)
-                          .map((p) => (
-                            <option key={p.id} value={String(p.id)}>
-                              {p.name}（{p.model_name}）{p.is_default ? ' · 默认' : ''}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
-                    <label>
-                      备注 / 指定型号提示（可选）
-                      <input
-                        value={userHint}
-                        onChange={(e) => setUserHint(e.target.value)}
-                        placeholder="例如：多型号图请生成 4 针版；或留空自动识别"
-                        maxLength={1000}
-                      />
-                    </label>
-                  </div>
-
-                  <div className="upload-submit-row">
-                    <span className="muted num">
-                      {selected.length ? `待上传 ${selected.length} 份图纸` : '等待选择文件'}
-                    </span>
-                    <button
-                      type="submit"
-                      className="upload-submit"
-                      disabled={uploadBusy || batchesLoading || !projectId || !selected.length}
-                    >
-                      {uploadBusy
-                        ? '正在上传并入队…'
-                        : selected.length
-                          ? `上传 ${selected.length} 份图纸并启动转化`
-                          : '上传并启动 3D 转化'}
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {uploadNotice && (
-                <div className="upload-receipt-bar" role="status">
-                  <div className="upload-receipt-text">{uploadNotice}</div>
-                  <button
-                    type="button"
-                    className="btn-sm"
-                    data-testid="go-progress-btn"
-                    onClick={() => {
-                      setProgressScope(lastSubmittedBatchId ?? 'active');
-                      setStatusFilter('all');
-                      setActiveTab('workbench');
-                      document.getElementById('workbench-progress-card')?.scrollIntoView({ behavior: 'smooth' });
-                    }}
-                  >
-                    查看进度 →
-                  </button>
-                </div>
-              )}
-              {uploadError && (
-                <p role="alert" className="error" style={{ marginTop: 14, marginBottom: 0 }}>
-                  {uploadError}
-                </p>
-              )}
-            </section>
-
-            <section className="card" id="workbench-progress-card">
-            <div className="section-title">
-              <div>
-                <h2>
-                  {progressScope === 'active'
-                    ? showingFallbackLatest
-                      ? '最近一次转化任务'
-                      : '当前处理中任务'
-                    : `${formatBatchTime(
-                        batches.find((b) => b.id === progressScope)?.created_at,
-                      )} 提交的任务`}
-                </h2>
-                <p className="muted num">每 2 秒自动同步状态 · 可按提交时间切换或点击状态卡片筛选</p>
-              </div>
-              <div className="progress-toolbar">
-                <select
-                  aria-label="按提交时间筛选记录"
-                  className="progress-scope-select"
-                  data-testid="progress-scope-select"
-                  value={String(progressScope)}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setProgressScope(val === 'active' ? 'active' : Number(val));
-                    setStatusFilter('all');
-                  }}
-                >
-                  <option value="active">
-                    当前处理中{sidebarActiveCount > 0 ? `（${sidebarActiveCount}）` : ''}
-                  </option>
-                  {batches.map((b, idx) => (
-                    <option key={b.id} value={String(b.id)}>
-                      {formatBatchTime(b.created_at)} 提交{idx === 0 ? '（最新）' : ''}
-                    </option>
-                  ))}
-                </select>
-                {canWrite && (
-                  <button
-                    type="button"
-                    className="secondary btn-sm"
-                    disabled={!hasVisibleFailures}
-                    onClick={() => void retryAllVisibleFailed()}
-                  >
-                    只重试失败项
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {progressNotice && (
-              <p role="status" className="notice">
-                {progressNotice}
-              </p>
-            )}
-            {progressError && (
-              <p role="alert" className="error">
-                {progressError}
-              </p>
-            )}
-
-            {progressScope === 'active' && showingFallbackLatest && batches[0] && (
-              <div className="progress-banner">
-                <span>
-                  当前没有正在排队或处理中的任务，正为你展示最近一次提交（
-                  <strong className="num">{formatBatchTime(batches[0].created_at)}</strong>）的结果。
-                </span>
-                <button
-                  type="button"
-                  className="secondary btn-sm"
-                  onClick={() => {
-                    setActiveTab('workbench');
-                    document.getElementById('workbench-upload-card')?.scrollIntoView({ behavior: 'smooth' });
-                  }}
-                >
-                  去上传新图纸 →
-                </button>
-              </div>
-            )}
-
-            <div className="summary-strip" data-testid="batch-summary">
-              <button
-                type="button"
-                className={`summary-tile ${statusFilter === 'all' ? 'is-active' : ''}`}
-                onClick={() => setStatusFilter('all')}
-              >
-                <span>全部任务</span>
-                <strong>{summary.all}</strong>
-              </button>
-              <button
-                type="button"
-                className={`summary-tile tone-info ${statusFilter === 'active' ? 'is-active' : ''}`}
-                onClick={() => setStatusFilter((prev) => (prev === 'active' ? 'all' : 'active'))}
-              >
-                <span>进行中</span>
-                <strong>{summary.active}</strong>
-              </button>
-              <button
-                type="button"
-                className={`summary-tile tone-ok ${statusFilter === 'published' ? 'is-active' : ''}`}
-                onClick={() => setStatusFilter((prev) => (prev === 'published' ? 'all' : 'published'))}
-              >
-                <span>已发布</span>
-                <strong>{summary.published}</strong>
-              </button>
-              <button
-                type="button"
-                className={`summary-tile tone-warn ${statusFilter === 'confirm' ? 'is-active' : ''}`}
-                onClick={() => setStatusFilter((prev) => (prev === 'confirm' ? 'all' : 'confirm'))}
-              >
-                <span>待确认</span>
-                <strong>{summary.confirm}</strong>
-              </button>
-              <button
-                type="button"
-                className={`summary-tile tone-err ${statusFilter === 'failed' ? 'is-active' : ''}`}
-                onClick={() => setStatusFilter((prev) => (prev === 'failed' ? 'all' : 'failed'))}
-              >
-                <span>失败</span>
-                <strong>{summary.failed}</strong>
-              </button>
-            </div>
-
-            {batchesLoading ? (
-              <div className="empty">正在加载处理进度…</div>
-            ) : !visibleFiles.length ? (
-              <div className="empty">
-                {statusFilter !== 'all'
-                  ? '当前筛选条件下没有任务，可点击「全部任务」恢复显示。'
-                  : '暂无转化任务记录，在上方提交机械图纸即可开始。'}
-              </div>
-            ) : (
-              <div className="task-list">
-                {visibleFiles.map((file) => {
-                  const cachedVer = file.version_id ? versionCache[file.version_id] : undefined;
-                  const running = isRunningJob(file);
-                  return (
-                    <article
-                      className={`task-row ${detail?.id === file.task_id ? 'is-selected' : ''}`}
-                      key={file.task_id}
-                    >
-                      <div className="task-row-head">
-                        <div className="task-row-info">
-                          <div className="task-title-line">
-                            <span className="task-filename" title={file.filename}>
-                              {file.filename}
-                            </span>
-                            {file.part_number && (
-                              <span className="part-chip" title={file.part_number}>
-                                {file.part_number}
-                              </span>
-                            )}
-                          </div>
-                          <div className="task-meta">
-                            <span title={formatFullTime(file.batch_created_at)}>
-                              {formatBatchTime(file.batch_created_at)} 提交
-                            </span>
-                            <span>任务 #{file.task_id}</span>
-                            <span>{(file.source_kind || 'pdf').toUpperCase()}</span>
-                            <code title={file.sha256}>{file.sha256.slice(0, 12)}…</code>
-                            {(file.provider_name || file.model_name) && (
-                              <span>模型 {file.provider_name || file.model_name}</span>
-                            )}
-                            {file.version && <span className="mono">{file.version}</span>}
-                          </div>
-                        </div>
-
-                        <div className="task-row-actions">
-                          {statusBadge(file)}
-                          {file.version_id && file.state === 'published' && (
-                            <>
-                              <button
-                                type="button"
-                                className="secondary btn-sm"
-                                onClick={() => void openVersionPreview(file.version_id!)}
-                              >
-                                预览 3D
-                              </button>
-                              {cachedVer?.files.html && (
-                                <a
-                                  className="action-chip"
-                                  data-testid="task-download-html"
-                                  href={`/api/artifacts/${cachedVer.files.html.id}/download`}
-                                  title={cachedVer.files.html.filename}
-                                >
-                                  HTML
-                                </a>
-                              )}
-                              {cachedVer?.files.step && (
-                                <a
-                                  className="action-chip"
-                                  data-testid="task-download-step"
-                                  href={`/api/artifacts/${cachedVer.files.step.id}/download`}
-                                  title={cachedVer.files.step.filename}
-                                >
-                                  STEP
-                                </a>
-                              )}
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            className={detail?.id === file.task_id ? 'btn-sm' : 'secondary btn-sm'}
-                            onClick={() => openTask(file.task_id)}
-                          >
-                            查看详情
-                          </button>
-                          {canWrite && file.stage_state === 'failed' && (
-                            <button
-                              type="button"
-                              className="secondary btn-sm"
-                              onClick={() => void retryTask(file.task_id)}
-                            >
-                              重试此项
-                            </button>
-                          )}
-                          {canWrite && (
-                            <button
-                              type="button"
-                              className="danger-ghost btn-sm"
-                              disabled={file.stage_state === 'running'}
-                              title={file.stage_state === 'running' ? '正在执行建模步骤，请稍后再删' : '删除任务'}
-                              onClick={() =>
-                                openDeleteTaskDialog({
-                                  task_id: file.task_id,
-                                  label: file.filename,
-                                  part_number: file.part_number,
-                                  has_version: Boolean(file.version_id),
-                                  stage_state: file.stage_state,
-                                })
-                              }
-                            >
-                              删除
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {file.products.length > 0 && (
-                        <div className="sub-products table-scroll">
-                          <table aria-label={`${file.filename} 产品`}>
-                            <thead>
-                              <tr>
-                                <th>料号 / 版本</th>
-                                <th>产品任务</th>
-                                <th>状态</th>
-                                <th>操作</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {file.products.map((product) => {
-                                const pVer = product.version_id ? versionCache[product.version_id] : undefined;
-                                return (
-                                  <tr key={product.task_id}>
-                                    <td>
-                                      <strong className="cell-ellipsis mono" title={product.part_number}>
-                                        {product.part_number}
-                                      </strong>
-                                      <small className="num">{product.version || '等待冻结'}</small>
-                                    </td>
-                                    <td className="num">#{product.task_id}</td>
-                                    <td>{statusBadge(product)}</td>
-                                    <td>
-                                      <div className="m2-actions">
-                                        {product.version_id && product.state === 'published' && (
-                                          <>
-                                            <button
-                                              type="button"
-                                              className="secondary btn-sm"
-                                              onClick={() => void openVersionPreview(product.version_id!)}
-                                            >
-                                              预览 3D
-                                            </button>
-                                            {pVer?.files.html && (
-                                              <a
-                                                className="action-chip"
-                                                href={`/api/artifacts/${pVer.files.html.id}/download`}
-                                              >
-                                                HTML
-                                              </a>
-                                            )}
-                                            {pVer?.files.step && (
-                                              <a
-                                                className="action-chip"
-                                                href={`/api/artifacts/${pVer.files.step.id}/download`}
-                                              >
-                                                STEP
-                                              </a>
-                                            )}
-                                          </>
-                                        )}
-                                        <button
-                                          type="button"
-                                          className="secondary btn-sm"
-                                          onClick={() => openTask(product.task_id)}
-                                        >
-                                          查看产品
-                                        </button>
-                                        {canWrite && product.stage_state === 'failed' && (
-                                          <button
-                                            type="button"
-                                            className="secondary btn-sm"
-                                            onClick={() => void retryTask(product.task_id)}
-                                          >
-                                            重试此项
-                                          </button>
-                                        )}
-                                        {canWrite && (
-                                          <button
-                                            type="button"
-                                            className="danger-ghost btn-sm"
-                                            disabled={product.stage_state === 'running'}
-                                            onClick={() =>
-                                              openDeleteTaskDialog({
-                                                task_id: product.task_id,
-                                                label: product.part_number,
-                                                part_number: product.part_number,
-                                                has_version: Boolean(product.version_id),
-                                                stage_state: product.stage_state,
-                                              })
-                                            }
-                                          >
-                                            删除
-                                          </button>
-                                        )}
-                                      </div>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-
-                      {running && <div className="task-progress-bar" aria-hidden="true" />}
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-              </section>
-            </div>
+            <Workbench
+              projectId={projectId}
+              canWrite={canWrite}
+              batches={batches}
+              batchesMap={batchesMap}
+              batchesLoading={batchesLoading}
+              progressScope={progressScope}
+              statusFilter={statusFilter}
+              searchText={searchText}
+              newBatchOpen={newBatchOpen}
+              scopedFiles={scopedFiles}
+              visibleFiles={visibleFiles}
+              showingFallbackLatest={showingFallbackLatest}
+              summary={summary}
+              sidebarActiveCount={sidebarActiveCount}
+              hasVisibleFailures={hasVisibleFailures}
+              selected={selected}
+              isDragging={isDragging}
+              uploadBusy={uploadBusy}
+              uploadError={uploadError}
+              uploadProfileId={uploadProfileId}
+              userHint={userHint}
+              profiles={profiles}
+              modelCfg={modelCfg}
+              progressNotice={progressNotice}
+              progressError={progressError}
+              detail={detail}
+              detailRecord={detailRecord}
+              detailProgress={detailProgress}
+              detailState={detailState}
+              versionCache={versionCache}
+              isNarrowViewport={isNarrowViewport}
+              previewOpen={Boolean(previewVersion)}
+              deleteDialogOpen={Boolean(pendingDeleteTask)}
+              pickerDisabled={pickerDisabled}
+              dragDepthRef={dragDepthRef}
+              searchInputRef={searchInputRef}
+              onSelectScope={selectBatchScope}
+              onChangeStatusFilter={setStatusFilter}
+              onChangeSearchText={setSearchText}
+              onToggleNewBatch={() => setNewBatchOpen((v) => !v)}
+              onSetNewBatchOpen={setNewBatchOpen}
+              onSetDragging={(dragging) => {
+                if (!dragging) dragDepthRef.current = 0;
+                setIsDragging(dragging);
+              }}
+              onAddFiles={addFiles}
+              onRemoveFile={removeSelectedFile}
+              onClearFiles={() => setSelected([])}
+              onChangeProfile={setUploadProfileId}
+              onChangeHint={setUserHint}
+              onSubmitUpload={(e) => void upload(e)}
+              onRetryTask={(id) => void retryTask(id)}
+              onRetryAllVisibleFailed={() => void retryAllVisibleFailed()}
+              onOpenTask={openTask}
+              onFocusConfirm={handleFocusConfirm}
+              onCloseDetail={() => setDetail(null)}
+              onOpenPreview={setPreviewVersion}
+              onOpenVersionPreview={(vid) => void openVersionPreview(vid)}
+              onRequestDelete={openDeleteTaskDialog}
+            />
           )}
         </main>
       </div>
 
-      {detail && (
-        <div
-          className="drawer-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setDetail(null);
-          }}
-        >
-          <section
-            className="detail-drawer"
-            data-testid="detail-drawer"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`任务 #${detail.id} 详情`}
-          >
-            <div className="drawer-head">
-              <div className="drawer-head-title">
-                <h2 className="num">任务 #{detail.id} 详情</h2>
-                {detail.part_number && <span className="part-chip">{detail.part_number}</span>}
-                <span className={`status ${detailState || detail.state}`}>
-                  {states[detailState || detail.state] || detailState || detail.state}
-                </span>
-              </div>
-              <div className="m2-actions">
-                {canWrite && detailProgress && (
-                  <button
-                    type="button"
-                    className="danger-ghost btn-sm"
-                    disabled={detailProgress.stage_state === 'running'}
-                    onClick={() =>
-                      openDeleteTaskDialog({
-                        task_id: detail.id,
-                        label: detailRecord?.filename || detail.part_number || `任务 #${detail.id}`,
-                        part_number: detail.part_number,
-                        has_version: Boolean(detailRecord?.version_id),
-                        stage_state: detailProgress.stage_state,
-                      })
-                    }
-                  >
-                    删除任务
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="secondary btn-sm"
-                  onClick={() => setDetail(null)}
-                  aria-label="收起详情抽屉"
-                >
-                  收起
-                </button>
-              </div>
-            </div>
-
-            <div className="drawer-body">
-              {detail.workflow === 'dynamic' ? (
-                <DynamicDetail
-                  key={detail.id}
-                  taskId={detail.id}
-                  canWrite={canWrite}
-                  profiles={profiles}
-                  onPreview={setPreviewVersion}
-                />
-              ) : detail.workflow === 'm2' ? (
-                <M2Evidence key={detail.id} taskId={detail.id} canWrite={canWrite} />
-              ) : (
-                detail.checkpoint && (
-                  <>
-                    <p>已解析 {detail.checkpoint.page_count} 页，原图与解析检查点已保存。</p>
-                    {detail.checkpoint.pages.map((page) => (
-                      <details key={page.number}>
-                        <summary>
-                          第 {page.number} 页 · 旋转 {page.rotation}° · 提取文本
-                        </summary>
-                        <pre>{page.text || '此页没有可提取文字。'}</pre>
-                      </details>
-                    ))}
-                    {detail.sha256 === m1Source && <M1Evidence key={detail.id} taskId={detail.id} canWrite={canWrite} />}
-                  </>
-                )
-              )}
-            </div>
-          </section>
+      {uploadNotice && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          <div className="toast">
+            <span className="toast-dot" aria-hidden="true" />
+            <span className="toast-text">{uploadNotice}</span>
+            <button
+              type="button"
+              className="btn-sm"
+              data-testid="go-progress-btn"
+              onClick={() => {
+                setProgressScope(lastSubmittedBatchId ?? 'active');
+                setStatusFilter('all');
+                setActiveTab('workbench');
+                setUploadNotice('');
+              }}
+            >
+              定位到批次
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭通知"
+              onClick={() => setUploadNotice('')}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
