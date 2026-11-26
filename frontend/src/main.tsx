@@ -160,6 +160,8 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   });
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [modelCfg, setModelCfg] = useState<ModelConfigState | null>(null);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [uploadProfileId, setUploadProfileId] = useState<string>('');
@@ -222,15 +224,8 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
         setAccountMenuOpen(false);
       }
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setAccountMenuOpen(false);
-    };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
+    return () => window.removeEventListener('mousedown', onPointerDown);
   }, [accountMenuOpen]);
 
   const project = projects.find((p) => p.id === projectId);
@@ -383,41 +378,94 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     };
   }, [batchesMap, versionCache]);
 
-  // Close detail inspector/drawer on ESC; only lock body scroll in narrow modal mode.
+  // Lock body scroll only when detail is open in narrow modal mode.
   useEffect(() => {
-    if (!detail) return;
-    let prevOverflow = '';
-    if (isNarrowViewport) {
-      prevOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-    }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !previewVersion && !pendingDeleteTask) {
-        event.preventDefault();
-        setDetail(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
+    if (!detail || !isNarrowViewport) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      if (isNarrowViewport) {
-        document.body.style.overflow = prevOverflow;
-      }
+      document.body.style.overflow = prevOverflow;
     };
-  }, [detail, previewVersion, pendingDeleteTask, isNarrowViewport]);
+  }, [detail, isNarrowViewport]);
 
+  // Global keyboard shortcuts & layered Esc dismissal.
   useEffect(() => {
-    if (!pendingDeleteTask) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !deleteBusy) {
+      const target = event.target as HTMLElement | null;
+      const inInput =
+        Boolean(target) &&
+        (target!.tagName === 'INPUT' ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.tagName === 'SELECT' ||
+          target!.isContentEditable);
+
+      if (event.key === 'Escape') {
+        if (accountMenuOpen) {
+          event.preventDefault();
+          setAccountMenuOpen(false);
+          return;
+        }
+        if (mobileNavOpen) {
+          event.preventDefault();
+          setMobileNavOpen(false);
+          return;
+        }
+        if (previewVersion) return;
+        if (pendingDeleteTask) {
+          if (!deleteBusy) {
+            event.preventDefault();
+            setPendingDeleteTask(null);
+          }
+          return;
+        }
+        if (shortcutsOpen) {
+          event.preventDefault();
+          setShortcutsOpen(false);
+          return;
+        }
+        if (detail) {
+          event.preventDefault();
+          setDetail(null);
+        }
+        return;
+      }
+
+      if (inInput || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (previewVersion || pendingDeleteTask) return;
+
+      if (event.key === '?') {
         event.preventDefault();
-        setPendingDeleteTask(null);
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+
+      if (shortcutsOpen) return;
+
+      if (activeTab === 'workbench') {
+        if ((event.key === 'n' || event.key === 'N') && canWrite) {
+          event.preventDefault();
+          setNewBatchOpen((v) => !v);
+          return;
+        }
+        if (event.key === '/') {
+          event.preventDefault();
+          searchInputRef.current?.focus();
+          return;
+        }
+        if (
+          (event.key === 'p' || event.key === 'P') &&
+          detail &&
+          detailProgress?.version_id &&
+          detailProgress.state === 'published'
+        ) {
+          event.preventDefault();
+          void openVersionPreview(detailProgress.version_id);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pendingDeleteTask, deleteBusy]);
+  });
 
   // Build recent files flattened in reverse chronological submission order.
   const recentFiles: DisplayTaskFile[] = [];
@@ -787,6 +835,17 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
       <div className="workspace-main">
         <header className="topbar">
           <div className="topbar-left">
+            <button
+              type="button"
+              className="icon-btn mobile-nav-btn"
+              aria-label="打开导航菜单"
+              aria-expanded={mobileNavOpen}
+              onClick={() => setMobileNavOpen((v) => !v)}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+              </svg>
+            </button>
             <h1>{pageTitles[activeTab]}</h1>
             {projects.length > 1 && (
               <select
@@ -836,6 +895,15 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
           </div>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className="icon-btn topbar-help-btn"
+              aria-label="快捷键速查"
+              title="快捷键速查 (?)"
+              onClick={() => setShortcutsOpen(true)}
+            >
+              ?
+            </button>
             <div className="account-dropdown" ref={accountMenuRef}>
               <button
                 type="button"
@@ -872,6 +940,42 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
             </div>
           </div>
         </header>
+
+        {mobileNavOpen && (
+          <nav className="mobile-nav-drawer" aria-label="移动端主导航">
+            <button
+              type="button"
+              className={`mobile-nav-item ${activeTab === 'workbench' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('workbench');
+                setMobileNavOpen(false);
+              }}
+            >
+              工作台
+              {sidebarActiveCount > 0 && <span className="count num">{sidebarActiveCount}</span>}
+            </button>
+            <button
+              type="button"
+              className={`mobile-nav-item ${activeTab === 'versions' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('versions');
+                setMobileNavOpen(false);
+              }}
+            >
+              成品库
+            </button>
+            <button
+              type="button"
+              className={`mobile-nav-item ${activeTab === 'model' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('model');
+                setMobileNavOpen(false);
+              }}
+            >
+              模型供应商
+            </button>
+          </nav>
+        )}
 
         {modelCfg && !modelCfg.configured && (
           <div className="global-warn-banner" role="alert">
@@ -1063,6 +1167,66 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
                 {deleteBusy ? '正在删除…' : '确认删除'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {shortcutsOpen && (
+        <div
+          className="confirm-dialog-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShortcutsOpen(false);
+          }}
+        >
+          <div
+            className="confirm-dialog shortcut-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shortcut-dialog-title"
+          >
+            <div className="shortcut-dialog-head">
+              <h3 id="shortcut-dialog-title" style={{ margin: 0 }}>
+                快捷键速查
+              </h3>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭快捷键速查"
+                onClick={() => setShortcutsOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <dl className="shortcut-list">
+              <div className="shortcut-row">
+                <dt><kbd>N</kbd></dt>
+                <dd>展开 / 收起新建批次面板（工作台）</dd>
+              </div>
+              <div className="shortcut-row">
+                <dt><kbd>/</kbd></dt>
+                <dd>聚焦任务搜索框（工作台）</dd>
+              </div>
+              <div className="shortcut-row">
+                <dt><kbd>↑</kbd> / <kbd>↓</kbd></dt>
+                <dd>切换上一条 / 下一条任务或批次</dd>
+              </div>
+              <div className="shortcut-row">
+                <dt><kbd>Enter</kbd></dt>
+                <dd>打开当前聚焦行详情</dd>
+              </div>
+              <div className="shortcut-row">
+                <dt><kbd>P</kbd></dt>
+                <dd>预览当前已发布任务 3D 模型</dd>
+              </div>
+              <div className="shortcut-row">
+                <dt><kbd>Esc</kbd></dt>
+                <dd>按层级关闭菜单 / 预览 / 弹窗 / 检查器</dd>
+              </div>
+              <div className="shortcut-row">
+                <dt><kbd>?</kbd></dt>
+                <dd>打开或关闭此速查卡片</dd>
+              </div>
+            </dl>
           </div>
         </div>
       )}

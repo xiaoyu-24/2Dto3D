@@ -210,6 +210,21 @@ function DrawingViewer({
     setIsFitMode(true);
   }, [taskId, activeImage]);
 
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      zoomBy(factor, mx, my);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoomBy]);
+
   return (
     <div className="drawing-viewer">
       <div className="dv-thumbs" aria-label="图纸页面与局部图">
@@ -252,14 +267,6 @@ function DrawingViewer({
         <div
           ref={canvasRef}
           className={`dv-canvas ${dragging ? 'is-dragging' : ''}`}
-          onWheel={(e) => {
-            e.preventDefault();
-            const rect = e.currentTarget.getBoundingClientRect();
-            const mx = e.clientX - rect.left;
-            const my = e.clientY - rect.top;
-            const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-            zoomBy(factor, mx, my);
-          }}
           onPointerDown={(e) => {
             if (e.button !== 0) return;
             e.currentTarget.setPointerCapture(e.pointerId);

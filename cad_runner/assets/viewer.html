@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>三维模型</title>
+<style>
+:root{--brand:#1f5fbf;--brand-dark:#174a96;--brand-soft:#e5eefb;--border:#e0e3e8;--border-strong:#c8cdd5;--text:#1b1f24;--text-muted:#4a5361;--bg-subtle:#f8f9fb;--r-sm:3px;--r-md:4px;--r-lg:6px}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr) auto;font:13.5px/1.45 "Inter","Segoe UI","Microsoft YaHei",sans-serif;color:var(--text);background:#fff}
+header,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;position:relative;padding:8px 18px;background:#fff}
+header{z-index:2;border-bottom:1px solid var(--border)}
+footer{border-top:1px solid var(--border);flex-wrap:wrap}
+.identity,.tools,label.view,summary{display:flex;align-items:center;gap:8px}
+.identity{min-width:0;gap:12px}
+h1{font-size:16px;font-weight:600;line-height:1.3;overflow-wrap:anywhere;margin:0}
+.mark{background:var(--brand);color:#fff;display:grid;place-items:center;width:30px;height:30px;border-radius:var(--r-md);flex:none}
+svg{display:block;width:18px;height:18px;stroke-width:1.75}
+button,summary,select{font:inherit;color:inherit;background:#fff;cursor:pointer}
+button,summary{min-height:32px;border:1px solid transparent;border-radius:var(--r-md)}
+button{width:34px;display:grid;place-items:center}
+button:hover,summary:hover,details[open] summary{background:var(--brand-soft);color:var(--brand-dark)}
+button.tool-toggle{width:auto;padding:0 10px;display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;border-color:var(--border);color:var(--text-muted)}
+button.tool-toggle.active{background:var(--brand);border-color:var(--brand);color:#fff}
+button.tool-toggle.active:hover{background:var(--brand-dark);color:#fff}
+.clip-range{width:96px;accent-color:var(--brand);cursor:pointer;margin:0 4px}
+.clip-range[hidden]{display:none}
+.sep{width:1px;height:20px;background:var(--border);margin:0 4px}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+details{flex:none}
+summary{padding:0 9px;list-style:none;border-color:var(--border);font-size:13px;font-weight:600}
+summary::-webkit-details-marker{display:none}
+summary small{font-size:12px;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.parts{position:absolute;right:18px;top:calc(100% + 5px);width:min(310px,calc(100vw - 24px));max-height:55vh;overflow:auto;padding:6px;background:#fff;border:1px solid var(--border-strong);border-radius:var(--r-lg);box-shadow:0 8px 24px #0f172a18}
+.parts label{display:flex;align-items:center;gap:9px;padding:7px 8px;border-radius:var(--r-sm);cursor:pointer;overflow-wrap:anywhere;font-size:13px}
+.parts label:hover{background:var(--bg-subtle)}
+.parts input{accent-color:var(--brand)}
+.swatch{width:10px;height:10px;border:1px solid #0003;border-radius:50%;flex:none}
+main{position:relative;min-width:0;min-height:0;background:radial-gradient(circle at 50% 42%,#f4f6fa 0%,#e2e7f0 100%)}
+canvas{display:block;width:100%;height:100%;touch-action:none;outline:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#error{position:absolute;inset:0;display:grid;place-content:center;padding:20px;text-align:center}
+#error[hidden]{display:none}
+label.view{color:var(--text-muted);font-size:12.5px;font-weight:600}
+select{border:1px solid var(--border);border-radius:var(--r-md);height:32px;padding:0 8px;font-size:12.5px}
+.tools{gap:4px;flex-wrap:wrap}
+.menus{display:flex;gap:6px;flex:none}
+.sheet{width:min(395px,calc(100vw - 24px));max-height:70vh;padding:16px}
+.sheet p{margin:0 0 12px;color:var(--text-muted);font-size:13px}
+.sheet h2{font-size:13.5px;margin:3px 0 6px;color:var(--text)}
+.sheet dl{display:grid;grid-template-columns:1fr auto;gap:4px 14px;margin:0 0 13px;font-size:13px}
+.sheet dd{margin:0;font-variant-numeric:tabular-nums;font-weight:600}
+.sheet ul{margin:0;padding-left:1.3em;color:var(--text-muted);font-size:12.5px}
+.sheet li+li{margin-top:5px}
+.harness-length{position:absolute;top:14px;left:50%;transform:translateX(-50%);padding:6px 14px;border:1px solid var(--border-strong);border-radius:var(--r-lg);background:#fffffff2;text-align:center;white-space:nowrap;pointer-events:none;font-variant-numeric:tabular-nums;box-shadow:0 2px 10px #0f172a12}
+.harness-length small{display:block;color:var(--brand-dark);font-size:12px}
+.break-mark,.end-link{position:absolute;left:0;top:0}
+.break-mark{pointer-events:none;overflow:visible;color:var(--brand-dark)}
+.break-mark path{fill:none;stroke:currentColor;stroke-width:1.6;vector-effect:non-scaling-stroke}
+.end-link{width:auto;padding:3px 10px;min-height:28px;color:var(--brand-dark);border:1px solid var(--border-strong);background:#fffffff2;white-space:nowrap;transform:translateX(-50%);font-size:12px;font-weight:600}
+.end-link:before{content:"";position:absolute;left:50%;height:9px;width:1px;bottom:100%;background:var(--border-strong)}
+.end-link[hidden]{display:none}
+@media(max-width:640px){header,footer{padding:8px 10px}.identity{gap:8px}h1{font-size:15px}.mark{width:28px;height:28px}.parts{right:8px}.tools button,summary{min-height:32px}.menus{gap:4px}.menus summary{padding:0 7px}.clip-range{width:76px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="identity"><span class="mark" data-icon="BoxIcon" aria-hidden="true"></span><h1 id="name">三维模型</h1></div>
+  <div class="menus">
+    <details id="drawing" name="panels"><summary>图纸说明</summary>
+      <section class="parts sheet"><p id="source"></p><h2>已核对的图面标注</h2><dl id="dimensions"></dl>
+      <div id="noteGroup"><h2>展示约定与试建值</h2><ul id="notes"></ul></div></section>
+    </details>
+    <details id="layers" name="panels"><summary aria-label="部件列表"><span data-icon="LayersIcon" aria-hidden="true"></span>部件 <small id="count"></small></summary><div class="parts" id="parts"></div></details>
+  </div>
+</header>
+<main><canvas id="canvas" aria-label="三维模型"></canvas><div id="error" role="alert" hidden></div></main>
+<footer>
+  <label class="view">视角<select id="view"><option value="home">初始视角</option><option value="front">前视 (−Y)</option><option value="back">后视 (+Y)</option><option value="left">左视 (−X)</option><option value="right">右视 (+X)</option><option value="top">顶视 (+Z)</option><option value="bottom">底视 (−Z)</option><option value="free" disabled>自由视角</option></select></label>
+  <div class="tools">
+    <button id="edges" class="tool-toggle active" title="显示或隐藏工程棱线" aria-pressed="true"><span data-icon="EdgesIcon"></span>棱线</button>
+    <button id="clip" class="tool-toggle" title="剖切查看内部结构" aria-pressed="false"><span data-icon="SliceIcon"></span>剖切</button>
+    <input id="clipPos" class="clip-range" type="range" min="0.05" max="0.95" step="0.01" value="0.50" hidden aria-label="剖切位置">
+    <span class="sep" aria-hidden="true"></span>
+    <button id="out" title="缩小" aria-label="缩小"><span data-icon="ZoomOutIcon"></span></button>
+    <button id="in" title="放大" aria-label="放大"><span data-icon="ZoomInIcon"></span></button>
+    <button id="fit" title="恢复原始视角" aria-label="恢复原始视角"><span data-icon="ResetIcon"></span></button>
+  </div>
+</footer>
+<script>/*__VIEWER_LIB__*/</script>
+<script type="application/json" id="model">/*__MODEL__*/</script>
+<script>
+'use strict';
+const T=Cad3D, $=id=>document.getElementById(id), data=JSON.parse($('model').textContent);
+document.title=$('name').textContent=data.title;
+document.querySelectorAll('[data-icon]').forEach(el=>{el.innerHTML=T[el.dataset.icon]});
+$('source').textContent=data.source;
+$('source').hidden=!data.source;
+for(const row of data.checks){
+  const label=document.createElement('dt'),value=document.createElement('dd');
+  label.textContent=row.label;value.textContent=String(row.expected);$('dimensions').append(label,value);
+}
+for(const note of data.notes){
+  const item=document.createElement('li');item.textContent=note;$('notes').append(item);
+}
+$('noteGroup').hidden=data.notes.length===0;
+function bytes(s){return Uint8Array.from(atob(s),c=>c.charCodeAt(0)).buffer}
+function displayGeometry(p){
+  const position=new Float32Array(bytes(p.xyz)), Index=position.length/3<=65536?Uint16Array:Uint32Array;
+  const geo=new T.BufferGeometry();geo.setAttribute('position',new T.BufferAttribute(position,3));
+  geo.setIndex(new T.BufferAttribute(new Index(bytes(p.index)),1));
+  return T.toCreasedNormals(geo,Math.PI/5);
+}
+function guessMaterial(p){
+  const text=`${p.stepPart||''} ${p.name||''}`.toLowerCase();
+  const c=new T.Color(p.color), lum=c.r*0.2126+c.g*0.7152+c.b*0.0722;
+  const sat=Math.max(c.r,c.g,c.b)-Math.min(c.r,c.g,c.b);
+  if(/oring|o_ring|seal|gasket|sleeve|rubber|密封|胶圈|热缩/.test(text))return 'rubber';
+  if(/solder|tab|peg|tail|tin|焊脚|焊片|固定片|镀锡/.test(text)&&sat<0.18)return 'metal_tin';
+  if(/conductor|copper|导体|铜/.test(text)&&c.r>c.g&&c.g>=c.b)return 'metal_copper';
+  if(/pin|contact|gold|brass|针|触针|接点|端子|镀金/.test(text)&&(sat>0.12||/镀金|金色|gold|brass/.test(text)))return 'metal_gold';
+  if(/jacket|sheath|外被|护套/.test(text))return 'cable_jacket';
+  if(/insul|insert|plastic|pvc|lcp|mold|core|filler|塑|胶|绝缘|针座|外模|内模|线芯|填充/.test(text)){
+    return lum<0.07&&sat<0.05?'plastic_dark':'plastic_color';
+  }
+  if(/shell|metal|nut|coupling|shield|ring|gland|plate|壳|螺母|锁紧|屏蔽|金属/.test(text)&&sat<0.08){
+    return lum<0.09?'metal_dark':'metal_nickel';
+  }
+  if(lum<0.06&&sat<0.04)return 'plastic_dark';
+  if(sat<0.06&&lum>0.14)return 'metal_nickel';
+  return 'plastic_color';
+}
+function makeMaterial(p){
+  const kind=p.material||guessMaterial(p);
+  const c=new T.Color(p.color);
+  const lum=c.r*0.2126+c.g*0.7152+c.b*0.0722;
+  if(kind!=='rubber'&&lum<0.008){
+    c.lerp(new T.Color('#2c333a'),0.16);
+  }
+  const presets={
+    metal_nickel:{metalness:0.80,roughness:0.35,envMapIntensity:0.68},
+    metal_gold:{metalness:0.86,roughness:0.29,envMapIntensity:0.78},
+    metal_copper:{metalness:0.84,roughness:0.33,envMapIntensity:0.75},
+    metal_tin:{metalness:0.74,roughness:0.39,envMapIntensity:0.64},
+    metal_dark:{metalness:0.70,roughness:0.42,envMapIntensity:0.62},
+    plastic_dark:{metalness:0.02,roughness:0.64,clearcoat:0.05,clearcoatRoughness:0.62,envMapIntensity:0.38},
+    plastic_color:{metalness:0.02,roughness:0.54,clearcoat:0.07,clearcoatRoughness:0.52,envMapIntensity:0.44},
+    cable_jacket:{metalness:0.0,roughness:0.74,clearcoat:0.03,clearcoatRoughness:0.72,envMapIntensity:0.32},
+    rubber:{metalness:0.0,roughness:0.92,envMapIntensity:0.25},
+  };
+  const cfg=presets[kind]||presets.plastic_color;
+  return new T.MeshPhysicalMaterial({color:c,side:T.DoubleSide,...cfg});
+}
+/*__HARNESS_VIEW__*/
+function start(){
+  const canvas=$('canvas');
+  const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:true,preserveDrawingBuffer:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+  renderer.outputColorSpace=T.SRGBColorSpace;
+  renderer.toneMapping=T.ACESFilmicToneMapping;
+  renderer.toneMappingExposure=0.86;
+  renderer.localClippingEnabled=true;
+  const scene=new T.Scene(), group=new T.Group();
+  scene.add(group);
+  try{
+    const pmrem=new T.PMREMGenerator(renderer);
+    const room=new T.RoomEnvironment();
+    const envRT=pmrem.fromScene(room,0.04);
+    scene.environment=envRT.texture;
+    room.dispose();
+    pmrem.dispose();
+  }catch(_err){}
+
+  let shown=data.parts.length, harnessView=null, showEdges=true, clipEnabled=false;
+  const meshes=new Map(), edgeLines=[];
+  const clipPlane=new T.Plane(new T.Vector3(-1,0,0),0);
+  const count=()=>$('count').textContent=shown===data.parts.length?shown:`${shown}/${data.parts.length}`;
+
+  for(const p of data.parts){
+    const geo=displayGeometry(p);
+    const mat=makeMaterial(p);
+    const mesh=new T.Mesh(geo,mat);
+    const c=mat.color, dark=(c.r*0.2126+c.g*0.7152+c.b*0.0722)<0.06;
+    const edges=new T.LineSegments(
+      new T.EdgesGeometry(geo,28),
+      new T.LineBasicMaterial({color:dark?0xa8b6c2:0x26343d,transparent:true,opacity:dark?0.34:0.16}),
+    );
+    mesh.add(edges);
+    mesh.userData.edges=edges;
+    edgeLines.push(edges);
+    if(data.harness)meshes.set(p.stepPart,mesh);
+    group.add(mesh);
+    const row=document.createElement('label'), check=document.createElement('input'), swatch=document.createElement('i');
+    check.type='checkbox';check.checked=true;swatch.className='swatch';swatch.style.backgroundColor=p.color;
+    row.append(check,swatch,document.createTextNode(p.name));$('parts').append(row);
+    check.onchange=()=>{mesh.visible=check.checked;shown+=check.checked?1:-1;count();render()};
+  }
+  count();
+
+  const bounds=new T.Box3().setFromObject(group), center=bounds.getCenter(new T.Vector3());
+  const radius=bounds.getSize(new T.Vector3()).length()/2, eye=new T.Vector3(...data.eye).normalize();
+  const camera=new T.OrthographicCamera(-1,1,1,-1,radius*.01,radius*20);
+  camera.up.set(...data.up).normalize();camera.position.copy(center).addScaledVector(eye,4*radius);
+  const controls=new T.OrbitControls(camera,canvas);controls.target.copy(center);controls.minZoom=.2;controls.maxZoom=24;controls.update();
+
+  // Studio lights follow camera so every angle stays crisp without overexposure.
+  scene.add(camera,new T.HemisphereLight(0xf2f5f7,0x7a8590,0.34));
+  for(const [x,y,z,power] of [[-3,5,6,1.02],[4.5,-1.5,2.5,0.34],[-2,-4.5,-3,0.42]]){
+    const light=new T.DirectionalLight(0xffffff,power);light.position.set(x,y,z);camera.add(light,light.target);
+  }
+
+  function updateClipPlane(){
+    if(!clipEnabled){renderer.clippingPlanes=[];return}
+    const box=harnessView?harnessView.currentBox():bounds;
+    const size=box.getSize(new T.Vector3());
+    let axis='x';
+    if(size.y>=size.x&&size.y>=size.z)axis='y';
+    else if(size.z>=size.x&&size.z>=size.y)axis='z';
+    const t=Number($('clipPos').value)||0.5;
+    const coord=box.min[axis]+size[axis]*t;
+    clipPlane.normal.set(axis==='x'?-1:0,axis==='y'?-1:0,axis==='z'?-1:0);
+    clipPlane.constant=coord;
+    renderer.clippingPlanes=[clipPlane];
+  }
+
+  function render(){renderer.render(scene,camera);harnessView?.annotate()}
+  function resize(){const w=canvas.clientWidth,h=canvas.clientHeight;if(!w||!h)return;
+    if(harnessView){harnessView.resize(w,h);renderer.setSize(w,h,false);render();return}
+    const aspect=w/h,half=radius*1.04/Math.min(1,aspect);camera.left=-half*aspect;camera.right=half*aspect;
+    camera.top=half;camera.bottom=-half;camera.updateProjectionMatrix();renderer.setSize(w,h,false);render()}
+  function setView(view){
+    if(harnessView){harnessView.setView(view);if(clipEnabled)updateClipPlane();render();return}
+    const direction={
+      home:eye,
+      front:new T.Vector3(0,-1,0),
+      back:new T.Vector3(0,1,0),
+      left:new T.Vector3(-1,0,0),
+      right:new T.Vector3(1,0,0),
+      top:new T.Vector3(0,0,1),
+      bottom:new T.Vector3(0,0,-1),
+    }[view]||eye;
+    controls.target.copy(center);camera.position.copy(center).addScaledVector(direction,radius*4);
+    camera.zoom=1;camera.updateProjectionMatrix();controls.update();$('view').value=view;render();
+  }
+  function zoom(by){camera.zoom=Math.max(controls.minZoom,Math.min(controls.maxZoom,camera.zoom*by));camera.updateProjectionMatrix();render()}
+  if(data.harness)harnessView=createHarnessView(data.harness,meshes,group,camera,controls,canvas,setView);
+  const initialView=harnessView?'overview':'home';
+  controls.addEventListener('change',render);
+  canvas.addEventListener('pointermove',e=>{if(e.buttons)$('view').value='free'});
+  $('in').onclick=()=>zoom(1.25);$('out').onclick=()=>zoom(.8);$('fit').onclick=canvas.ondblclick=()=>setView(initialView);
+  $('view').onchange=e=>setView(e.target.value);
+  $('edges').onclick=()=>{
+    showEdges=!showEdges;
+    $('edges').classList.toggle('active',showEdges);
+    $('edges').setAttribute('aria-pressed',String(showEdges));
+    for(const e of edgeLines)e.visible=showEdges;
+    render();
+  };
+  $('clip').onclick=()=>{
+    clipEnabled=!clipEnabled;
+    $('clip').classList.toggle('active',clipEnabled);
+    $('clip').setAttribute('aria-pressed',String(clipEnabled));
+    $('clipPos').hidden=!clipEnabled;
+    updateClipPlane();
+    render();
+  };
+  $('clipPos').oninput=()=>{updateClipPlane();render()};
+  for(const panel of document.querySelectorAll('details')){
+    document.addEventListener('pointerdown',e=>{if(!panel.contains(e.target))panel.open=false});
+    document.addEventListener('keydown',e=>{if(e.key==='Escape')panel.open=false});
+  }
+  new ResizeObserver(resize).observe(canvas);setView(initialView);resize();
+}
+try{start()}catch(e){$('error').hidden=false;$('error').textContent='无法显示三维模型。请使用支持 WebGL 的浏览器并开启图形加速。';console.error(e)}
+</script>
+</body></html>
