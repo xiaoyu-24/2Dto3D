@@ -929,6 +929,7 @@ export function Inspector({
   detailState,
   canWrite,
   profiles,
+  focusConfirmTaskId,
   isNarrowViewport,
   onClose,
   onPreview,
@@ -940,6 +941,7 @@ export function Inspector({
   detailState: string | undefined;
   canWrite: boolean;
   profiles: ModelProfile[];
+  focusConfirmTaskId: number | null;
   isNarrowViewport: boolean;
   onClose: () => void;
   onPreview: (version: Version) => void;
@@ -1005,6 +1007,7 @@ export function Inspector({
               taskId={detail.id}
               canWrite={canWrite}
               profiles={profiles}
+              focusConfirm={detail.id === focusConfirmTaskId}
               onPreview={onPreview}
             />
           ) : detail.workflow === 'm2' ? (
@@ -1090,6 +1093,7 @@ export function Workbench({
   detailRecord,
   detailProgress,
   detailState,
+  focusConfirmTaskId,
   versionCache,
   isNarrowViewport,
   previewOpen,
@@ -1147,6 +1151,7 @@ export function Workbench({
   detailRecord: DisplayTaskFile | undefined;
   detailProgress: Progress | null;
   detailState: string | undefined;
+  focusConfirmTaskId: number | null;
   versionCache: Record<number, Version>;
   isNarrowViewport: boolean;
   previewOpen: boolean;
@@ -1453,6 +1458,7 @@ export function Workbench({
         detailState={detailState}
         canWrite={canWrite}
         profiles={profiles}
+        focusConfirmTaskId={focusConfirmTaskId}
         isNarrowViewport={isNarrowViewport}
         onClose={onCloseDetail}
         onPreview={onOpenPreview}

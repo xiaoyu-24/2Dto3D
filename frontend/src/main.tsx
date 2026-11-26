@@ -563,7 +563,8 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   }
 
-  function openTask(taskId: number) {
+  function openTask(taskId: number, keepFocusConfirm = false) {
+    if (!keepFocusConfirm) setFocusConfirmTaskId(null);
     void api<Task>(`/tasks/${taskId}`)
       .then(setDetail)
       .catch((e) => report(e));
@@ -673,7 +674,7 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
 
   function handleFocusConfirm(taskId: number) {
     setFocusConfirmTaskId(taskId);
-    openTask(taskId);
+    openTask(taskId, true);
   }
 
   const pageTitles: Record<WorkspaceTab, string> = {
@@ -937,6 +938,7 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
               detailRecord={detailRecord}
               detailProgress={detailProgress}
               detailState={detailState}
+              focusConfirmTaskId={focusConfirmTaskId}
               versionCache={versionCache}
               isNarrowViewport={isNarrowViewport}
               previewOpen={Boolean(previewVersion)}
