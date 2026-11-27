@@ -14,12 +14,14 @@ from app.db import engine, one, rows
 from app.file_stream import archive_chunks, blob_chunks
 from app.m1_delivery import ARTIFACTS
 from app.m1_sample import encode_json
+from app.task_deletion import delete_version
 
 router = APIRouter(prefix="/api")
 User = Annotated[dict, Depends(current_user)]
-VERSION_SELECT = """SELECT v.*,s.batch_id,s.filename,LOWER(HEX(s.sha)) AS source_sha256,
+VERSION_SELECT = """SELECT v.*,s.batch_id,b.created_at AS batch_created_at,s.filename,LOWER(HEX(s.sha)) AS source_sha256,
     html.byte_count AS html_bytes,step.byte_count AS step_bytes,report.byte_count AS report_bytes
     FROM m2_version v JOIN product_task t ON t.id=v.task_id JOIN source_file s ON s.id=t.source_id
+    JOIN upload_batch b ON b.id=s.batch_id
     LEFT JOIN file_bytes html ON html.sha=v.html_sha LEFT JOIN file_bytes step ON step.sha=v.step_sha
     LEFT JOIN file_bytes report ON report.sha=v.report_sha"""
 
@@ -60,6 +62,8 @@ def passed_report(version):
 def metadata(version):
     result = {key: version[key] for key in ("id", "task_id", "project_id", "batch_id", "part_number", "version", "geometry_revision",
                                            "state", "filename", "source_sha256", "published_at")}
+    batch_dt = version.get("batch_created_at")
+    result["batch_created_at"] = batch_dt.isoformat(timespec="seconds") + "Z" if hasattr(batch_dt, "isoformat") else batch_dt
     result["geometry_sha256"] = version["geometry_sha"].hex() if version["geometry_sha"] else None
     result["files"] = {}
     html_ready = passed_check(version, "html")
@@ -93,6 +97,12 @@ def version_detail(version_id: int, user: User):
         return metadata(row)
 
 
+@router.delete("/versions/{version_id}")
+def remove_version(version_id: int, user: User):
+    with engine.begin() as conn:
+        return delete_version(conn, version_id, user["id"])
+
+
 def attachment(name):
     return {"Content-Disposition": f'attachment; filename="{name}"', "X-Content-Type-Options": "nosniff"}
 
@@ -109,6 +119,27 @@ def download(version_id: int, kind: str, user: User):
             **attachment(info["filename"]), "X-Content-SHA256": info["sha256"], "X-Delivery-State": version["state"],
             "Content-Length": str(info["byte_count"]),
         })
+
+
+@router.get("/artifacts/{version_id}-html/preview")
+def preview_html(version_id: int, user: User):
+    with engine.connect() as conn:
+        version = version_row(conn, version_id)
+        require_member(conn, version["project_id"], user["id"])
+        info = metadata(version)["files"].get("html")
+        if not info:
+            raise HTTPException(404, "当前版本没有可预览的 3D HTML")
+        return StreamingResponse(
+            blob_chunks(version["html_sha"], info["byte_count"]),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Disposition": f'inline; filename="{info["filename"]}"',
+                "X-Content-SHA256": info["sha256"],
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none';",
+                "Content-Length": str(info["byte_count"]),
+            },
+        )
 
 
 @router.post("/projects/{project_id}/zip")

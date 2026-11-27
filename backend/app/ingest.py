@@ -1,10 +1,12 @@
 import hashlib
+import json
 
 from fastapi import HTTPException
 from sqlalchemy import text
 
 from app.auth import require_member
 from app.db import engine, one
+from app.drawing_input import detect_source_kind
 
 MAX_PDF_BYTES = 32 * 1024 * 1024
 
@@ -28,17 +30,39 @@ def create_batch(project_id: int, user_id: int, request_key: str):
     return dict(batch)
 
 
-def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str, body: bytes, workflow="m1"):
+def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str, body: bytes,
+                workflow="m1", user_hint: str | None = None, profile_id: int | None = None):
     if len(body) > MAX_PDF_BYTES:
-        raise HTTPException(413, "PDF 不能超过 32 MiB")
-    if not body.startswith(b"%PDF-"):
-        raise HTTPException(422, "请选择有效的 PDF 文件")
+        raise HTTPException(413, "上传文件不能超过 32 MiB")
+    if workflow == "dynamic":
+        try:
+            source_kind = detect_source_kind(body)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+    else:
+        if not body.startswith(b"%PDF-"):
+            raise HTTPException(422, "请选择有效的 PDF 文件")
+        source_kind = "pdf"
+
+    hint = (user_hint or "").strip()[:1000] or None
     sha = hashlib.sha256(body).digest()
+    initial_stage = "dynamic_convert" if workflow == "dynamic" else "pdf_extract"
     with engine.begin() as conn:
         batch = one(conn, "SELECT project_id FROM upload_batch WHERE id=:id", id=batch_id)
         if not batch:
             raise HTTPException(404, "批次不存在")
         require_member(conn, batch["project_id"], user_id, write=True)
+        provider_name = None
+        if workflow == "dynamic" and profile_id is not None:
+            prof = one(
+                conn,
+                "SELECT id,name FROM project_model_profile WHERE id=:id AND project_id=:p AND enabled=TRUE",
+                id=profile_id,
+                p=batch["project_id"],
+            )
+            if not prof:
+                raise HTTPException(422, "所选模型供应商不存在或未启用")
+            provider_name = prof["name"]
         # Serialize only this batch. No source or queue row can escape this transaction.
         one(conn, "SELECT id FROM upload_batch WHERE id=:id FOR UPDATE", id=batch_id)
         source = one(conn, """SELECT id,sha FROM source_file
@@ -50,24 +74,34 @@ def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str
             source_id = source["id"]
         else:
             put_bytes(conn, body)
+            selection = {"workflow": workflow} if workflow in ("m2", "dynamic") else {}
+            if workflow == "dynamic":
+                selection["source_kind"] = source_kind
             source_id = conn.execute(text("""INSERT INTO source_file
                 (batch_id,client_file_key,filename,sha,selection_json,state)
                 VALUES (:batch,:key,:filename,:sha,:selection,'accepted')"""),
                 {"batch": batch_id, "key": client_file_key.encode(), "filename": filename, "sha": sha,
-                 "selection": '{"workflow":"m2"}' if workflow == "m2" else '{}'}).lastrowid
+                 "selection": json.dumps(selection, ensure_ascii=False)}).lastrowid
             task_id = conn.execute(text("""INSERT INTO product_task (source_id,scope_key,state,budget_cny)
                 SELECT :source,'file','queued',p.version_budget_cny FROM project p WHERE p.id=:project"""),
                 {"source": source_id, "project": batch["project_id"]}).lastrowid
-            idem = hashlib.sha256(f"{task_id}:pdf_extract:{sha.hex()}:pypdf-v1".encode()).digest()
+            if workflow == "dynamic":
+                conn.execute(text("""INSERT INTO dynamic_run
+                    (task_id,project_id,profile_id,provider_name,source_kind,user_hint,steps_json)
+                    VALUES (:task,:project,:profile_id,:provider_name,:kind,:hint,'[]')"""),
+                    {"task": task_id, "project": batch["project_id"], "profile_id": profile_id,
+                     "provider_name": provider_name, "kind": source_kind, "hint": hint})
+            gen = "dynamic-v1" if workflow == "dynamic" else "pypdf-v1"
+            idem = hashlib.sha256(f"{task_id}:{initial_stage}:{sha.hex()}:{gen}".encode()).digest()
             stage_id = conn.execute(text("""INSERT INTO task_stage
                 (task_id,stage_name,idem_key,input_sha,state)
-                VALUES (:task,'pdf_extract',:idem,:sha,'ready')"""),
-                {"task": task_id, "idem": idem, "sha": sha}).lastrowid
+                VALUES (:task,:stage_name,:idem,:sha,'ready')"""),
+                {"task": task_id, "stage_name": initial_stage, "idem": idem, "sha": sha}).lastrowid
             conn.execute(text("""INSERT INTO stage_event (stage_id,fence,kind,detail)
-                VALUES (:stage,0,'accepted',JSON_OBJECT('source_id',:source))"""),
-                {"stage": stage_id, "source": source_id})
+                VALUES (:stage,0,'accepted',JSON_OBJECT('source_id',:source,'workflow',:workflow))"""),
+                {"stage": stage_id, "source": source_id, "workflow": workflow})
         task = one(conn, """SELECT t.id AS task_id,s.id AS stage_id FROM product_task t
-            JOIN task_stage s ON s.task_id=t.id AND s.stage_name='pdf_extract'
+            JOIN task_stage s ON s.id=(SELECT MIN(id) FROM task_stage WHERE task_id=t.id)
             WHERE t.source_id=:source AND t.scope_key='file'""", source=source_id)
     # Leaving engine.begin() has committed; a failed commit never creates a receipt.
     return {"status": "accepted", "message": "已接收", "batch_id": batch_id,

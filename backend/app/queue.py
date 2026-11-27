@@ -13,7 +13,7 @@ def event(conn, stage, kind, detail):
 
 
 def claim(owner: str, *, cad=False, stage_id=None):
-    stages = "'m2_cad'" if cad else "'pdf_extract','vision_read','m2_read','m2_prepare'"
+    stages = "'m2_cad'" if cad else "'pdf_extract','vision_read','m2_read','m2_prepare','dynamic_convert'"
     with engine.begin() as conn:
         target = "AND id=:stage_id" if stage_id is not None else ""
         found = one(conn, f"""SELECT * FROM task_stage WHERE stage_name IN ({stages}) {target} AND

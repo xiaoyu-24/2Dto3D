@@ -1,0 +1,158 @@
+import json
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+
+from app.auth import current_user, require_member
+from app.db import engine, one
+from app.m1_sample import checked_blob
+from app.m2_versions import VERSION_SELECT, metadata
+from app.queue import event
+
+router = APIRouter(prefix="/api")
+User = Annotated[dict, Depends(current_user)]
+
+
+class ConfirmAnswer(BaseModel):
+    answer: str = Field(min_length=1, max_length=2000)
+
+
+class RerunRequest(BaseModel):
+    profile_id: int | None = Field(default=None, gt=0)
+    user_hint: str | None = Field(default=None, max_length=1000)
+
+
+def _load_dynamic_task(conn, task_id: int, user_id: int, *, write: bool = False):
+    row = one(conn, """SELECT r.*, t.state AS task_state, s.filename, LOWER(HEX(s.sha)) AS source_sha256,
+        q.id AS stage_id, q.state AS stage_state, q.attempts, q.error_text AS stage_error, q.output_sha,
+        u.login AS answered_by_login
+        FROM dynamic_run r
+        JOIN product_task t ON t.id=r.task_id
+        JOIN source_file s ON s.id=t.source_id
+        JOIN task_stage q ON q.task_id=t.id AND q.stage_name='dynamic_convert'
+        LEFT JOIN app_user u ON u.id=r.answered_by
+        WHERE r.task_id=:task""", task=task_id)
+    if not row:
+        raise HTTPException(404, "动态转化任务不存在")
+    require_member(conn, row["project_id"], user_id, write=write)
+    return row
+
+
+def _read_blob(conn, sha: bytes | None) -> bytes | None:
+    if not sha:
+        return None
+    item = one(conn, "SELECT body FROM file_bytes WHERE sha=:sha", sha=sha)
+    return checked_blob(item["body"], sha) if item else None
+
+
+@router.get("/tasks/{task_id}/dynamic")
+def dynamic_detail(task_id: int, user: User):
+    with engine.connect() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"])
+        manifest_raw = _read_blob(conn, row["output_sha"])
+        manifest = json.loads(manifest_raw) if manifest_raw else None
+        validation_raw = _read_blob(conn, row["validation_sha"])
+        validation = json.loads(validation_raw) if validation_raw else None
+        job_raw = _read_blob(conn, row["job_code_sha"])
+        job_code = job_raw.decode("utf-8", errors="replace") if job_raw else None
+        ver = one(conn, VERSION_SELECT + " WHERE v.task_id=:task", task=task_id)
+
+    return {
+        "task_id": row["task_id"],
+        "filename": row["filename"],
+        "source_kind": row["source_kind"],
+        "source_sha256": row["source_sha256"],
+        "state": row["task_state"],
+        "stage_state": row["stage_state"],
+        "attempts": row["attempts"],
+        "user_hint": row["user_hint"],
+        "part_number": row["part_number"],
+        "title": row["title"],
+        "profile_id": row["profile_id"],
+        "provider_name": row["provider_name"],
+        "model_protocol": row["model_protocol"],
+        "model_name": row["model_name"],
+        "error_text": row["error_text"] or row["stage_error"],
+        "pages": manifest.get("pages", []) if manifest else [],
+        "image_keys": list((manifest.get("images") or {}).keys()) if manifest else [],
+        "steps": json.loads(row["steps_json"]) if row["steps_json"] else [],
+        "pending_question": json.loads(row["pending_question"]) if row["pending_question"] else None,
+        "answer_text": row["answer_text"],
+        "answered_by": row["answered_by_login"],
+        "answered_at": row["answered_at"].isoformat(timespec="seconds") + "Z" if row["answered_at"] else None,
+        "usage": json.loads(row["usage_json"]) if row["usage_json"] else None,
+        "validation": validation,
+        "job_code": job_code,
+        "version": metadata(ver) if ver else None,
+    }
+
+
+@router.get("/tasks/{task_id}/dynamic/images/{key}")
+def dynamic_image(task_id: int, key: str, user: User):
+    with engine.connect() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"])
+        manifest_raw = _read_blob(conn, row["output_sha"])
+        manifest = json.loads(manifest_raw) if manifest_raw else {}
+        sha_hex = (manifest.get("images") or {}).get(key)
+        if not sha_hex:
+            raise HTTPException(404, "图像不存在")
+        body = _read_blob(conn, bytes.fromhex(sha_hex))
+        if not body:
+            raise HTTPException(404, "图像内容缺失")
+    return Response(body, media_type="image/png", headers={"X-Content-SHA256": sha_hex})
+
+
+@router.post("/tasks/{task_id}/dynamic/confirm")
+def confirm_dynamic(task_id: int, data: ConfirmAnswer, user: User):
+    answer_text = data.answer.strip()
+    if not answer_text:
+        raise HTTPException(422, "请填写确认内容")
+    with engine.begin() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"], write=True)
+        stage = one(conn, "SELECT * FROM task_stage WHERE id=:id FOR UPDATE", id=row["stage_id"])
+        if stage["state"] != "waiting" or not row["pending_question"]:
+            raise HTTPException(409, "当前任务没有待确认项")
+        conn.execute(text("""UPDATE dynamic_run SET
+            answer_text=:answer, answered_by=:user, answered_at=UTC_TIMESTAMP(6),
+            pending_question=NULL, error_text=NULL
+            WHERE task_id=:task"""),
+            {"answer": answer_text, "user": user["id"], "task": task_id})
+        conn.execute(text("""UPDATE task_stage SET state='ready', ready_at=UTC_TIMESTAMP(6),
+            error_code=NULL, error_text=NULL WHERE id=:id"""), {"id": stage["id"]})
+        conn.execute(text("UPDATE product_task SET state='queued' WHERE id=:id"), {"id": task_id})
+        event(conn, stage, "confirmation_resumed", {"operator_id": user["id"], "answer": answer_text[:200]})
+    return {"task_id": task_id, "resumed": True}
+
+
+@router.post("/tasks/{task_id}/dynamic/rerun")
+def rerun_dynamic(task_id: int, data: RerunRequest, user: User):
+    with engine.begin() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"], write=True)
+        stage = one(conn, "SELECT * FROM task_stage WHERE id=:id FOR UPDATE", id=row["stage_id"])
+        if stage["state"] == "running":
+            raise HTTPException(409, "当前任务正在执行中，请等待本轮结束后再切换模型重跑")
+        profile_id = data.profile_id
+        provider_name = None
+        if profile_id is not None:
+            prof = one(
+                conn,
+                "SELECT id,name FROM project_model_profile WHERE id=:id AND project_id=:p AND enabled=TRUE",
+                id=profile_id,
+                p=row["project_id"],
+            )
+            if not prof:
+                raise HTTPException(422, "所选模型供应商不存在或未启用")
+            provider_name = prof["name"]
+        next_hint = row["user_hint"] if data.user_hint is None else (data.user_hint.strip() or None)
+        conn.execute(text("""UPDATE dynamic_run SET
+            profile_id=:pid, provider_name=:pname, user_hint=:hint,
+            pending_question=NULL, error_text=NULL
+            WHERE task_id=:task"""),
+            {"pid": profile_id, "pname": provider_name, "hint": next_hint, "task": task_id})
+        conn.execute(text("""UPDATE task_stage SET state='ready', ready_at=UTC_TIMESTAMP(6),
+            error_code=NULL, error_text=NULL WHERE id=:id"""), {"id": stage["id"]})
+        conn.execute(text("UPDATE product_task SET state='queued' WHERE id=:id"), {"id": task_id})
+        event(conn, stage, "rerun_requested", {"operator_id": user["id"], "profile_id": profile_id, "provider_name": provider_name})
+    return {"task_id": task_id, "profile_id": profile_id, "provider_name": provider_name, "queued": True}

@@ -10,6 +10,7 @@ from pathlib import Path
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import engine, one
+from app.dynamic_work import fail_dynamic_stage, run_dynamic_stage
 from app.m1_read import read_stage, save_read
 from app.m2_work import fail_stage, run_stage as run_m2
 from app.m3_models import Deferred, defer
@@ -40,6 +41,12 @@ def process(stage):
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
     try:
+        if stage["stage_name"] == "dynamic_convert":
+            try:
+                return run_dynamic_stage(stage)
+            except Exception as error:
+                logger.warning("Dynamic stage %s failed: %s", stage["id"], str(error)[:300])
+                return fail_dynamic_stage(stage, str(error)[:1000])
         if stage["stage_name"] in ("m2_read", "m2_prepare"):
             try:
                 return run_m2(stage)

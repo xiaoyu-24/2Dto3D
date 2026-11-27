@@ -49,11 +49,14 @@ def logout_user(request: Request, response: Response):
     return {"ok": True}
 
 
-def require_member(conn, project_id: int, user_id: int, write=False):
+def require_member(conn, project_id: int, user_id: int, write=False, admin=False):
     member = one(conn, """SELECT role FROM project_member
         WHERE project_id=:project_id AND user_id=:user_id""",
         project_id=project_id, user_id=user_id)
     if not member:
         raise HTTPException(404, "项目不存在或无访问权限")
+    if admin and member["role"] != "admin":
+        raise HTTPException(403, "仅项目管理员可修改模型配置")
     if write and member["role"] == "reader":
         raise HTTPException(403, "当前账号只有查看权限")
+    return member["role"]

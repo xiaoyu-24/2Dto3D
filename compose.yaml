@@ -7,6 +7,11 @@ x-backend: &backend
     DB_USER: drawings
     DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in .env}
     COOKIE_SECURE: ${COOKIE_SECURE:-0}
+    MODEL_SECRET_KEY: ${MODEL_SECRET_KEY:-}
+    DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/anthropic}
+    DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+    DEEPSEEK_PROTOCOL: ${DEEPSEEK_PROTOCOL:-anthropic}
   init: true
 services:
   mysql:
@@ -43,14 +48,25 @@ services:
     command: ["python", "-m", "app.worker"]
     environment:
       <<: *backend-env
+      CAD_RUNNER_URL: http://cad-runner:8020
       M1_HARNESS_URL: http://vision:8011
       M3_BACKUP_HARNESS_URL: ${M3_BACKUP_HARNESS_URL:-}
       M1_VISION_PROJECT_ID: ${M1_VISION_PROJECT_ID:-1}
       M1_VISION_BUDGET_CNY: ${M1_VISION_BUDGET_CNY:-}
-    networks: [default, vision]
+    networks: [default, cad_internal, vision]
     depends_on:
       migrate: { condition: service_completed_successfully }
-      vision: { condition: service_started }
+      cad-runner: { condition: service_started }
+    restart: unless-stopped
+  cad-runner:
+    build: ./cad_runner
+    networks: [cad_internal]
+    read_only: true
+    init: true
+    tmpfs:
+      - /tmp:mode=1777,size=512m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     restart: unless-stopped
   vision:
     build: ./m0/harness
@@ -79,3 +95,5 @@ volumes:
   mysql-data:
 networks:
   vision:
+  cad_internal:
+    internal: true
