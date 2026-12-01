@@ -166,8 +166,8 @@ def check_ux_quality(restored, *, harness=None):
         raise ValueError(
             f"模型长宽比过大（整体包围盒 {xlen:.1f}×{ylen:.1f}×{zlen:.1f} mm，长宽比 {aspect_ratio:.1f}:1），"
             "在 3D 查看器中接头与细节会缩成像素点无法正常观看！对于长线束/网线/长电缆产品，"
-            "请在脚本中配置 HARNESS 断线总览（保留 1:1 真实全长 STEP 并自动生成双波浪断线总览与端部特写），"
-            f"或保留两端接头并控制展示总长（长宽比 <= {MAX_SLENDER_ASPECT_RATIO:.0f}:1）。"
+            "严禁在建模或 STEP 中直接截短线缆；请按图纸 1:1 真实全长建模并在脚本中配置 HARNESS，"
+            "由 HTML 查看器默认提供中段省略总览并通过工具栏「省略」按钮一键切换 1:1 真实全长与端部特写。"
         )
     return {
         "bbox_mm": [round(xlen, 3), round(ylen, 3), round(zlen, 3)],

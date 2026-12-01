@@ -6,3 +6,4 @@ node_modules/
 frontend/dist/
 output/
 .playwright-cli/
+*.local.md

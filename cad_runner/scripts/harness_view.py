@@ -13,14 +13,35 @@ _CABLE_INTERIOR_RE = re.compile(
 )
 
 
+def _merge_continuous(left, right_shifted):
+    """Fuse left and shifted right cable segments into a seamless solid without a mid-span seam."""
+    try:
+        fused = left.fuse(right_shifted)
+        if fused.Solids():
+            try:
+                cleaned = fused.clean()
+                if cleaned.Solids():
+                    return cleaned
+            except Exception:
+                return fused
+            return fused
+    except Exception:
+        pass
+    return cq.Compound.makeCompound([left, right_shifted])
+
+
 def prepare_harness(spec, parts, checks, web_part, labels=None):
     dimensions = {row["label"]: row for row in checks}
     diameter = dimensions[spec["diameter_check"]]["measured"]
     start, end = (cq.Vector(*point) for point in spec["omit"])
     direction = end - start
     span = direction.Length
-    gap = 1.6 * diameter
-    if not 0 < gap < span or not math.isfinite(span):
+    break_style = str(spec.get("break_style") or "continuous").strip().lower()
+    if break_style not in ("continuous", "broken"):
+        raise ValueError("HARNESS['break_style'] must be 'continuous' or 'broken'")
+    is_broken = break_style == "broken"
+    gap = (1.6 * diameter) if is_broken else 0.0
+    if not math.isfinite(span) or (is_broken and not 0 < gap < span) or (not is_broken and not span > 0):
         raise ValueError("The omitted span must be longer than the display gap")
     axis = direction.normalized()
     frame = cq.Plane(origin=start, normal=axis).location
@@ -133,14 +154,19 @@ def prepare_harness(spec, parts, checks, web_part, labels=None):
         limit = max(1e-6, middle.Volume() * 1e-7)
         if abs(prism.Volume() - middle.Volume()) > limit or middle.cut(prism).Volume() > limit:
             raise ValueError(f"The omitted cable layer is not straight and uniform: {name}")
-        # 保留左右两段断口的闭合实体端面，使双波浪两侧都能看见平整对称的多层同轴横截面
-        compact = cq.Compound.makeCompound([left.moved(frame), right.moved(frame).translate(shift)])
+        if is_broken:
+            # 图纸明确画了断线时保留左右两段断口的闭合实体端面，使双波浪两侧都能看见平整对称的多层同轴横截面
+            compact = cq.Compound.makeCompound([left.moved(frame), right.moved(frame).translate(shift)])
+        else:
+            # 图纸未画断线时将左右两段无缝衔接融合（gap=0），省略状态下中间连续不断开
+            right_local = right.translate(cq.Vector(0, 0, -span))
+            compact = _merge_continuous(left, right_local).moved(frame)
         mesh, _ = web_part(name, compact, color)
         short_meshes[name] = {key: mesh[key] for key in ("xyz", "index")}
 
     views = spec["views"]
     ids = [v["id"] for v in views]
-    if len(set(ids)) != len(ids) or set(ids) & {"overview", "whole", "free"}:
+    if len(set(ids)) != len(ids) or set(ids) & {"overview", "whole", "global", "free"}:
         raise ValueError("Use unique detail view IDs")
     for view in views:
         if not (view["span"] > 0 and cq.Vector(*view["direction"]).Length > 0):
@@ -149,6 +175,8 @@ def prepare_harness(spec, parts, checks, web_part, labels=None):
     return dict(
         start=start.toTuple(),
         gapEnd=(start + axis * gap).toTuple(),
+        axis=axis.toTuple(),
+        breakStyle=break_style,
         shift=shift.toTuple(),
         diameter=diameter,
         length=length["expected"],

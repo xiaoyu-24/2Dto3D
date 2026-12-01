@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from fastapi import HTTPException
 from sqlalchemy import bindparam, text
 
-from app.auth import require_member
+from app.auth import require_can_delete, require_member_access
 from app.db import one, rows
 
 _VERSION_SHA_FIELDS = (
@@ -187,7 +187,7 @@ def _purge_tasks(conn, task_ids: list[int], source_id: int, batch_id: int) -> se
 def delete_task(conn, task_id: int, user_id: int, *, delete_artifacts: bool = False) -> dict:
     task = one(
         conn,
-        """SELECT t.id, t.source_id, t.scope_key, t.deleted_at, s.batch_id, b.project_id
+        """SELECT t.id, t.source_id, t.scope_key, t.deleted_at, s.batch_id, b.project_id, b.user_id AS owner_user_id
            FROM product_task t
            JOIN source_file s ON s.id=t.source_id
            JOIN upload_batch b ON b.id=s.batch_id
@@ -196,7 +196,8 @@ def delete_task(conn, task_id: int, user_id: int, *, delete_artifacts: bool = Fa
     )
     if not task or task["deleted_at"] is not None:
         raise HTTPException(404, "任务不存在")
-    require_member(conn, task["project_id"], user_id, write=True)
+    access = require_member_access(conn, task["project_id"], user_id, write=True)
+    require_can_delete(access, task["owner_user_id"], user_id, detail="任务不存在")
 
     is_file_scope = task["scope_key"] in (b"file", "file")
     if is_file_scope:
@@ -241,16 +242,18 @@ def delete_task(conn, task_id: int, user_id: int, *, delete_artifacts: bool = Fa
 def delete_version(conn, version_id: int, user_id: int) -> dict:
     ver = one(
         conn,
-        """SELECT v.*, t.source_id, t.deleted_at, t.state AS task_state, s.batch_id
+        """SELECT v.*, t.source_id, t.deleted_at, t.state AS task_state, s.batch_id, b.user_id AS owner_user_id
            FROM m2_version v
            JOIN product_task t ON t.id=v.task_id
            JOIN source_file s ON s.id=t.source_id
+           JOIN upload_batch b ON b.id=s.batch_id
            WHERE v.id=:id FOR UPDATE""",
         id=version_id,
     )
     if not ver:
         raise HTTPException(404, "交付版本不存在")
-    require_member(conn, ver["project_id"], user_id, write=True)
+    access = require_member_access(conn, ver["project_id"], user_id, write=True)
+    require_can_delete(access, ver["owner_user_id"], user_id, detail="交付版本不存在")
 
     task_id = int(ver["task_id"])
     stages = rows(conn, "SELECT id, state FROM task_stage WHERE task_id=:tid FOR UPDATE", tid=task_id)

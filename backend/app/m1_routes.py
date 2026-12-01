@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from app.file_stream import blob_chunks
 from sqlalchemy import text
 
-from app.auth import current_user, require_member
+from app.auth import current_user, require_member_access, require_owner_if_own
 from app.db import engine, one
 from app.m1_acceptance import VERSION
 from app.m1_delivery import ARTIFACTS, delivery_metadata, filename, load_delivery
@@ -21,11 +21,12 @@ User = Annotated[dict, Depends(current_user)]
 
 
 def task_scope(conn, task_id, user_id, write=False):
-    task = one(conn, """SELECT t.state, s.sha, b.project_id, s.selection_json FROM product_task t
+    task = one(conn, """SELECT t.state, s.sha, b.project_id, b.user_id AS owner_user_id, s.selection_json FROM product_task t
         JOIN source_file s ON s.id=t.source_id JOIN upload_batch b ON b.id=s.batch_id WHERE t.id=:id""", id=task_id)
     if not task:
         raise HTTPException(404, "任务不存在")
-    require_member(conn, task["project_id"], user_id, write=write)
+    access = require_member_access(conn, task["project_id"], user_id, write=write)
+    require_owner_if_own(access, task["owner_user_id"], user_id, detail="任务不存在")
     if task["sha"].hex() != SOURCE or json.loads(task["selection_json"]).get("workflow") == "m2":
         raise HTTPException(404, "本次 M1 读图仅用于指定的四针样本")
     return task

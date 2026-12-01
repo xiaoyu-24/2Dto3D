@@ -109,6 +109,8 @@ def checks(parts):
     result = run_cad_job(long_cable, python_executable=str(CAD_PYTHON), timeout_seconds=60)
     assert result["ok"] is False
     assert "长宽比" in result["error"] or "省略" in result["error"]
+    assert "HARNESS" in result["error"]
+    assert "80" not in result["error"] and "控制展示总长" not in result["error"]
 
 
 @pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
@@ -263,6 +265,10 @@ def checks(parts):
     assert "EdgesGeometry" in html
     assert "createHarnessView" in html
     assert 'id="clipPos"' in html
+    assert 'id="omit"' in html
+    assert "button.tool-toggle[hidden]{display:none}" in html
+    assert "全局视角" in html
+    assert "setOmitted" in html
     m = re.search(r'<script type="application/json" id="model">(.*?)</script>', html, re.S)
     assert m is not None
     scene = json.loads(m.group(1))
@@ -275,6 +281,75 @@ def checks(parts):
     }
     assert "cableMeshes" in scene["harness"]
     assert set(scene["harness"]["cableMeshes"]) == {"Jacket", "Core1"}
+    # Default break_style is continuous (no gap, no break mark)
+    assert scene["harness"]["breakStyle"] == "continuous"
+    assert scene["harness"]["gapEnd"] == scene["harness"]["start"]
+
+    # Explicit broken style (when 2D drawing itself shows a break) keeps gap & break mark
+    broken_job = harness_job.replace(
+        '"omit": [(0, 0, 50), (0, 0, 4970)],',
+        '"omit": [(0, 0, 50), (0, 0, 4970)],\n    "break_style": "broken",',
+    )
+    res_broken = run_cad_job(broken_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res_broken["ok"] is True, res_broken
+    html_broken = base64.b64decode(res_broken["html_b64"]).decode("utf-8")
+    m2 = re.search(r'<script type="application/json" id="model">(.*?)</script>', html_broken, re.S)
+    assert m2 is not None
+    scene_broken = json.loads(m2.group(1))
+    assert scene_broken["harness"]["breakStyle"] == "broken"
+    assert scene_broken["harness"]["gapEnd"] != scene_broken["harness"]["start"]
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_non_harness_html_keeps_omit_button_hidden():
+    from cad_runner.sandbox import run_cad_job
+
+    res = run_cad_job(VALID_PLATE_JOB, python_executable=str(CAD_PYTHON), timeout_seconds=60)
+    assert res["ok"] is True, res
+    html = base64.b64decode(res["html_b64"]).decode("utf-8")
+    assert 'id="omit"' in html
+    assert "hidden" in html.split('id="omit"', 1)[1].split(">", 1)[0]
+    assert "function createHarnessView" not in html
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_harness_rejects_reserved_global_view_id():
+    from cad_runner.sandbox import run_cad_job
+
+    bad_view_id_job = """
+import cadquery as cq
+
+PRODUCT = "Bad-Global-View-Harness"
+TITLE = "保留视角 ID 校验测试"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 2
+LABELS = {"Shell": "接头", "Jacket": "外被"}
+HARNESS = {
+    "omit": [(0, 0, 40), (0, 0, 960)],
+    "cable_parts": ["Jacket"],
+    "length_check": "总长 (mm)",
+    "length_label": "含头总长",
+    "diameter_check": "线缆外径 (mm)",
+    "views": [
+        {"id": "global", "label": "重复全局", "target": [0, 0, 15], "direction": [1, 0, 0], "span": 30, "badge": True},
+    ],
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    a.add(cq.Workplane("XY").circle(7.0).extrude(30), name="Shell", color=cq.Color(0.62, 0.66, 0.70))
+    a.add(cq.Workplane("XY", origin=(0, 0, 30)).circle(3.2).extrude(970), name="Jacket", color=cq.Color(0.09, 0.26, 0.20))
+    return a
+
+def checks(parts):
+    zmax = max(s.BoundingBox().zmax for s in parts.values())
+    zmin = min(s.BoundingBox().zmin for s in parts.values())
+    yield "总长 (mm)", 1000.0, zmax - zmin, 0.1
+    yield "线缆外径 (mm)", 6.4, parts["Jacket"].BoundingBox().xlen, 0.05
+"""
+    res = run_cad_job(bad_view_id_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res["ok"] is False
+    assert "unique detail view" in (res.get("error") or "").lower() or "view" in (res.get("error") or "").lower()
 
 
 @pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")

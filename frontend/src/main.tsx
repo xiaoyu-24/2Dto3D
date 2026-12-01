@@ -1,7 +1,9 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError } from './api';
+import { AccessControlPanel } from './AccessControlPanel';
 import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './ModelConfigPanel';
+import { ChangePasswordModal, ForcePasswordChangeModal, type AuthUser } from './PasswordModal';
 import { PreviewModal } from './PreviewModal';
 import { Versions, type Version } from './Versions';
 import {
@@ -20,14 +22,118 @@ import {
 } from './Workbench';
 import './style.css';
 
-type User = { id: number; login: string };
-type Project = { id: number; name: string; role: string };
+type User = AuthUser;
+type Project = { id: number; name: string; role: string; view_scope?: 'all' | 'own' };
 type Receipt = { task_id: number; reused: boolean; message: string };
-type WorkspaceTab = 'workbench' | 'versions' | 'model';
+type WorkspaceTab = 'workbench' | 'versions' | 'model' | 'access';
+
+const ROLE_TEXT: Record<string, string> = {
+  admin: '项目管理员',
+  operator: '操作员',
+  reader: '只读',
+};
 
 const ALLOWED_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
 const ALLOWED_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 const ACTIVE_BATCH_POLL_LIMIT = 8;
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function createRequestKey(): string {
+  const c = globalThis.crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof c?.getRandomValues === 'function') {
+    c.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function sha256HexFallback(buffer: ArrayBuffer): string {
+  const src = new Uint8Array(buffer);
+  const len = src.length;
+  const paddedLen = Math.ceil((len + 9) / 64) * 64;
+  const data = new Uint8Array(paddedLen);
+  data.set(src);
+  data[len] = 0x80;
+  const view = new DataView(data.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(len / 0x20000000), false);
+  view.setUint32(paddedLen - 4, (len << 3) >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((n) => n.toString(16).padStart(8, '0')).join('');
+}
+
+async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  if (globalThis.crypto?.subtle?.digest) {
+    const hash = await globalThis.crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('');
+  }
+  return sha256HexFallback(buffer);
+}
 
 function isSupportedDrawing(file: File): boolean {
   const ext = fileExt(file.name);
@@ -145,11 +251,20 @@ function App() {
       </main>
     );
   }
-  return <Workspace user={user} onLogout={() => setUser(null)} />;
+  return <Workspace user={user} onUserChange={setUser} onLogout={() => setUser(null)} />;
 }
 
-function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
+function Workspace({
+  user,
+  onUserChange,
+  onLogout,
+}: {
+  user: User;
+  onUserChange: (next: User) => void;
+  onLogout: () => void;
+}) {
   const [projects, setProjects] = useState<Project[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectId, setProjectId] = useState(0);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('workbench');
   const [railExpanded, setRailExpanded] = useState<boolean>(() => {
@@ -160,8 +275,8 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     }
   });
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [modelCfg, setModelCfg] = useState<ModelConfigState | null>(null);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [uploadProfileId, setUploadProfileId] = useState<string>('');
@@ -231,6 +346,14 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
   const project = projects.find((p) => p.id === projectId);
   const canWrite = Boolean(project && project.role !== 'reader');
   const isAdmin = Boolean(project && project.role === 'admin');
+  const viewScope: 'all' | 'own' = project?.role === 'admin' ? 'all' : (project?.view_scope ?? 'all');
+  const canManageAccess = Boolean(user.is_admin || projects.some((p) => p.role === 'admin'));
+
+  useEffect(() => {
+    if (!isAdmin && activeTab === 'model') {
+      setActiveTab('workbench');
+    }
+  }, [isAdmin, activeTab]);
 
   const report = useCallback(
     (e: unknown, target: 'upload' | 'progress' = 'progress') => {
@@ -245,14 +368,24 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     [onLogout],
   );
 
-  useEffect(() => {
-    api<Project[]>('/projects')
+  const reloadProjects = useCallback(() => {
+    if (user.must_change_password) return Promise.resolve();
+    return api<Project[]>('/projects')
       .then((items) => {
         setProjects(items);
-        setProjectId(items[0]?.id || 0);
+        setProjectsLoaded(true);
+        setProjectId((prev) => (prev && items.some((p) => p.id === prev) ? prev : (items[0]?.id || 0)));
       })
       .catch((e) => report(e));
-  }, [report]);
+  }, [report, user.must_change_password]);
+
+  useEffect(() => {
+    if (user.must_change_password) {
+      setBatchesLoading(false);
+      return;
+    }
+    void reloadProjects();
+  }, [reloadProjects, user.must_change_password]);
 
   const refreshBatchesAndDetails = useCallback(
     async (pid: number, scope: 'active' | number) => {
@@ -378,15 +511,15 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     };
   }, [batchesMap, versionCache]);
 
-  // Lock body scroll only when detail is open in narrow modal mode.
+  // Lock body scroll while the modal detail drawer is open.
   useEffect(() => {
-    if (!detail || !isNarrowViewport) return;
+    if (!detail) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
     };
-  }, [detail, isNarrowViewport]);
+  }, [detail]);
 
   // Global keyboard shortcuts & layered Esc dismissal.
   useEffect(() => {
@@ -418,11 +551,6 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
           }
           return;
         }
-        if (shortcutsOpen) {
-          event.preventDefault();
-          setShortcutsOpen(false);
-          return;
-        }
         if (detail) {
           event.preventDefault();
           setDetail(null);
@@ -432,14 +560,6 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
 
       if (inInput || event.ctrlKey || event.metaKey || event.altKey) return;
       if (previewVersion || pendingDeleteTask) return;
-
-      if (event.key === '?') {
-        event.preventDefault();
-        setShortcutsOpen((v) => !v);
-        return;
-      }
-
-      if (shortcutsOpen) return;
 
       if (activeTab === 'workbench') {
         if ((event.key === 'n' || event.key === 'N') && canWrite) {
@@ -484,7 +604,6 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
   const allRecentJobs = recentFiles.flatMap((file) => [file, ...file.products]);
   const globalActiveCount = allRecentJobs.filter((job) => classifyJob(job) === 'active').length;
   const globalConfirmCount = allRecentJobs.filter((job) => classifyJob(job) === 'confirm').length;
-  const globalFailedCount = allRecentJobs.filter((job) => classifyJob(job) === 'failed').length;
   const sidebarActiveCount = globalActiveCount + globalConfirmCount;
 
   let scopedFiles: DisplayTaskFile[] = [];
@@ -560,15 +679,14 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     try {
       const created = await api<{ id: number }>(`/projects/${projectId}/batches`, {
         method: 'POST',
-        body: JSON.stringify({ request_key: crypto.randomUUID() }),
+        body: JSON.stringify({ request_key: createRequestKey() }),
       });
       const receipts: string[] = [];
       const failures: string[] = [];
       for (const file of selected) {
         try {
           if (file.size > MAX_FILE_BYTES) throw new Error('单份图纸不能超过 32 MiB');
-          const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-          const key = Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('');
+          const key = await sha256Hex(await file.arrayBuffer());
           const data = new FormData();
           data.append('client_file_key', key);
           data.append('file', file);
@@ -729,16 +847,11 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
     workbench: '批量工作台',
     versions: '3D 成品库',
     model: '模型供应商',
+    access: '用户与权限',
   };
 
   const pickerDisabled = uploadBusy || batchesLoading || !projectId;
   const hasVisibleFailures = scopedJobs.some((job) => job.stage_state === 'failed');
-
-  function jumpToWorkbenchFilter(bucket: StatusBucket) {
-    setActiveTab('workbench');
-    setProgressScope('active');
-    setStatusFilter(bucket);
-  }
 
   const isWorkbenchDesktop = activeTab === 'workbench' && !isNarrowViewport;
 
@@ -793,22 +906,44 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
             </svg>
             <span className="nav-label">成品库</span>
           </button>
-          <button
-            type="button"
-            className={`nav-button ${activeTab === 'model' ? 'active' : ''}`}
-            data-tooltip="模型供应商"
-            title={railExpanded ? undefined : '模型供应商'}
-            aria-label="模型供应商"
-            onClick={() => setActiveTab('model')}
-          >
-            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-              <circle cx="5.5" cy="4.5" r="1.5" fill="currentColor" />
-              <circle cx="10.5" cy="8" r="1.5" fill="currentColor" />
-              <circle cx="6.5" cy="11.5" r="1.5" fill="currentColor" />
-            </svg>
-            <span className="nav-label">模型供应商</span>
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              className={`nav-button ${activeTab === 'model' ? 'active' : ''}`}
+              data-tooltip="模型供应商"
+              data-testid="nav-model-config"
+              title={railExpanded ? undefined : '模型供应商'}
+              aria-label="模型供应商"
+              onClick={() => setActiveTab('model')}
+            >
+              <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                <circle cx="5.5" cy="4.5" r="1.5" fill="currentColor" />
+                <circle cx="10.5" cy="8" r="1.5" fill="currentColor" />
+                <circle cx="6.5" cy="11.5" r="1.5" fill="currentColor" />
+              </svg>
+              <span className="nav-label">模型供应商</span>
+            </button>
+          )}
+          {canManageAccess && (
+            <button
+              type="button"
+              className={`nav-button ${activeTab === 'access' ? 'active' : ''}`}
+              data-tooltip="用户与权限"
+              data-testid="nav-access-control"
+              title={railExpanded ? undefined : '用户与权限'}
+              aria-label="用户与权限"
+              onClick={() => setActiveTab('access')}
+            >
+              <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="6" cy="5.2" r="2.3" stroke="currentColor" strokeWidth="1.4" />
+                <path d="M2.2 13c.5-2.2 2-3.4 3.8-3.4s3.3 1.2 3.8 3.4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                <circle cx="11.5" cy="5.8" r="1.7" stroke="currentColor" strokeWidth="1.3" />
+                <path d="M10.4 9.7c1.6.2 2.9 1.2 3.4 3.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+              </svg>
+              <span className="nav-label">用户与权限</span>
+            </button>
+          )}
         </nav>
 
         <div className="rail-footer">
@@ -857,53 +992,19 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
               >
                 {projects.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.name} ({p.role})
+                    {p.name} ({ROLE_TEXT[p.role] || p.role})
                   </option>
                 ))}
               </select>
             )}
-          </div>
-
-          <div className="topbar-counts" aria-label="全局任务状态计数">
-            <button
-              type="button"
-              className={`topbar-count tone-info ${activeTab === 'workbench' && progressScope === 'active' && statusFilter === 'active' ? 'is-active' : ''}`}
-              onClick={() => jumpToWorkbenchFilter('active')}
-            >
-              <span className="count-glyph" aria-hidden="true">●</span>
-              <span>进行中</span>
-              <strong className="num">{globalActiveCount}</strong>
-            </button>
-            <button
-              type="button"
-              className={`topbar-count tone-warn ${activeTab === 'workbench' && progressScope === 'active' && statusFilter === 'confirm' ? 'is-active' : ''}`}
-              onClick={() => jumpToWorkbenchFilter('confirm')}
-            >
-              <span className="count-glyph" aria-hidden="true">▲</span>
-              <span>待确认</span>
-              <strong className="num">{globalConfirmCount}</strong>
-            </button>
-            <button
-              type="button"
-              className={`topbar-count tone-err ${activeTab === 'workbench' && progressScope === 'active' && statusFilter === 'failed' ? 'is-active' : ''}`}
-              onClick={() => jumpToWorkbenchFilter('failed')}
-            >
-              <span className="count-glyph" aria-hidden="true">✕</span>
-              <span>失败</span>
-              <strong className="num">{globalFailedCount}</strong>
-            </button>
+            {project && viewScope === 'own' && activeTab !== 'access' && (
+              <span className="scope-chip" data-testid="own-scope-badge" title="您在此项目中仅可查看与操作本人上传的图纸与 3D 成品">
+                仅看本人上传
+              </span>
+            )}
           </div>
 
           <div className="topbar-right">
-            <button
-              type="button"
-              className="icon-btn topbar-help-btn"
-              aria-label="快捷键速查"
-              title="快捷键速查 (?)"
-              onClick={() => setShortcutsOpen(true)}
-            >
-              ?
-            </button>
             <div className="account-dropdown" ref={accountMenuRef}>
               <button
                 type="button"
@@ -912,18 +1013,28 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
                 aria-haspopup="menu"
                 onClick={() => setAccountMenuOpen((v) => !v)}
               >
-                <span className="account-login" title={user.login}>
-                  {user.login}
+                <span className="account-login" title={user.display_name ? `${user.display_name} (${user.login})` : user.login}>
+                  {user.display_name || user.login}
                 </span>
-                <span className="role-chip">{project?.role || '—'}</span>
                 <span aria-hidden="true">▾</span>
               </button>
               {accountMenuOpen && (
                 <div className="account-menu" role="menu">
                   <div className="account-menu-meta">
                     <span className="mono">{user.login}</span>
-                    <span>{project?.role || '—'}</span>
+                    <span>{ROLE_TEXT[project?.role || ''] || project?.role || '未分配项目'}</span>
                   </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="account-menu-item"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      setChangePwdOpen(true);
+                    }}
+                  >
+                    修改密码
+                  </button>
                   <button
                     type="button"
                     role="menuitem"
@@ -964,16 +1075,30 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
             >
               成品库
             </button>
-            <button
-              type="button"
-              className={`mobile-nav-item ${activeTab === 'model' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveTab('model');
-                setMobileNavOpen(false);
-              }}
-            >
-              模型供应商
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                className={`mobile-nav-item ${activeTab === 'model' ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveTab('model');
+                  setMobileNavOpen(false);
+                }}
+              >
+                模型供应商
+              </button>
+            )}
+            {canManageAccess && (
+              <button
+                type="button"
+                className={`mobile-nav-item ${activeTab === 'access' ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveTab('access');
+                  setMobileNavOpen(false);
+                }}
+              >
+                用户与权限
+              </button>
+            )}
           </nav>
         )}
 
@@ -989,7 +1114,18 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
         )}
 
         <main className={`content ${activeTab === 'workbench' ? 'content-workbench' : ''}`}>
-          {activeTab === 'model' ? (
+          {activeTab === 'access' && canManageAccess ? (
+            <AccessControlPanel
+              currentUser={user}
+              activeProjectId={projectId}
+              onProjectsChanged={() => void reloadProjects()}
+            />
+          ) : projectId === 0 && projectsLoaded && !user.must_change_password ? (
+            <div className="card" style={{ margin: 20 }}>
+              <h2>尚未分配项目</h2>
+              <p className="muted">您当前尚未加入任何项目，请联系系统管理员在「用户与权限」中为您分配项目与访问权限。</p>
+            </div>
+          ) : activeTab === 'model' && isAdmin ? (
             projectId > 0 && (
               <ModelConfigPanel
                 projectId={projectId}
@@ -1005,6 +1141,9 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
                 key={projectId}
                 projectId={projectId}
                 canWrite={canWrite}
+                isProjectAdmin={isAdmin}
+                currentUserId={user.id}
+                viewScope={viewScope}
                 onPreview={setPreviewVersion}
                 onDeleted={() => {
                   void refreshBatchesAndDetails(projectId, progressScope);
@@ -1015,6 +1154,7 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
             <Workbench
               projectId={projectId}
               canWrite={canWrite}
+              isAdmin={isAdmin}
               batches={batches}
               batchesMap={batchesMap}
               batchesLoading={batchesLoading}
@@ -1034,7 +1174,7 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
               uploadError={uploadError}
               uploadProfileId={uploadProfileId}
               userHint={userHint}
-              profiles={profiles}
+              profiles={isAdmin ? profiles : []}
               modelCfg={modelCfg}
               progressNotice={progressNotice}
               progressError={progressError}
@@ -1044,7 +1184,6 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
               detailState={detailState}
               focusConfirmTaskId={focusConfirmTaskId}
               versionCache={versionCache}
-              isNarrowViewport={isNarrowViewport}
               previewOpen={Boolean(previewVersion)}
               deleteDialogOpen={Boolean(pendingDeleteTask)}
               pickerDisabled={pickerDisabled}
@@ -1171,67 +1310,26 @@ function Workspace({ user, onLogout }: { user: User; onLogout: () => void }) {
         </div>
       )}
 
-      {shortcutsOpen && (
-        <div
-          className="confirm-dialog-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setShortcutsOpen(false);
-          }}
-        >
-          <div
-            className="confirm-dialog shortcut-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="shortcut-dialog-title"
-          >
-            <div className="shortcut-dialog-head">
-              <h3 id="shortcut-dialog-title" style={{ margin: 0 }}>
-                快捷键速查
-              </h3>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="关闭快捷键速查"
-                onClick={() => setShortcutsOpen(false)}
-              >
-                ×
-              </button>
-            </div>
-            <dl className="shortcut-list">
-              <div className="shortcut-row">
-                <dt><kbd>N</kbd></dt>
-                <dd>展开 / 收起新建批次面板（工作台）</dd>
-              </div>
-              <div className="shortcut-row">
-                <dt><kbd>/</kbd></dt>
-                <dd>聚焦任务搜索框（工作台）</dd>
-              </div>
-              <div className="shortcut-row">
-                <dt><kbd>↑</kbd> / <kbd>↓</kbd></dt>
-                <dd>切换上一条 / 下一条任务或批次</dd>
-              </div>
-              <div className="shortcut-row">
-                <dt><kbd>Enter</kbd></dt>
-                <dd>打开当前聚焦行详情</dd>
-              </div>
-              <div className="shortcut-row">
-                <dt><kbd>P</kbd></dt>
-                <dd>预览当前已发布任务 3D 模型</dd>
-              </div>
-              <div className="shortcut-row">
-                <dt><kbd>Esc</kbd></dt>
-                <dd>按层级关闭菜单 / 预览 / 弹窗 / 检查器</dd>
-              </div>
-              <div className="shortcut-row">
-                <dt><kbd>?</kbd></dt>
-                <dd>打开或关闭此速查卡片</dd>
-              </div>
-            </dl>
-          </div>
-        </div>
-      )}
-
       {previewVersion && <PreviewModal version={previewVersion} onClose={() => setPreviewVersion(null)} />}
+      {user.must_change_password && (
+        <ForcePasswordChangeModal
+          user={user}
+          onChanged={(updated) => {
+            onUserChange(updated);
+            setProgressNotice('初始密码已修改，欢迎使用工作台。');
+          }}
+          onLogout={onLogout}
+        />
+      )}
+      {changePwdOpen && !user.must_change_password && (
+        <ChangePasswordModal
+          onClose={() => setChangePwdOpen(false)}
+          onSuccess={(updated) => {
+            onUserChange(updated);
+            setProgressNotice('登录密码已修改。');
+          }}
+        />
+      )}
     </div>
   );
 }

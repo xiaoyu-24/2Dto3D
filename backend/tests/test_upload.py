@@ -103,7 +103,7 @@ def test_login_logout_membership_and_read_only_permissions(client, account, m12)
         other_project = conn.execute(text("INSERT INTO project (name) VALUES ('private')")).lastrowid
         other_user = conn.execute(text("""INSERT INTO app_user (login,password_hash)
             VALUES (:login,'unused')"""), {"login": uuid.uuid4().hex}).lastrowid
-        conn.execute(text("INSERT INTO project_member VALUES (:p,:u,'operator')"), {"p": other_project, "u": other_user})
+        conn.execute(text("INSERT INTO project_member (project_id,user_id,role) VALUES (:p,:u,'operator')"), {"p": other_project, "u": other_user})
     other_batch = create_batch(other_project, other_user, uuid.uuid4().hex)["id"]
     other_task = accept_file(other_batch, other_user, "private", "M12.pdf", m12)["task_id"]
     assert client.get(f"/api/projects/{other_project}/batches").status_code == 404

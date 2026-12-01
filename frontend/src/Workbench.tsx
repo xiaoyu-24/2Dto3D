@@ -274,6 +274,7 @@ export function BatchRail({
 export function NewBatchPanel({
   open,
   canWrite,
+  isAdmin,
   pickerDisabled,
   isDragging,
   selected,
@@ -296,6 +297,7 @@ export function NewBatchPanel({
 }: {
   open: boolean;
   canWrite: boolean;
+  isAdmin: boolean;
   pickerDisabled: boolean;
   isDragging: boolean;
   selected: File[];
@@ -422,26 +424,28 @@ export function NewBatchPanel({
           </div>
         )}
 
-        <div className="new-batch-controls">
-          <label>
-            模型供应商
-            <select
-              value={uploadProfileId}
-              disabled={uploadBusy || batchesLoading}
-              onChange={(e) => onChangeProfile(e.target.value)}
-            >
-              <option value="">
-                默认激活供应商{modelCfg?.configured ? `（${modelCfg.provider_name || modelCfg.model_name}）` : ''}
-              </option>
-              {profiles
-                .filter((p) => p.enabled)
-                .map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name}（{p.model_name}）{p.is_default ? ' · 默认' : ''}
-                  </option>
-                ))}
-            </select>
-          </label>
+        <div className={`new-batch-controls ${isAdmin ? '' : 'is-no-profile'}`}>
+          {isAdmin && (
+            <label>
+              模型供应商
+              <select
+                value={uploadProfileId}
+                disabled={uploadBusy || batchesLoading}
+                onChange={(e) => onChangeProfile(e.target.value)}
+              >
+                <option value="">
+                  默认激活供应商{modelCfg?.configured ? `（${modelCfg.provider_name || modelCfg.model_name}）` : ''}
+                </option>
+                {profiles
+                  .filter((p) => p.enabled)
+                  .map((p) => (
+                    <option key={p.id} value={String(p.id)}>
+                      {p.name}（{p.model_name}）{p.is_default ? ' · 默认' : ''}
+                    </option>
+                  ))}
+              </select>
+            </label>
+          )}
           <label>
             备注 / 指定型号提示（可选）
             <input
@@ -750,7 +754,6 @@ export function TaskTable({
             const hasProducts = file.products.length > 0;
             const isExpanded = hasProducts && (expandedParents[file.task_id] ?? true);
             const cachedVer = file.version_id ? versionCache[file.version_id] : undefined;
-            const running = isRunningJob(file);
             const isSelected = selectedTaskId === file.task_id;
             const modelText = file.provider_name || file.model_name || '—';
 
@@ -803,7 +806,7 @@ export function TaskTable({
                 <td className="col-status">
                   <div className="task-status-cell">
                     <span className={`status ${file.state}`}>{states[file.state] || file.state}</span>
-                    {running && <div className="task-inline-progress" aria-hidden="true" />}
+                    {file.stage_state === 'running' && <div className="task-inline-progress" aria-hidden="true" />}
                   </div>
                 </td>
                 <td className="col-model">
@@ -847,7 +850,6 @@ export function TaskTable({
               {isExpanded &&
                 file.products.map((product) => {
                   const pVer = product.version_id ? versionCache[product.version_id] : undefined;
-                  const pRunning = isRunningJob(product);
                   const pSelected = selectedTaskId === product.task_id;
                   return (
                     <tr
@@ -878,7 +880,7 @@ export function TaskTable({
                       <td className="col-status">
                         <div className="task-status-cell">
                           <span className={`status ${product.state}`}>{states[product.state] || product.state}</span>
-                          {pRunning && <div className="task-inline-progress" aria-hidden="true" />}
+                          {product.stage_state === 'running' && <div className="task-inline-progress" aria-hidden="true" />}
                         </div>
                       </td>
                       <td className="col-model">—</td>
@@ -930,7 +932,6 @@ export function Inspector({
   canWrite,
   profiles,
   focusConfirmTaskId,
-  isNarrowViewport,
   onClose,
   onPreview,
   onRequestDelete,
@@ -942,25 +943,26 @@ export function Inspector({
   canWrite: boolean;
   profiles: ModelProfile[];
   focusConfirmTaskId: number | null;
-  isNarrowViewport: boolean;
   onClose: () => void;
   onPreview: (version: Version) => void;
   onRequestDelete: (target: DeleteTarget) => void;
 }) {
-  function renderBody() {
-    if (!detail) {
-      return (
-        <div className="inspector-empty">
-          <div className="inspector-empty-box">
-            <strong>选择左侧任务查看详情</strong>
-            <span className="muted">单击任意任务行即可展开图纸对照、STEP 校验与转化轨迹</span>
-          </div>
-        </div>
-      );
-    }
+  if (!detail) return null;
 
-    return (
-      <>
+  return (
+    <div
+      className="drawer-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <section
+        className="detail-drawer"
+        data-testid="detail-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`任务 #${detail.id} 详情`}
+      >
         <div className="drawer-head">
           <div className="drawer-head-title">
             <h2 className="num">#{detail.id}</h2>
@@ -992,8 +994,8 @@ export function Inspector({
               type="button"
               className="icon-btn"
               onClick={onClose}
-              aria-label="收起详情检查器"
-              title="收起 (Esc)"
+              aria-label="关闭详情"
+              title="关闭 (Esc)"
             >
               ×
             </button>
@@ -1029,43 +1031,15 @@ export function Inspector({
             )
           )}
         </div>
-      </>
-    );
-  }
-
-  if (isNarrowViewport && !detail) return null;
-
-  const pane = (
-    <section
-      className={isNarrowViewport ? 'detail-drawer' : 'inspector-pane'}
-      data-testid="detail-drawer"
-      role={isNarrowViewport ? 'dialog' : undefined}
-      aria-modal={isNarrowViewport ? 'true' : undefined}
-      aria-label={detail ? `任务 #${detail.id} 详情` : '任务详情检查器'}
-    >
-      {renderBody()}
-    </section>
+      </section>
+    </div>
   );
-
-  if (isNarrowViewport) {
-    return (
-      <div
-        className="drawer-backdrop"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
-        }}
-      >
-        {pane}
-      </div>
-    );
-  }
-
-  return pane;
 }
 
 export function Workbench({
   projectId,
   canWrite,
+  isAdmin,
   batches,
   batchesMap,
   batchesLoading,
@@ -1095,7 +1069,6 @@ export function Workbench({
   detailState,
   focusConfirmTaskId,
   versionCache,
-  isNarrowViewport,
   previewOpen,
   deleteDialogOpen,
   pickerDisabled,
@@ -1124,6 +1097,7 @@ export function Workbench({
 }: {
   projectId: number;
   canWrite: boolean;
+  isAdmin: boolean;
   batches: BatchRef[];
   batchesMap: Record<number, Batch>;
   batchesLoading: boolean;
@@ -1153,7 +1127,6 @@ export function Workbench({
   detailState: string | undefined;
   focusConfirmTaskId: number | null;
   versionCache: Record<number, Version>;
-  isNarrowViewport: boolean;
   previewOpen: boolean;
   deleteDialogOpen: boolean;
   pickerDisabled: boolean;
@@ -1289,6 +1262,7 @@ export function Workbench({
         <NewBatchPanel
           open={newBatchOpen}
           canWrite={canWrite}
+          isAdmin={isAdmin}
           pickerDisabled={pickerDisabled}
           isDragging={isDragging}
           selected={selected}
@@ -1459,7 +1433,6 @@ export function Workbench({
         canWrite={canWrite}
         profiles={profiles}
         focusConfirmTaskId={focusConfirmTaskId}
-        isNarrowViewport={isNarrowViewport}
         onClose={onCloseDetail}
         onPreview={onOpenPreview}
         onRequestDelete={onRequestDelete}

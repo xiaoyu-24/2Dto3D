@@ -255,7 +255,7 @@ def test_history_immutable_checks_zip_and_cross_project(client, account):
         outsider = conn.execute(text("INSERT INTO app_user (login,password_hash) VALUES (:login,:hash)"),
                                 {"login": uuid.uuid4().hex, "hash": password_hash.hash("qa-only-passphrase")}).lastrowid
         project = conn.execute(text("INSERT INTO project(name) VALUES ('other')")).lastrowid
-        conn.execute(text("INSERT INTO project_member VALUES (:project,:user,'operator')"), {"project": project, "user": outsider})
+        conn.execute(text("INSERT INTO project_member (project_id,user_id,role) VALUES (:project,:user,'operator')"), {"project": project, "user": outsider})
     _, foreign, _ = seed_version(project, outsider, "outside")
     path = f"/api/projects/{account['project']}"
     search = client.get(f"{path}/versions", params={"batch_id": own["batch_id"], "part_number": "own", "version": "A0-M2"}).json()

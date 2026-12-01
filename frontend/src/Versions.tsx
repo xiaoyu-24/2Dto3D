@@ -4,7 +4,11 @@ import { api } from './api';
 type Artifact = { id: string; filename: string; sha256: string; byte_count: number };
 export type Version = {
   id: number;
+  task_id?: number;
   batch_id: number;
+  owner_user_id?: number;
+  owner_login?: string;
+  filename?: string;
   batch_created_at?: string | null;
   published_at?: string | null;
   part_number: string;
@@ -234,11 +238,17 @@ function VersionRowMenu({
 export function Versions({
   projectId,
   canWrite,
+  isProjectAdmin = false,
+  currentUserId,
+  viewScope = 'all',
   onPreview,
   onDeleted,
 }: {
   projectId: number;
   canWrite: boolean;
+  isProjectAdmin?: boolean;
+  currentUserId?: number;
+  viewScope?: 'all' | 'own';
   onPreview?: (version: Version) => void;
   onDeleted?: () => void;
 }) {
@@ -367,6 +377,7 @@ export function Versions({
           <div className="versions-head-title">
             <h2>3D 成品结果库</h2>
             <span className="count num">共 {versions.length} 条</span>
+            {viewScope === 'own' && <span className="scope-chip">仅看本人上传</span>}
           </div>
           <form className="versions-inline-filter" onSubmit={applyFilters}>
             <input
@@ -474,7 +485,7 @@ export function Versions({
                           <VersionRowMenu
                             version={item}
                             isOpen={openMenuId === item.id}
-                            canWrite={canWrite}
+                            canWrite={canWrite && (isProjectAdmin || !item.owner_user_id || item.owner_user_id === currentUserId)}
                             busy={busy}
                             onToggle={() => setOpenMenuId((prev) => (prev === item.id ? null : item.id))}
                             onClose={() => setOpenMenuId(null)}

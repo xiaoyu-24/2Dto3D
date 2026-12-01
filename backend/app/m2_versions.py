@@ -9,19 +9,21 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from app.auth import current_user, require_member
+from app.auth import current_user, require_member_access, require_owner_if_own
 from app.db import engine, one, rows
 from app.file_stream import archive_chunks, blob_chunks
 from app.m1_delivery import ARTIFACTS
-from app.m1_sample import encode_json
+from app.m1_sample import checked_blob, encode_json
 from app.task_deletion import delete_version
 
 router = APIRouter(prefix="/api")
 User = Annotated[dict, Depends(current_user)]
-VERSION_SELECT = """SELECT v.*,s.batch_id,b.created_at AS batch_created_at,s.filename,LOWER(HEX(s.sha)) AS source_sha256,
+VERSION_SELECT = """SELECT v.*,s.batch_id,b.user_id AS owner_user_id,owner_u.login AS owner_login,
+    b.created_at AS batch_created_at,s.filename,LOWER(HEX(s.sha)) AS source_sha256,
     html.byte_count AS html_bytes,step.byte_count AS step_bytes,report.byte_count AS report_bytes
     FROM m2_version v JOIN product_task t ON t.id=v.task_id JOIN source_file s ON s.id=t.source_id
     JOIN upload_batch b ON b.id=s.batch_id
+    LEFT JOIN app_user owner_u ON owner_u.id=b.user_id
     LEFT JOIN file_bytes html ON html.sha=v.html_sha LEFT JOIN file_bytes step ON step.sha=v.step_sha
     LEFT JOIN file_bytes report ON report.sha=v.report_sha"""
 
@@ -60,7 +62,8 @@ def passed_report(version):
 
 
 def metadata(version):
-    result = {key: version[key] for key in ("id", "task_id", "project_id", "batch_id", "part_number", "version", "geometry_revision",
+    result = {key: version[key] for key in ("id", "task_id", "project_id", "batch_id", "owner_user_id", "owner_login",
+                                           "part_number", "version", "geometry_revision",
                                            "state", "filename", "source_sha256", "published_at")}
     batch_dt = version.get("batch_created_at")
     result["batch_created_at"] = batch_dt.isoformat(timespec="seconds") + "Z" if hasattr(batch_dt, "isoformat") else batch_dt
@@ -82,10 +85,12 @@ def versions(project_id: int, user: User, batch_id: Annotated[int | None, Query(
              part_number: Annotated[str | None, Query(max_length=160)] = None,
              version: Annotated[str | None, Query(max_length=192)] = None):
     with engine.connect() as conn:
-        require_member(conn, project_id, user["id"])
-        found = rows(conn, VERSION_SELECT + """ WHERE v.project_id=:project AND (:batch IS NULL OR s.batch_id=:batch)
+        access = require_member_access(conn, project_id, user["id"])
+        owner_clause = "AND b.user_id=:uid" if access["view_scope"] == "own" else ""
+        found = rows(conn, VERSION_SELECT + f""" WHERE v.project_id=:project {owner_clause}
+            AND (:batch IS NULL OR s.batch_id=:batch)
             AND (:part IS NULL OR v.part_number=:part) AND (:version IS NULL OR v.version=:version)
-            ORDER BY v.id DESC LIMIT 100""", project=project_id, batch=batch_id, part=part_number, version=version)
+            ORDER BY v.id DESC LIMIT 100""", project=project_id, uid=user["id"], batch=batch_id, part=part_number, version=version)
         return [metadata(row) for row in found]
 
 
@@ -93,8 +98,167 @@ def versions(project_id: int, user: User, batch_id: Annotated[int | None, Query(
 def version_detail(version_id: int, user: User):
     with engine.connect() as conn:
         row = version_row(conn, version_id)
-        require_member(conn, row["project_id"], user["id"])
+        access = require_member_access(conn, row["project_id"], user["id"])
+        require_owner_if_own(access, row["owner_user_id"], user["id"], detail="交付版本不存在")
         return metadata(row)
+
+
+def _read_checked_json(conn, sha: bytes | None):
+    if not sha:
+        return None
+    item = one(conn, "SELECT body FROM file_bytes WHERE sha=:sha", sha=sha)
+    if not item:
+        return None
+    return json.loads(checked_blob(item["body"], sha))
+
+
+def _drawing_items_from_dynamic(task_id: int, manifest: dict | None) -> list[dict]:
+    if not manifest:
+        return []
+    images = manifest.get("images") or {}
+    if not images:
+        return []
+    ordered_keys: list[str] = []
+    for page in manifest.get("pages") or []:
+        key = page.get("image_key")
+        if key and key in images and key not in ordered_keys:
+            ordered_keys.append(key)
+    for key in images:
+        if key not in ordered_keys:
+            ordered_keys.append(key)
+
+    items: list[dict] = []
+    for key in ordered_keys:
+        if key.startswith("page-"):
+            page_no = key[5:]
+            label = f"原图第 {page_no} 页"
+            short_label = f"P{page_no}"
+            kind = "page"
+        elif key.startswith("zoom-"):
+            label = f"局部放大 {key}"
+            short_label = f"Z{key[5:]}"
+            kind = "zoom"
+        else:
+            label = f"局部放大 {key}"
+            short_label = key[:6]
+            kind = "zoom"
+        items.append({
+            "key": key,
+            "label": label,
+            "short_label": short_label,
+            "kind": kind,
+            "url": f"/api/tasks/{task_id}/dynamic/images/{key}",
+        })
+    return items
+
+
+def _drawing_items_from_evidence(task_id: int, evidence: dict | None, prefix: str) -> list[dict]:
+    if not evidence:
+        return []
+    images = evidence.get("images") or {}
+    if not images:
+        return []
+    regions = evidence.get("regions") or {}
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for page in evidence.get("pages") or []:
+        key = page.get("image_key")
+        if not key or key not in images or key in seen:
+            continue
+        seen.add(key)
+        num = page.get("number")
+        items.append({
+            "key": key,
+            "label": f"原图第 {num} 页" if num is not None else key,
+            "short_label": f"P{num}" if num is not None else key[:6],
+            "kind": "page",
+            "url": f"/api/tasks/{task_id}/{prefix}/images/{key}",
+        })
+
+    for key in images:
+        if key in seen:
+            continue
+        seen.add(key)
+        region = regions.get(key) or {}
+        title = region.get("title") or key
+        items.append({
+            "key": key,
+            "label": str(title),
+            "short_label": str(key)[:6],
+            "kind": "zoom",
+            "url": f"/api/tasks/{task_id}/{prefix}/images/{key}",
+        })
+    return items
+
+
+@router.get("/versions/{version_id}/drawing")
+def version_drawing(version_id: int, user: User):
+    with engine.connect() as conn:
+        row = version_row(conn, version_id)
+        access = require_member_access(conn, row["project_id"], user["id"])
+        require_owner_if_own(access, row["owner_user_id"], user["id"], detail="交付版本不存在")
+        task_id = row["task_id"]
+        workflow = "none"
+        items: list[dict] = []
+        validation = None
+
+        dyn = one(
+            conn,
+            """SELECT r.validation_sha, q.output_sha
+               FROM dynamic_run r
+               LEFT JOIN task_stage q ON q.task_id=r.task_id AND q.stage_name='dynamic_convert'
+               WHERE r.task_id=:task""",
+            task=task_id,
+        )
+        if dyn:
+            manifest = _read_checked_json(conn, dyn["output_sha"])
+            items = _drawing_items_from_dynamic(task_id, manifest)
+            val_raw = _read_checked_json(conn, dyn["validation_sha"])
+            if isinstance(val_raw, dict):
+                validation = {
+                    "solids": val_raw.get("solids"),
+                    "checks": val_raw.get("checks") or [],
+                    "notes": val_raw.get("notes") or [],
+                }
+            if items:
+                workflow = "dynamic"
+
+        if not items:
+            m2_stage = one(
+                conn,
+                """SELECT q.output_sha
+                   FROM product_task t
+                   JOIN product_task file_task ON file_task.source_id=t.source_id AND file_task.scope_key='file'
+                   JOIN task_stage q ON q.task_id=file_task.id AND q.stage_name='m2_read'
+                   WHERE t.id=:task""",
+                task=task_id,
+            )
+            if m2_stage and m2_stage["output_sha"]:
+                items = _drawing_items_from_evidence(task_id, _read_checked_json(conn, m2_stage["output_sha"]), "m2")
+                if items:
+                    workflow = "m2"
+
+        if not items:
+            m1_stage = one(
+                conn,
+                "SELECT output_sha FROM task_stage WHERE task_id=:task AND stage_name='vision_read'",
+                task=task_id,
+            )
+            if m1_stage and m1_stage["output_sha"]:
+                items = _drawing_items_from_evidence(task_id, _read_checked_json(conn, m1_stage["output_sha"]), "m1")
+                if items:
+                    workflow = "m1"
+
+    return {
+        "version_id": row["id"],
+        "task_id": task_id,
+        "filename": row["filename"],
+        "source_sha256": row["source_sha256"],
+        "workflow": workflow,
+        "images": items,
+        "validation": validation,
+    }
 
 
 @router.delete("/versions/{version_id}")
@@ -111,7 +275,8 @@ def attachment(name):
 def download(version_id: int, kind: str, user: User):
     with engine.connect() as conn:
         version = version_row(conn, version_id)
-        require_member(conn, version["project_id"], user["id"])
+        access = require_member_access(conn, version["project_id"], user["id"])
+        require_owner_if_own(access, version["owner_user_id"], user["id"], detail="交付版本不存在")
         info = metadata(version)["files"].get(kind)
         if not info:
             raise HTTPException(404, "该文件当前不可下载")
@@ -125,7 +290,8 @@ def download(version_id: int, kind: str, user: User):
 def preview_html(version_id: int, user: User):
     with engine.connect() as conn:
         version = version_row(conn, version_id)
-        require_member(conn, version["project_id"], user["id"])
+        access = require_member_access(conn, version["project_id"], user["id"])
+        require_owner_if_own(access, version["owner_user_id"], user["id"], detail="交付版本不存在")
         info = metadata(version)["files"].get("html")
         if not info:
             raise HTTPException(404, "当前版本没有可预览的 3D HTML")
@@ -147,10 +313,12 @@ def package(project_id: int, data: ZipInput, user: User):
     buffer = SpooledTemporaryFile(max_size=1024 * 1024)
     manifest = []
     with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
-        require_member(conn, project_id, user["id"])
+        access = require_member_access(conn, project_id, user["id"])
         selected = [version_row(conn, version_id) for version_id in dict.fromkeys(data.version_ids)]
         if any(row["project_id"] != project_id for row in selected):
             raise HTTPException(404, "交付版本不属于当前项目")
+        for row in selected:
+            require_owner_if_own(access, row["owner_user_id"], user["id"], detail="交付版本不存在")
         for row in selected:
             entry = metadata(row)
             for kind, artifact in entry["files"].items():

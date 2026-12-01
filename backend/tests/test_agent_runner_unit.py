@@ -285,3 +285,16 @@ def test_agent_runner_caps_excessive_zoom_calls():
     assert len(outcome["zooms"]) == MAX_ZOOMS
 
 
+def test_system_prompt_enforces_full_length_harness_and_omit_button():
+    from app.agent_runner import SYSTEM_PROMPT
+
+    assert "HARNESS" in SYSTEM_PROMPT
+    assert "省略" in SYSTEM_PROMPT
+    assert "真实全长" in SYSTEM_PROMPT
+    assert "break_style" in SYSTEM_PROMPT
+    assert "continuous" in SYSTEM_PROMPT
+    assert "broken" in SYSTEM_PROMPT
+    assert "80–200 mm" not in SYSTEM_PROMPT
+    assert "缩短中间纯直线缆" not in SYSTEM_PROMPT
+
+

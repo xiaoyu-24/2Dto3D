@@ -23,6 +23,7 @@ button:hover,summary:hover,details[open] summary{background:var(--brand-soft);co
 button.tool-toggle{width:auto;padding:0 10px;display:inline-flex;align-items:center;gap:5px;font-size:12.5px;font-weight:600;border-color:var(--border);color:var(--text-muted)}
 button.tool-toggle.active{background:var(--brand);border-color:var(--brand);color:#fff}
 button.tool-toggle.active:hover{background:var(--brand-dark);color:#fff}
+button.tool-toggle[hidden]{display:none}
 .clip-range{width:96px;accent-color:var(--brand);cursor:pointer;margin:0 4px}
 .clip-range[hidden]{display:none}
 .sep{width:1px;height:20px;background:var(--border);margin:0 4px}
@@ -78,6 +79,7 @@ select{border:1px solid var(--border);border-radius:var(--r-md);height:32px;padd
 <footer>
   <label class="view">视角<select id="view"><option value="home">初始视角</option><option value="front">前视 (−Y)</option><option value="back">后视 (+Y)</option><option value="left">左视 (−X)</option><option value="right">右视 (+X)</option><option value="top">顶视 (+Z)</option><option value="bottom">底视 (−Z)</option><option value="free" disabled>自由视角</option></select></label>
   <div class="tools">
+    <button id="omit" class="tool-toggle" title="开启或关闭线束中段省略（切换断线总览与 1:1 真实全长）" aria-pressed="false" hidden><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2 10h4M14 10h4M8 4c2 3.5-2 8.5 0 12M12 4c2 3.5-2 8.5 0 12" stroke-linecap="round"/></svg>省略</button>
     <button id="edges" class="tool-toggle active" title="显示或隐藏工程棱线" aria-pressed="true"><span data-icon="EdgesIcon"></span>棱线</button>
     <button id="clip" class="tool-toggle" title="剖切查看内部结构" aria-pressed="false"><span data-icon="SliceIcon"></span>剖切</button>
     <input id="clipPos" class="clip-range" type="range" min="0.05" max="0.95" step="0.01" value="0.50" hidden aria-label="剖切位置">
@@ -249,6 +251,12 @@ function start(){
   canvas.addEventListener('pointermove',e=>{if(e.buttons)$('view').value='free'});
   $('in').onclick=()=>zoom(1.25);$('out').onclick=()=>zoom(.8);$('fit').onclick=canvas.ondblclick=()=>setView(initialView);
   $('view').onchange=e=>setView(e.target.value);
+  $('omit').onclick=()=>{
+    if(!harnessView)return;
+    harnessView.setOmitted(!harnessView.isOmitted());
+    if(clipEnabled)updateClipPlane();
+    render();
+  };
   $('edges').onclick=()=>{
     showEdges=!showEdges;
     $('edges').classList.toggle('active',showEdges);

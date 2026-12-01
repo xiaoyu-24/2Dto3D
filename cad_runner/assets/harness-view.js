@@ -1,7 +1,8 @@
 function createHarnessView(spec, meshes, group, camera, controls, canvas, selectView){
   const vec=values=>new T.Vector3(...values);
   const start=vec(spec.start), gapEnd=vec(spec.gapEnd), shift=vec(spec.shift);
-  const axis=gapEnd.clone().sub(start).normalize(), up=vec(data.up).normalize();
+  const isBroken=spec.breakStyle==='broken';
+  const axis=(spec.axis?vec(spec.axis):gapEnd.clone().sub(start)).normalize(), up=vec(data.up).normalize();
   const side=new T.Vector3().crossVectors(axis,up);
   if(side.lengthSq()<1e-6)side.crossVectors(axis,Math.abs(axis.x)<.8?vec([1,0,0]):vec([0,1,0]));
   side.normalize();
@@ -33,9 +34,11 @@ function createHarnessView(spec, meshes, group, camera, controls, canvas, select
   place(true);
   const shortBox=new T.Box3().setFromObject(group);
   const select=$('view');
+  const omitBtn=$('omit');
+  if(omitBtn)omitBtn.hidden=false;
   const option=(id,title)=>new Option(title,id);
   const free=option('free','自由视角');free.disabled=true;
-  select.replaceChildren(option('overview','断线总览'),...spec.views.map(v=>option(v.id,v.label)),option('whole','真实全长'),free);
+  select.replaceChildren(option('global','全局视角'),...spec.views.map(v=>option(v.id,v.label)),free);
   const main=canvas.parentElement;
   const length=document.createElement('div');length.className='harness-length';
   const title=document.createElement('strong'),status=document.createElement('small');
@@ -53,7 +56,14 @@ function createHarnessView(spec, meshes, group, camera, controls, canvas, select
     if(point.clone().sub(start).dot(axis)>0)point.add(shift);
     return {button,point};
   });
-  let mode='',frameWidth=1,frameHeight=1;
+  let omitted=true,inDetail=false,frameWidth=1,frameHeight=1;
+  const isOmitted=()=>omitted&&!inDetail;
+  function syncOmitButton(){
+    if(!omitBtn)return;
+    const active=isOmitted();
+    omitBtn.classList.toggle('active',active);
+    omitBtn.setAttribute('aria-pressed',String(active));
+  }
   function resize(w,h){
     if(!w||!h)return;
     const aspect=w/h,half=Math.max(frameHeight,frameWidth/aspect)/2;
@@ -61,8 +71,12 @@ function createHarnessView(spec, meshes, group, camera, controls, canvas, select
     camera.updateProjectionMatrix();
   }
   function setView(id){
-    mode=id;
-    const compact=id==='overview',detail=spec.views.find(v=>v.id===id);
+    let detail=spec.views.find(v=>v.id===id)||null;
+    if(id==='overview'){omitted=true;detail=null}
+    else if(id==='whole'){omitted=false;detail=null}
+    else if(id==='global'){detail=null}
+    inDetail=!!detail;
+    const compact=isOmitted();
     place(compact);
     const box=compact?shortBox:fullBox;
     const target=detail?vec(detail.target):box.getCenter(new T.Vector3());
@@ -85,19 +99,24 @@ function createHarnessView(spec, meshes, group, camera, controls, canvas, select
       frameWidth=extent(right)*(compact?1.24:1.10);
       frameHeight=Math.max(extent(vertical)*1.32,spec.diameter*3);
     }
-    resize(canvas.clientWidth,canvas.clientHeight);controls.update();select.value=id;
-    length.hidden=!!detail;
-    status.textContent=compact?'中段省略':`STEP 实测 ${spec.measuredLength.toLocaleString('zh-CN',{maximumFractionDigits:4})} mm`;
+    resize(canvas.clientWidth,canvas.clientHeight);controls.update();
+    select.value=detail?detail.id:'global';
+    length.hidden=inDetail;
+    status.textContent=compact?(isBroken?'中段省略':'中段连续省略'):`STEP 实测 ${spec.measuredLength.toLocaleString('zh-CN',{maximumFractionDigits:4})} mm`;
+    syncOmitButton();
+  }
+  function setOmitted(next){
+    setView(next?'overview':'whole');
   }
   function screen(point){
     const p=point.clone().project(camera);
     return {x:(p.x+1)*canvas.clientWidth/2,y:(1-p.y)*canvas.clientHeight/2,z:p.z};
   }
   function annotate(){
-    const compact=mode==='overview',a=screen(start),b=screen(gapEnd);
+    const compact=isOmitted(),a=screen(start),b=screen(gapEnd);
     const dx=b.x-a.x,dy=b.y-a.y,separation=Math.hypot(dx,dy);
     const cableVisible=changed.some(entry=>entry.mesh.visible);
-    wave.style.display=compact&&cableVisible&&separation>5&&Math.abs(a.z)<=1?'':'none';
+    wave.style.display=isBroken&&compact&&cableVisible&&separation>5&&Math.abs(a.z)<=1?'':'none';
     if(wave.style.display!=='none'){
       const w=separation*.86,h=Math.max(12,spec.diameter*canvas.clientHeight*camera.zoom/(camera.top-camera.bottom)*1.35);
       Object.assign(wave.style,{width:`${w}px`,height:`${h}px`,left:`${(a.x+b.x)/2}px`,top:`${(a.y+b.y)/2}px`,
@@ -113,5 +132,5 @@ function createHarnessView(spec, meshes, group, camera, controls, canvas, select
       }
     }
   }
-  return {setView,resize,annotate,currentBox:()=>mode==='overview'?shortBox:fullBox};
+  return {setView,setOmitted,isOmitted,resize,annotate,currentBox:()=>isOmitted()?shortBox:fullBox};
 }

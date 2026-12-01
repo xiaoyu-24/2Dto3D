@@ -251,6 +251,23 @@ def test_dynamic_image_upload_convert_confirm_and_preview(account, client):
     assert b"Plate-6" in preview.content
     assert "connect-src 'none'" in preview.headers.get("content-security-policy", "")
 
+    # Version drawing comparison endpoint returns drawing images & validation checks
+    drawing = client.get(f"/api/versions/{ver_id}/drawing")
+    assert drawing.status_code == 200, drawing.text
+    drawing_body = drawing.json()
+    assert drawing_body["version_id"] == ver_id
+    assert drawing_body["task_id"] == task_id
+    assert drawing_body["workflow"] == "dynamic"
+    assert drawing_body["filename"] == "plate.png"
+    assert len(drawing_body["images"]) >= 1
+    assert drawing_body["images"][0]["key"] == "page-1"
+    assert drawing_body["images"][0]["kind"] == "page"
+    img_res = client.get(drawing_body["images"][0]["url"])
+    assert img_res.status_code == 200
+    assert img_res.headers["content-type"].startswith("image/png")
+    assert drawing_body["validation"]["solids"] == 1
+    assert len(drawing_body["validation"]["checks"]) == 1
+
     # Download STEP & Report & ZIP all work
     assert client.get(f"/api/artifacts/{ver_id}-step/download").status_code == 200
     assert client.get(f"/api/artifacts/{ver_id}-report/download").status_code == 200

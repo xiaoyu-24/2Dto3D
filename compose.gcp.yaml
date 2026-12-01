@@ -1,0 +1,26 @@
+services:
+  mysql:
+    command:
+      - --max-allowed-packet=256M
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+00:00
+      - --innodb-buffer-pool-size=128M
+      - --performance-schema=OFF
+    mem_limit: 900m
+    memswap_limit: 1400m
+  api:
+    mem_limit: 512m
+    memswap_limit: 1024m
+  worker:
+    mem_limit: 1024m
+    memswap_limit: 2048m
+  cad-runner:
+    environment:
+      OMP_NUM_THREADS: "2"
+    mem_limit: 1800m
+    memswap_limit: 3000m
+  web:
+    ports: !override
+      - "0.0.0.0:80:80"
+    mem_limit: 128m

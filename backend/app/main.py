@@ -6,7 +6,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.auth import current_user, login_user, logout_user, require_member
+from app.admin_routes import router as admin_router
+from app.auth import (
+    current_user,
+    current_user_allow_password_change,
+    login_user,
+    logout_user,
+    require_member_access,
+    require_owner_if_own,
+)
 from app.db import engine, one, rows
 from app.ingest import MAX_PDF_BYTES, accept_file, create_batch
 from app.dynamic_routes import router as dynamic_router
@@ -17,12 +25,14 @@ from app.model_config import router as model_config_router
 from app.task_deletion import delete_task
 
 app = FastAPI(title="图纸任务平台")
+app.include_router(admin_router)
 app.include_router(m1_router)
 app.include_router(m2_router)
 app.include_router(version_router)
 app.include_router(model_config_router)
 app.include_router(dynamic_router)
 User = Annotated[dict, Depends(current_user)]
+SessionUser = Annotated[dict, Depends(current_user_allow_password_change)]
 
 
 @app.middleware("http")
@@ -66,15 +76,22 @@ def logout(request: Request, response: Response):
 
 
 @app.get("/api/me")
-def me(user: User):
+def me(user: SessionUser):
     return user
 
 
 @app.get("/api/projects")
 def projects(user: User):
     with engine.connect() as conn:
-        return rows(conn, """SELECT p.id,p.name,m.role FROM project p
-            JOIN project_member m ON m.project_id=p.id WHERE m.user_id=:user ORDER BY p.id""", user=user["id"])
+        return rows(
+            conn,
+            """SELECT p.id,p.name,m.role,
+                      CASE WHEN m.role='admin' THEN 'all' ELSE m.view_scope END AS view_scope
+               FROM project p
+               JOIN project_member m ON m.project_id=p.id
+               WHERE m.user_id=:user ORDER BY p.id""",
+            user=user["id"],
+        )
 
 
 @app.post("/api/projects/{project_id}/batches")
@@ -89,16 +106,22 @@ def _iso_utc(value):
 @app.get("/api/projects/{project_id}/batches")
 def batches(project_id: int, user: User):
     with engine.connect() as conn:
-        require_member(conn, project_id, user["id"])
-        items = rows(conn, """SELECT id,created_at FROM upload_batch
-            WHERE project_id=:project
-              AND EXISTS (
-                SELECT 1 FROM source_file f
-                JOIN product_task t ON t.source_id=f.id AND t.scope_key='file'
-                WHERE f.batch_id=upload_batch.id AND t.deleted_at IS NULL
-              )
-            ORDER BY id DESC LIMIT 100""", project=project_id)
-    return [{"id": row["id"], "created_at": _iso_utc(row["created_at"])} for row in items]
+        access = require_member_access(conn, project_id, user["id"])
+        owner_clause = "AND upload_batch.user_id=:uid" if access["view_scope"] == "own" else ""
+        items = rows(
+            conn,
+            f"""SELECT id,user_id,created_at FROM upload_batch
+                WHERE project_id=:project {owner_clause}
+                  AND EXISTS (
+                    SELECT 1 FROM source_file f
+                    JOIN product_task t ON t.source_id=f.id AND t.scope_key='file'
+                    WHERE f.batch_id=upload_batch.id AND t.deleted_at IS NULL
+                  )
+                ORDER BY id DESC LIMIT 100""",
+            project=project_id,
+            uid=user["id"],
+        )
+    return [{"id": row["id"], "user_id": row["user_id"], "created_at": _iso_utc(row["created_at"])} for row in items]
 
 
 @app.post("/api/batches/{batch_id}/files", status_code=202)
@@ -118,10 +141,11 @@ def upload(batch_id: int, user: User,
 @app.get("/api/batches/{batch_id}")
 def batch_detail(batch_id: int, user: User):
     with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
-        batch = one(conn, "SELECT id,project_id,created_at FROM upload_batch WHERE id=:id", id=batch_id)
+        batch = one(conn, "SELECT id,project_id,user_id,created_at FROM upload_batch WHERE id=:id", id=batch_id)
         if not batch:
             raise HTTPException(404, "批次不存在")
-        require_member(conn, batch["project_id"], user["id"])
+        access = require_member_access(conn, batch["project_id"], user["id"])
+        require_owner_if_own(access, batch["user_id"], user["id"], detail="批次不存在")
         files = rows(conn, """SELECT f.id,f.filename,LOWER(HEX(f.sha)) AS sha256,f.state AS receipt,
             JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.workflow')) AS workflow,
             JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.source_kind')) AS source_kind,
@@ -147,7 +171,7 @@ def batch_detail(batch_id: int, user: User):
 
 
 def authorized_task(conn, task_id: int, user_id: int):
-    task = one(conn, """SELECT t.id,t.state,f.filename,b.project_id,s.id AS stage_id,s.state AS stage_state,
+    task = one(conn, """SELECT t.id,t.state,f.filename,b.project_id,b.user_id AS owner_user_id,s.id AS stage_id,s.state AS stage_state,
         s.attempts,s.error_text,LOWER(HEX(s.input_sha)) AS sha256,s.output_sha,
         JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.workflow')) AS workflow,
         COALESCE(p.part_number, r.part_number) AS part_number
@@ -159,7 +183,8 @@ def authorized_task(conn, task_id: int, user_id: int):
         WHERE t.id=:id AND t.deleted_at IS NULL""", id=task_id)
     if not task:
         raise HTTPException(404, "任务不存在")
-    require_member(conn, task["project_id"], user_id)
+    access = require_member_access(conn, task["project_id"], user_id)
+    require_owner_if_own(access, task["owner_user_id"], user_id, detail="任务不存在")
     return dict(task)
 
 

@@ -4,7 +4,7 @@ import json
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from app.auth import require_member
+from app.auth import require_member_access, require_owner_if_own
 from app.db import engine, one
 from app.drawing_input import detect_source_kind
 
@@ -20,14 +20,15 @@ def put_bytes(conn, body: bytes):
 
 def create_batch(project_id: int, user_id: int, request_key: str):
     with engine.begin() as conn:
-        require_member(conn, project_id, user_id, write=True)
+        access = require_member_access(conn, project_id, user_id, write=True)
         conn.execute(text("""INSERT INTO upload_batch (project_id,user_id,request_key)
             VALUES (:project,:user,:key) ON DUPLICATE KEY UPDATE id=upload_batch.id"""),
             {"project": project_id, "user": user_id, "key": request_key.encode()})
-        batch = one(conn, """SELECT id,project_id FROM upload_batch
+        batch = one(conn, """SELECT id,project_id,user_id FROM upload_batch
             WHERE project_id=:project AND request_key=:key""",
             project=project_id, key=request_key.encode())
-    return dict(batch)
+        require_owner_if_own(access, batch["user_id"], user_id, detail="批次不存在")
+    return {"id": batch["id"], "project_id": batch["project_id"]}
 
 
 def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str, body: bytes,
@@ -48,10 +49,11 @@ def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str
     sha = hashlib.sha256(body).digest()
     initial_stage = "dynamic_convert" if workflow == "dynamic" else "pdf_extract"
     with engine.begin() as conn:
-        batch = one(conn, "SELECT project_id FROM upload_batch WHERE id=:id", id=batch_id)
+        batch = one(conn, "SELECT project_id, user_id FROM upload_batch WHERE id=:id", id=batch_id)
         if not batch:
             raise HTTPException(404, "批次不存在")
-        require_member(conn, batch["project_id"], user_id, write=True)
+        access = require_member_access(conn, batch["project_id"], user_id, write=True)
+        require_owner_if_own(access, batch["user_id"], user_id, detail="批次不存在")
         provider_name = None
         if workflow == "dynamic" and profile_id is not None:
             prof = one(

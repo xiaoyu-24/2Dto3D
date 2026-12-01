@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from app.auth import current_user, require_member
+from app.auth import current_user, require_member_access, require_owner_if_own
 from app.db import engine, one
 from app.m1_sample import checked_blob
 from app.m2_versions import VERSION_SELECT, metadata
@@ -26,17 +26,20 @@ class RerunRequest(BaseModel):
 
 def _load_dynamic_task(conn, task_id: int, user_id: int, *, write: bool = False):
     row = one(conn, """SELECT r.*, t.state AS task_state, s.filename, LOWER(HEX(s.sha)) AS source_sha256,
+        b.user_id AS owner_user_id,
         q.id AS stage_id, q.state AS stage_state, q.attempts, q.error_text AS stage_error, q.output_sha,
         u.login AS answered_by_login
         FROM dynamic_run r
         JOIN product_task t ON t.id=r.task_id
         JOIN source_file s ON s.id=t.source_id
+        JOIN upload_batch b ON b.id=s.batch_id
         JOIN task_stage q ON q.task_id=t.id AND q.stage_name='dynamic_convert'
         LEFT JOIN app_user u ON u.id=r.answered_by
         WHERE r.task_id=:task""", task=task_id)
     if not row:
         raise HTTPException(404, "动态转化任务不存在")
-    require_member(conn, row["project_id"], user_id, write=write)
+    access = require_member_access(conn, row["project_id"], user_id, write=write)
+    require_owner_if_own(access, row["owner_user_id"], user_id, detail="动态转化任务不存在")
     return row
 
 

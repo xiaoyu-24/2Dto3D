@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
+import { DrawingViewer, type DrawingImageItem } from './DrawingViewer';
 import type { ModelProfile } from './ModelConfigPanel';
 import { VersionFiles, type Version } from './Versions';
 
@@ -75,13 +76,6 @@ const stepLabels: Record<string, string> = {
   failed: '转化失败',
 };
 
-const MIN_ZOOM = 0.25;
-const MAX_ZOOM = 8;
-
-function clampZoom(z: number): number {
-  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
-}
-
 function stepTone(kind: string): string {
   if (kind === 'cad_succeeded') return 'is-ok';
   if (kind === 'cad_failed' || kind === 'failed' || kind === 'model_error') return 'is-err';
@@ -119,215 +113,6 @@ async function copyText(text: string) {
     document.execCommand('copy');
     document.body.removeChild(el);
   }
-}
-
-function DrawingViewer({
-  taskId,
-  imageKeys,
-  activeImage,
-  onSelectImage,
-}: {
-  taskId: number;
-  imageKeys: string[];
-  activeImage: string;
-  onSelectImage: (key: string) => void;
-}) {
-  const canvasRef = useRef<HTMLDivElement | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const dragRef = useRef<{ active: boolean; startX: number; startY: number; origTx: number; origTy: number }>({
-    active: false,
-    startX: 0,
-    startY: 0,
-    origTx: 0,
-    origTy: 0,
-  });
-  const [scale, setScale] = useState(1);
-  const [tx, setTx] = useState(0);
-  const [ty, setTy] = useState(0);
-  const [isFitMode, setIsFitMode] = useState(true);
-  const [dragging, setDragging] = useState(false);
-
-  const imgSrc = `/api/tasks/${taskId}/dynamic/images/${activeImage}`;
-
-  const fitToWindow = useCallback(() => {
-    const box = canvasRef.current;
-    const img = imgRef.current;
-    if (!box || !img || !img.naturalWidth || !img.naturalHeight) return;
-    const cw = box.clientWidth;
-    const ch = box.clientHeight;
-    if (!cw || !ch) return;
-    const nextScale = clampZoom(Math.min((cw - 16) / img.naturalWidth, (ch - 16) / img.naturalHeight));
-    const nextTx = (cw - img.naturalWidth * nextScale) / 2;
-    const nextTy = (ch - img.naturalHeight * nextScale) / 2;
-    setScale(nextScale);
-    setTx(nextTx);
-    setTy(nextTy);
-    setIsFitMode(true);
-  }, []);
-
-  const zoomToOne = useCallback((anchorX?: number, anchorY?: number) => {
-    const box = canvasRef.current;
-    const img = imgRef.current;
-    if (!box || !img || !img.naturalWidth || !img.naturalHeight) {
-      setScale(1);
-      setTx(0);
-      setTy(0);
-      setIsFitMode(false);
-      return;
-    }
-    const cw = box.clientWidth;
-    const ch = box.clientHeight;
-    if (anchorX !== undefined && anchorY !== undefined && scale > 0) {
-      const ratio = 1 / scale;
-      setTx(anchorX - (anchorX - tx) * ratio);
-      setTy(anchorY - (anchorY - ty) * ratio);
-    } else {
-      setTx((cw - img.naturalWidth) / 2);
-      setTy((ch - img.naturalHeight) / 2);
-    }
-    setScale(1);
-    setIsFitMode(false);
-  }, [scale, tx, ty]);
-
-  const zoomBy = useCallback((factor: number, anchorX?: number, anchorY?: number) => {
-    const box = canvasRef.current;
-    if (!box) return;
-    const rect = box.getBoundingClientRect();
-    const mx = anchorX ?? rect.width / 2;
-    const my = anchorY ?? rect.height / 2;
-    setScale((prev) => {
-      const next = clampZoom(prev * factor);
-      if (next === prev) return prev;
-      const ratio = next / prev;
-      setTx((curTx) => mx - (mx - curTx) * ratio);
-      setTy((curTy) => my - (my - curTy) * ratio);
-      setIsFitMode(false);
-      return next;
-    });
-  }, []);
-
-  useEffect(() => {
-    setIsFitMode(true);
-  }, [taskId, activeImage]);
-
-  useEffect(() => {
-    const el = canvasRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      const rect = el.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
-      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-      zoomBy(factor, mx, my);
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [zoomBy]);
-
-  return (
-    <div className="drawing-viewer">
-      <div className="dv-thumbs" aria-label="图纸页面与局部图">
-        {imageKeys.map((key) => (
-          <button
-            key={key}
-            type="button"
-            className={`dv-thumb ${activeImage === key ? 'is-active' : ''}`}
-            title={imageTitle(key)}
-            aria-pressed={activeImage === key}
-            onClick={() => onSelectImage(key)}
-          >
-            <img src={`/api/tasks/${taskId}/dynamic/images/${key}`} alt={imageTitle(key)} loading="lazy" />
-            <span className="dv-thumb-label mono">{imageThumbLabel(key)}</span>
-          </button>
-        ))}
-      </div>
-
-      <div className="dv-stage">
-        <div className="dv-toolbar">
-          <div className="dv-toolbar-group">
-            <button type="button" className={`secondary btn-sm ${isFitMode ? 'is-active-tool' : ''}`} onClick={fitToWindow}>
-              适应
-            </button>
-            <button type="button" className={`secondary btn-sm ${!isFitMode && Math.abs(scale - 1) < 0.01 ? 'is-active-tool' : ''}`} onClick={() => zoomToOne()}>
-              1:1
-            </button>
-            <button type="button" className="secondary btn-sm" aria-label="缩小" onClick={() => zoomBy(0.8)}>
-              −
-            </button>
-            <button type="button" className="secondary btn-sm" aria-label="放大" onClick={() => zoomBy(1.25)}>
-              +
-            </button>
-          </div>
-          <a className="action-chip" href={imgSrc} target="_blank" rel="noreferrer">
-            新标签打开
-          </a>
-        </div>
-
-        <div
-          ref={canvasRef}
-          className={`dv-canvas ${dragging ? 'is-dragging' : ''}`}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.currentTarget.setPointerCapture(e.pointerId);
-            dragRef.current = {
-              active: true,
-              startX: e.clientX,
-              startY: e.clientY,
-              origTx: tx,
-              origTy: ty,
-            };
-            setDragging(true);
-          }}
-          onPointerMove={(e) => {
-            if (!dragRef.current.active) return;
-            const dx = e.clientX - dragRef.current.startX;
-            const dy = e.clientY - dragRef.current.startY;
-            setTx(dragRef.current.origTx + dx);
-            setTy(dragRef.current.origTy + dy);
-          }}
-          onPointerUp={(e) => {
-            if (!dragRef.current.active) return;
-            dragRef.current.active = false;
-            setDragging(false);
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          }}
-          onPointerCancel={() => {
-            dragRef.current.active = false;
-            setDragging(false);
-          }}
-          onDoubleClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (isFitMode) {
-              zoomToOne(e.clientX - rect.left, e.clientY - rect.top);
-            } else {
-              fitToWindow();
-            }
-          }}
-        >
-          <img
-            ref={imgRef}
-            className="dv-img"
-            src={imgSrc}
-            alt={imageTitle(activeImage)}
-            draggable={false}
-            onLoad={fitToWindow}
-            style={{
-              transform: `translate(${tx}px, ${ty}px) scale(${scale})`,
-              transformOrigin: '0 0',
-            }}
-          />
-        </div>
-
-        <div className="dv-foot">
-          <span className="num mono">{Math.round(scale * 100)}%</span>
-          <span>{imageTitle(activeImage)} · 滚轮缩放 / 拖拽平移 / 双击切换</span>
-        </div>
-      </div>
-    </div>
-  );
 }
 
 export function DynamicDetail({
@@ -495,6 +280,18 @@ export function DynamicDetail({
     if (shaTimerRef.current !== null) window.clearTimeout(shaTimerRef.current);
     shaTimerRef.current = window.setTimeout(() => setCopiedSha(false), 2000);
   }
+
+  const drawingItems: DrawingImageItem[] = useMemo(
+    () =>
+      (data?.image_keys ?? []).map((key) => ({
+        key,
+        label: imageTitle(key),
+        shortLabel: imageThumbLabel(key),
+        kind: key.startsWith('page-') ? 'page' : 'zoom',
+        url: `/api/tasks/${taskId}/dynamic/images/${key}`,
+      })),
+    [data?.image_keys, taskId],
+  );
 
   if (!data) return <p className="muted detail-loading">正在加载转化详情…</p>;
 
@@ -717,10 +514,9 @@ export function DynamicDetail({
       {activeTab === 'images' && (
         hasImages ? (
           <DrawingViewer
-            taskId={taskId}
-            imageKeys={data.image_keys}
-            activeImage={activeImage}
-            onSelectImage={setActiveImage}
+            items={drawingItems}
+            activeKey={activeImage}
+            onSelect={setActiveImage}
           />
         ) : (
           <p className="empty">暂无图纸或局部放大图像。</p>
