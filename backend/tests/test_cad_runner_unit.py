@@ -510,3 +510,427 @@ def checks(parts):
     assert "互穿" in err_inter or "重叠" in err_inter
 
 
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_build_pair_internal_audit_gate_enforced():
+    from cad_runner.sandbox import run_cad_job
+
+    # 1. Wired plug with NC pin + hollowed overmold -> PASSES and records validation["internal_audit"]
+    wired_with_nc_job = """
+import cadquery as cq
+
+PRODUCT = "Plug-NC-Pass"
+TITLE = "带空针合规接通插头"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 6
+LABELS = {"Overmold": "注塑外模", "Pins": "插针", "Copper": "铜导体"}
+MATERIALS = {"Overmold": "plastic_dark", "Pins": "metal_brass", "Copper": "metal_copper"}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    overmold = (
+        cq.Workplane("XY").box(24, 12, 14, centered=(True, True, False))
+        .cut(cq.Workplane("XY", origin=(-6, 0, 2)).box(2.2, 2.2, 14, centered=(True, True, False)))
+        .cut(cq.Workplane("XY", origin=(0, 0, 2)).box(2.2, 2.2, 14, centered=(True, True, False)))
+        .cut(cq.Workplane("XY", origin=(6, 0, 2)).box(2.2, 2.2, 14, centered=(True, True, False)))
+    )
+    pins = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(x, 0, 6)).box(2, 2, 12, centered=(True, True, False)).val()
+        for x in (-6, 0, 6)
+    ])
+    copper = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(x, 0, 2)).box(1.6, 1.6, 4.02, centered=(True, True, False)).val()
+        for x in (-6, 0)
+    ])
+    a.add(overmold, name="Overmold", color=cq.Color(0.15, 0.17, 0.19))
+    a.add(pins, name="Pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(copper, name="Copper", color=cq.Color(0.75, 0.45, 0.25))
+    return a
+
+def checks(parts):
+    yield "总宽 (mm)", 24.0, parts["Overmold"].BoundingBox().xlen, 0.05
+"""
+    res_pass = run_cad_job(wired_with_nc_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res_pass["ok"] is True, res_pass.get("error")
+    audit = res_pass["validation"].get("internal_audit") or {}
+    assert audit.get("status") == "pass"
+    assert audit.get("disconnected_pin_parts") == []
+    assert audit.get("pin_conductor_summary") == {"total_pins": 3, "connected_pins": 2}
+    assert isinstance(audit.get("elapsed_ms"), int)
+
+    # 2. Hidden unwired plug (pins touch hollowed overmold so old sanity passes, but copper stops 6 mm away) -> REJECTED
+    unwired_plug_job = """
+import cadquery as cq
+
+PRODUCT = "Plug-Unwired-Fail"
+TITLE = "未接线悬空插头"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 5
+LABELS = {"Overmold": "注塑外模", "Pins": "插针", "Copper": "铜导体"}
+MATERIALS = {"Overmold": "plastic_dark", "Pins": "metal_brass", "Copper": "metal_copper"}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    overmold = (
+        cq.Workplane("XY").box(18, 12, 20, centered=(True, True, False))
+        .cut(cq.Workplane("XY", origin=(-4, 0, 12)).box(2, 2, 10, centered=(True, True, False)))
+        .cut(cq.Workplane("XY", origin=(4, 0, 12)).box(2, 2, 10, centered=(True, True, False)))
+        .cut(cq.Workplane("XY", origin=(-4, 0, -1)).box(2, 2, 7, centered=(True, True, False)))
+        .cut(cq.Workplane("XY", origin=(4, 0, -1)).box(2, 2, 7, centered=(True, True, False)))
+    )
+    pins = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(x, 0, 12)).box(2, 2, 12, centered=(True, True, False)).val()
+        for x in (-4, 4)
+    ])
+    copper = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(x, 0, 0)).box(2, 2, 6, centered=(True, True, False)).val()
+        for x in (-4, 4)
+    ])
+    a.add(overmold, name="Overmold", color=cq.Color(0.15, 0.17, 0.19))
+    a.add(pins, name="Pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(copper, name="Copper", color=cq.Color(0.75, 0.45, 0.25))
+    return a
+
+def checks(parts):
+    yield "总宽 (mm)", 18.0, parts["Overmold"].BoundingBox().xlen, 0.05
+"""
+    res_unwired = run_cad_job(unwired_plug_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res_unwired["ok"] is False
+    err_unwired = res_unwired.get("error") or ""
+    assert "插脚/端子未接到" in err_unwired
+    assert "0.05 mm" in err_unwired
+    assert "图纸未示，按常识补全" in err_unwired
+
+    # 3. Compound internal floating solid (Pins#0 touches Base, Pins#1 isolated inside compound -> old part sanity skips, gate catches!)
+    compound_floating_job = """
+import cadquery as cq
+
+PRODUCT = "Compound-Float-Fail"
+TITLE = "复合件内部单实体悬空"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 3
+LABELS = {"Housing": "胶壳", "Pins": "插针"}
+MATERIALS = {"Housing": "plastic_dark", "Pins": "metal_brass"}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = cq.Workplane("XY").box(20, 10, 6, centered=(True, True, False))
+    pins = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(-5, 0, 6)).box(2, 2, 6, centered=(True, True, False)).val(),
+        cq.Workplane("XY", origin=(5, 0, 6.4)).box(2, 2, 6, centered=(True, True, False)).val(),
+    ])
+    a.add(housing, name="Housing", color=cq.Color(0.15, 0.17, 0.19))
+    a.add(pins, name="Pins", color=cq.Color(0.85, 0.66, 0.27))
+    return a
+
+def checks(parts):
+    yield "胶壳长 (mm)", 20.0, parts["Housing"].BoundingBox().xlen, 0.05
+"""
+    res_cfloat = run_cad_job(compound_floating_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res_cfloat["ok"] is False
+    err_cfloat = res_cfloat.get("error") or ""
+    assert "悬空" in err_cfloat and ("0.10 mm" in err_cfloat or "Pins#1" in err_cfloat)
+
+    # 4. Pure board header (no conductor parts) -> PASSES without electrical error
+    board_header_job = """
+import cadquery as cq
+
+PRODUCT = "Board-Header-Pass"
+TITLE = "纯板端连接器"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 3
+LABELS = {"Housing": "胶壳", "Pins": "插针"}
+MATERIALS = {"Housing": "plastic_dark", "Pins": "metal_brass"}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = cq.Workplane("XY").box(16, 8, 6, centered=(True, True, False))
+    pins = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(-4, 0, 6)).box(1.5, 1.5, 6, centered=(True, True, False)).val(),
+        cq.Workplane("XY", origin=(4, 0, 6)).box(1.5, 1.5, 6, centered=(True, True, False)).val(),
+    ])
+    a.add(housing, name="Housing", color=cq.Color(0.15, 0.17, 0.19))
+    a.add(pins, name="Pins", color=cq.Color(0.85, 0.66, 0.27))
+    return a
+
+def checks(parts):
+    yield "胶壳长 (mm)", 16.0, parts["Housing"].BoundingBox().xlen, 0.05
+"""
+    res_hdr = run_cad_job(board_header_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res_hdr["ok"] is True, res_hdr.get("error")
+    assert (res_hdr["validation"].get("internal_audit") or {}).get("disconnected_pin_parts") == []
+
+    # 5. Thin lead vs jacket 19.7% overlap -> PASSES with interference_warnings recorded
+    warn_job = """
+import cadquery as cq
+
+PRODUCT = "Lead-Warn-Pass"
+TITLE = "引线轻度穿插预警测试"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 3
+LABELS = {"Jacket": "外被", "P1Leads": "P1 引线", "Pins": "插针"}
+MATERIALS = {"Jacket": "plastic_dark", "P1Leads": "metal_copper", "Pins": "metal_brass"}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    jacket = cq.Workplane("XY").box(10, 10, 10, centered=(True, True, False))
+    lead = cq.Workplane("XY", origin=(0, 0, 8.03)).box(1, 1, 10, centered=(True, True, False))
+    pins = cq.Workplane("XY", origin=(0, 0, 18.03)).box(2, 2, 4, centered=(True, True, False))
+    a.add(jacket, name="Jacket", color=cq.Color(0.15, 0.17, 0.19))
+    a.add(lead, name="P1Leads", color=cq.Color(0.75, 0.45, 0.25))
+    a.add(pins, name="Pins", color=cq.Color(0.85, 0.66, 0.27))
+    return a
+
+def checks(parts):
+    yield "外被高 (mm)", 10.0, parts["Jacket"].BoundingBox().zlen, 0.05
+"""
+    res_warn = run_cad_job(warn_job, python_executable=str(CAD_PYTHON), timeout_seconds=90)
+    assert res_warn["ok"] is True, res_warn.get("error")
+    warn_audit = res_warn["validation"].get("internal_audit") or {}
+    assert warn_audit.get("status") == "pass"
+    assert len(warn_audit.get("interference_warnings") or []) == 1
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_part_identity_contract_and_manifest_validation():
+    import subprocess
+    from cad_runner.sandbox import run_cad_job, validate_job_source
+    from cad_runner.scripts.part_contract import (
+        PART_ID_RE,
+        VALID_PART_ROLES,
+        manifest_labels,
+        validate_part_manifest_schema,
+    )
+
+    assert len(VALID_PART_ROLES) == 13
+    assert PART_ID_RE.match("coupling_nut")
+    assert not PART_ID_RE.match("Housing")
+    assert not PART_ID_RE.match("plug-body")
+    assert not PART_ID_RE.match("a")
+    assert manifest_labels({"flange_plate": {"label": "安装板", "role": "plate", "expected_solids": 1}}) == {
+        "flange_plate": "安装板"
+    }
+    schema_norm = validate_part_manifest_schema(
+        {"pins": {"label": "插针组", "role": "pin", "expected_solids": 8, "expected_wired_solids": 8}},
+        expected_total_solids=8,
+    )
+    assert schema_norm["pins"]["role"] == "pin"
+
+    # Positive: composite pins (8 solids) + HARNESS + snake_case part_ids with require_part_manifest=True
+    positive_manifest_job = """
+import cadquery as cq
+
+PRODUCT = "Contract-Harness-8Pin"
+TITLE = "契约化8针线束接头"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 18
+PART_MANIFEST = {
+    "housing": {"label": "塑胶本体", "role": "outer_shell", "expected_solids": 1},
+    "pins": {"label": "镀金插针组 (8针)", "role": "pin", "expected_solids": 8, "expected_wired_solids": 8},
+    "conductors": {"label": "铜芯导体组 (8芯)", "role": "conductor", "expected_solids": 8},
+    "cable_jacket": {"label": "PVC 外被", "role": "cable_jacket", "expected_solids": 1},
+}
+LABELS = {"housing": "旧名称将被覆盖"}
+HARNESS = {
+    "omit": [(10.0, 0.0, 0.0), (490.0, 0.0, 0.0)],
+    "break_style": "continuous",
+    "cable_parts": ["cable_jacket", "conductors"],
+    "length_check": "含头总长",
+    "length_label": "含头总长",
+    "drawing_tolerance": "± 50",
+    "diameter_check": "线缆外径 (mm)",
+    "views": [{"id": "mating", "label": "P1端", "target": [0, 0, 0], "direction": [1, 0, 0], "span": 20, "badge": True}],
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    pins_solids = []
+    cond_solids = []
+    housing = cq.Workplane("YZ", origin=(-12, 0, 0)).rect(16, 16).extrude(14)
+    for idx in range(8):
+        y = -2.8 + idx * 0.8
+        pins_solids.append(cq.Workplane("YZ", origin=(-20, y, 0)).circle(0.3).extrude(20).val())
+        cond_solids.append(cq.Workplane("YZ", origin=(0, y, 0)).circle(0.25).extrude(500).val())
+        housing = housing.cut(cq.Workplane("YZ", origin=(-12, y, 0)).circle(0.35).extrude(14))
+    pins_comp = cq.Compound.makeCompound(pins_solids)
+    cond_comp = cq.Compound.makeCompound(cond_solids)
+    jacket = cq.Workplane("YZ", origin=(2, 0, 0)).circle(4.5).extrude(498).cut(cond_comp)
+    a.add(housing, name="housing", color=cq.Color(0.15, 0.17, 0.19))
+    a.add(pins_comp, name="pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(cond_comp, name="conductors", color=cq.Color(0.75, 0.45, 0.25))
+    a.add(jacket, name="cable_jacket", color=cq.Color(0.12, 0.28, 0.20))
+    return a
+
+def checks(parts):
+    yield "总长 (mm)", 520.0, 520.0, 1.0
+    yield "线缆外径 (mm)", 9.0, parts["cable_jacket"].BoundingBox().ylen, 0.2
+    yield "含头总长", 520.0, parts["conductors"].BoundingBox().xmax - parts["pins"].BoundingBox().xmin, 1.0
+"""
+    validate_job_source(positive_manifest_job, require_part_manifest=True)
+    res_ok = run_cad_job(
+        positive_manifest_job,
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+    )
+    assert res_ok["ok"] is True, res_ok.get("error")
+    val = res_ok["validation"]
+    assert val["part_manifest"]["pins"]["expected_solids"] == 8
+    assert val["part_labels"]["housing"] == "塑胶本体"
+    html_text = base64.b64decode(res_ok["html_b64"]).decode("utf-8")
+    assert '"stepPart":"pins"' in html_text
+    assert '"partRole":"pin"' in html_text
+
+    # Regression: require_part_manifest defaults to False so legacy scripts pass
+    res_legacy = run_cad_job(VALID_PLATE_JOB, python_executable=str(CAD_PYTHON), timeout_seconds=60)
+    assert res_legacy["ok"] is True, res_legacy.get("error")
+
+    # Negative 1: require_part_manifest=True and missing PART_MANIFEST
+    with pytest.raises(ValueError, match="PART_MANIFEST"):
+        validate_job_source(VALID_PLATE_JOB, require_part_manifest=True)
+    res_missing = run_cad_job(VALID_PLATE_JOB, python_executable=str(CAD_PYTHON), require_part_manifest=True)
+    assert res_missing["ok"] is False
+    assert "PART_MANIFEST" in res_missing["error"]
+
+    # Negative 2: invalid part_id forms
+    for bad_id in ("Housing", "中文部件", "plug-body", "a"):
+        bad_id_job = f"""
+import cadquery as cq
+PRODUCT = "BadId"
+EXPECTED_SOLIDS = 1
+PART_MANIFEST = {{{bad_id!r}: {{"label": "壳体", "role": "outer_shell", "expected_solids": 1}}}}
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    a.add(cq.Workplane("XY").box(10, 10, 5), name={bad_id!r})
+    return a
+def checks(parts):
+    yield "高 (mm)", 5.0, 5.0, 0.1
+"""
+        r_bad = run_cad_job(bad_id_job, python_executable=str(CAD_PYTHON), require_part_manifest=True)
+        assert r_bad["ok"] is False
+
+    # Negative 3: invalid role / non-positive expected_solids / empty label / total mismatch
+    bad_schema_cases = [
+        {"flange_plate": {"label": "板", "role": "bad_role", "expected_solids": 1}},
+        {"flange_plate": {"label": "板", "role": "plate", "expected_solids": 0}},
+        {"flange_plate": {"label": "   ", "role": "plate", "expected_solids": 1}},
+        {"flange_plate": {"label": "板", "role": "plate", "expected_solids": 2}},
+    ]
+    for bad_m in bad_schema_cases:
+        bad_s_job = f"""
+import cadquery as cq
+PRODUCT = "BadSchema"
+EXPECTED_SOLIDS = 1
+PART_MANIFEST = {bad_m!r}
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    a.add(cq.Workplane("XY").box(10, 10, 5), name="flange_plate")
+    return a
+def checks(parts):
+    yield "高 (mm)", 5.0, 5.0, 0.1
+"""
+        r_s = run_cad_job(bad_s_job, python_executable=str(CAD_PYTHON), require_part_manifest=True)
+        assert r_s["ok"] is False
+
+    # Negative 4: STEP missing declared part or has extra undeclared part
+    mismatch_parts_job = """
+import cadquery as cq
+PRODUCT = "MismatchParts"
+EXPECTED_SOLIDS = 2
+PART_MANIFEST = {
+    "housing": {"label": "胶壳", "role": "outer_shell", "expected_solids": 1},
+    "pins": {"label": "插针", "role": "pin", "expected_solids": 1},
+}
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    a.add(cq.Workplane("XY").box(10, 10, 5), name="housing")
+    a.add(cq.Workplane("XY", origin=(0, 0, 5)).box(2, 2, 4), name="extra_pin")
+    return a
+def checks(parts):
+    yield "高 (mm)", 5.0, 5.0, 0.1
+"""
+    r_mm = run_cad_job(mismatch_parts_job, python_executable=str(CAD_PYTHON), require_part_manifest=True)
+    assert r_mm["ok"] is False
+    assert "pins" in r_mm["error"] and "extra_pin" in r_mm["error"]
+
+    # Negative 5: total solids match (3), but per-part solid counts swapped
+    swapped_solids_job = """
+import cadquery as cq
+PRODUCT = "SwappedSolids"
+EXPECTED_SOLIDS = 3
+PART_MANIFEST = {
+    "housing": {"label": "胶壳", "role": "outer_shell", "expected_solids": 2},
+    "pins": {"label": "插针", "role": "pin", "expected_solids": 1},
+}
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    pins = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(-3, 0, 5)).box(1, 1, 5).val(),
+        cq.Workplane("XY", origin=(3, 0, 5)).box(1, 1, 5).val(),
+    ])
+    a.add(cq.Workplane("XY").box(12, 6, 5), name="housing")
+    a.add(pins, name="pins")
+    return a
+def checks(parts):
+    yield "长 (mm)", 12.0, 12.0, 0.1
+"""
+    r_sw = run_cad_job(swapped_solids_job, python_executable=str(CAD_PYTHON), require_part_manifest=True)
+    assert r_sw["ok"] is False
+    assert "housing" in r_sw["error"]
+
+    # Negative 6: external expected_part_manifest tampering rejected (changed role / dropped part / changed solids)
+    base_plate = """
+import cadquery as cq
+PRODUCT = "ExtCheck"
+EXPECTED_SOLIDS = 1
+PART_MANIFEST = {"flange_plate": {"label": "安装板", "role": "plate", "expected_solids": 1}}
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    a.add(cq.Workplane("XY").box(10, 10, 4), name="flange_plate")
+    return a
+def checks(parts):
+    yield "宽 (mm)", 10.0, 10.0, 0.1
+"""
+    r_ext = run_cad_job(
+        base_plate,
+        python_executable=str(CAD_PYTHON),
+        require_part_manifest=True,
+        expected_part_manifest={"flange_plate": {"label": "安装板", "role": "outer_shell", "expected_solids": 1}},
+    )
+    assert r_ext["ok"] is False
+
+    # POST /build endpoint forwards require_part_manifest without crashing on old calls
+    server_script = f"""
+import http.client, json, threading, server as cad_srv
+httpd = cad_srv.ThreadingHTTPServer(("127.0.0.1", 0), cad_srv.Handler)
+port = httpd.server_address[1]
+t = threading.Thread(target=httpd.serve_forever, daemon=True)
+t.start()
+try:
+    code = {VALID_PLATE_JOB!r}
+    for payload, exp_ok in (({{"code": code, "require_part_manifest": True}}, False), ({{"code": code}}, True)):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        body = json.dumps(payload).encode("utf-8")
+        conn.request("POST", "/build", body=body, headers={{"Content-Type": "application/json", "Content-Length": str(len(body))}})
+        resp = json.loads(conn.getresponse().read().decode("utf-8"))
+        assert resp["ok"] is exp_ok, resp
+        if not exp_ok:
+            assert "PART_MANIFEST" in resp["error"], resp
+finally:
+    httpd.shutdown()
+    httpd.server_close()
+print("HTTP_BUILD_OK")
+"""
+    proc = subprocess.run(
+        [str(CAD_PYTHON), "-c", server_script],
+        cwd=str(ROOT / "cad_runner"),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "HTTP_BUILD_OK" in proc.stdout
+
+
+
+

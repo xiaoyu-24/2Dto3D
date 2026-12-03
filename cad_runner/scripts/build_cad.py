@@ -17,6 +17,16 @@ import time
 import cadquery as cq
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 
+try:
+    from cad_runner.scripts.independent_verify import verify_against_reading_spec
+    from cad_runner.scripts.part_contract import manifest_labels, validate_part_manifest
+except ImportError:
+    _SCRIPT_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPT_DIR)
+    from independent_verify import verify_against_reading_spec
+    from part_contract import manifest_labels, validate_part_manifest
+
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 MAX_ASSEMBLY_PARTS = 16
@@ -333,13 +343,13 @@ def measure(job, restored):
     ):
         if not all(map(math.isfinite, (target, measured, tolerance))) or not abs(target - measured) <= tolerance:
             raise ValueError(f"{label}: expected {target} +/- {tolerance}, got {measured}")
-        checks.append(dict(label=label, expected=target, measured=measured, tolerance=tolerance))
+        checks.append(dict(label=label, expected=target, measured=measured, tolerance=tolerance, origin="model_extra"))
     if not checks:
         raise ValueError("Supply at least one drawing dimension to check")
     return checks
 
 
-def write_html(job, restored, checks, digest, destination):
+def write_html(job, restored, checks, digest, destination, *, part_manifest=None, labels=None):
     scene = dict(
         title=job.get("TITLE", job["PRODUCT"]),
         source=job.get("SOURCE", ""),
@@ -351,22 +361,32 @@ def write_html(job, restored, checks, digest, destination):
         parts=[],
     )
     triangles = {}
-    labels = job.get("LABELS", {})
+    manifest = part_manifest if isinstance(part_manifest, dict) else (
+        job.get("PART_MANIFEST") if isinstance(job.get("PART_MANIFEST"), dict) else None
+    )
+    if labels is not None:
+        effective_labels = dict(labels)
+    else:
+        effective_labels = dict(job.get("LABELS") or {})
+        if manifest:
+            effective_labels.update(manifest_labels(manifest))
     materials = job.get("MATERIALS", {})
     harness = job.get("HARNESS")
     viewer_addition = ""
     if harness:
         prepare = runpy.run_path(str(ASSETS.parent / "scripts" / "harness_view.py"))["prepare_harness"]
-        scene["harness"] = prepare(harness, restored, checks, web_part, labels=labels)
+        scene["harness"] = prepare(harness, restored, checks, web_part, labels=effective_labels)
         viewer_addition = (ASSETS / "harness-view.js").read_text(encoding="utf-8")
     for name, (shape, color) in restored.items():
         if harness and name in harness["cable_parts"]:
             BRepMesh_IncrementalMesh(shape.wrapped, scene["harness"]["diameter"] / 800, False, 0.12)
         rgb = color.toTuple()[:3] if color is not None else (0.57, 0.64, 0.66)
-        display_name = labels.get(name, name)
+        display_name = effective_labels.get(name, name)
         mat = infer_material(name, display_name, rgb, materials.get(name) if isinstance(materials, dict) else None)
         mesh, triangles[name] = web_part(display_name, shape, color, material=mat)
         mesh["stepPart"] = name
+        if manifest and isinstance(manifest.get(name), dict) and manifest[name].get("role"):
+            mesh["partRole"] = manifest[name]["role"]
         scene["parts"].append(mesh)
     model = json.dumps(scene, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     template = (ASSETS / "viewer.html").read_text(encoding="utf-8")
@@ -400,12 +420,97 @@ def refresh_html(job_path, destination):
     checks = measure(job, restored)
     with TemporaryDirectory(prefix=".html-", dir=destination) as tmp:
         staged = Path(tmp) / output.name
-        write_html(job, restored, checks, digest, staged)
+        write_html(
+            job,
+            restored,
+            checks,
+            digest,
+            staged,
+            part_manifest=report.get("part_manifest"),
+            labels=report.get("part_labels"),
+        )
         staged.replace(output)
     return output
 
 
-def build_pair(job_path, destination):
+def check_internal_audit(
+    restored: dict,
+    *,
+    labels: dict | None = None,
+    materials: dict | None = None,
+    harness: dict | None = None,
+    part_manifest: dict | None = None,
+) -> dict:
+    """Run generic geometric internal audit and raise actionable Chinese repair hints on failure."""
+    try:
+        from cad_runner.scripts.internal_audit import audit_restored
+    except ImportError:
+        from internal_audit import audit_restored
+
+    audit = audit_restored(
+        restored,
+        part_labels=labels,
+        materials=materials,
+        harness=harness,
+        part_manifest=part_manifest,
+    )
+    if audit["disconnected_pin_parts"]:
+        gap_by_part: dict[str, float] = {}
+        for item in audit.get("virtual_strip_isolated") or []:
+            pname = item["part"]
+            gap = float(item.get("gap_mm") or 0.0)
+            if pname not in gap_by_part or gap < gap_by_part[pname]:
+                gap_by_part[pname] = gap
+        parts_desc = "、".join(
+            f"{pname} 与最近导体间距 {gap_by_part[pname]:.2f} mm" if pname in gap_by_part else pname
+            for pname in audit["disconnected_pin_parts"]
+        )
+        raise ValueError(
+            f"检测到插脚/端子未接到任何导体（{parts_desc}）。包胶插头和连接器的 2D 图通常不画内部接线，请按常识补全："
+            "芯线从电缆伸入接头，末段剥去绝缘层，铜导体与对应插脚或端子的尾部贴合接触（间距 ≤ 0.05 mm）或少量嵌入；"
+            "若使用 HARNESS，接头内转弯导线段请建成独立部件（不要列入 cable_parts），并在 NOTES 中写明「图纸未示，按常识补全：…」。"
+        )
+    if audit["floating_solids"]:
+        top_floating = "、".join(
+            f"{item['part']}#{item['solid_idx']}（距最近实体 {item.get('nearest_part') or '–'} 间距 {item['gap_mm']:.2f} mm）"
+            for item in audit["floating_solids"][:5]
+        )
+        raise ValueError(
+            f"检测到实体级悬空部件（接触判定阈值 0.10 mm）：{top_floating}，请检查坐标定位或连接结构（若使用复合部件，请确认每个独立封闭实体都与主装配真实接触）。"
+        )
+    if audit["severe_interference"]:
+        top_inter = "、".join(
+            f"{item['a']} 与 {item['b']} 重叠 {item['volume_mm3']:.3f} mm³（占较小件 {item['ratio'] * 100:.1f}%）"
+            for item in audit["severe_interference"][:5]
+        )
+        raise ValueError(
+            f"检测到严重实体穿插：{top_inter}，请使用 .cut() 掏空壳体/包胶内腔，或调整线芯截面与空间排布避免互穿。"
+        )
+    if audit["manifest_issues"]:
+        raise ValueError("内部自查清单校验未通过：" + "；".join(audit["manifest_issues"][:5]))
+
+    return {
+        "status": audit["status"],
+        "floating_solids": audit["floating_solids"],
+        "disconnected_pin_parts": audit["disconnected_pin_parts"],
+        "pin_conductor_summary": audit["pin_conductor_summary"],
+        "severe_interference": audit["severe_interference"],
+        "interference_warnings": audit["interference_warnings"],
+        "skipped_pairs": audit["skipped_pairs"],
+        "contact_budget_exceeded": audit["contact_budget_exceeded"],
+        "elapsed_ms": audit["elapsed_ms"],
+    }
+
+
+def build_pair(
+    job_path,
+    destination,
+    *,
+    require_manifest: bool = False,
+    expected_manifest: dict | None = None,
+    reading_spec: dict | None = None,
+    verify_mode: str = "shadow",
+):
     if destination.exists():
         raise FileExistsError(f"Use a new output directory: {destination}")
     job = runpy.run_path(str(job_path))
@@ -423,13 +528,52 @@ def build_pair(job_path, destination):
         assembly.export(str(step))
         restored = read_back(step, original)
         count = check_solids(restored, job["EXPECTED_SOLIDS"])
+        raw_manifest = job.get("PART_MANIFEST")
+        if require_manifest and raw_manifest is None:
+            raise ValueError("缺少 PART_MANIFEST 定义（请声明所有部件的蛇形 part_id、中文 label、role 和 expected_solids）")
+        part_manifest = None
+        if raw_manifest is not None or expected_manifest is not None:
+            part_manifest = validate_part_manifest(
+                raw_manifest,
+                restored,
+                expected_total_solids=job["EXPECTED_SOLIDS"],
+                external_manifest=expected_manifest,
+            )
         harness = job.get("HARNESS")
         ux = check_ux_quality(restored, harness=harness)
         sanity = check_engineering_sanity(restored, harness=harness)
+        effective_labels = dict(job.get("LABELS") or {})
+        if part_manifest:
+            effective_labels.update(manifest_labels(part_manifest))
+        internal_audit = check_internal_audit(
+            restored,
+            labels=effective_labels,
+            materials=job.get("MATERIALS"),
+            harness=harness,
+            part_manifest=part_manifest,
+        )
         checks = measure(job, restored)
+        independent_verification = None
+        if reading_spec is not None:
+            independent_verification = verify_against_reading_spec(
+                restored,
+                reading_spec,
+                part_manifest=part_manifest,
+                mode=verify_mode,
+            )
+            if verify_mode == "gate" and independent_verification["blocking_failures"] > 0:
+                details = "；".join(independent_verification.get("blocking_details") or ["存在失败项"])
+                raise ValueError(f"平台独立 STEP 校验未通过，请修复几何尺寸或部件映射后重试：{details}")
         digest = hashlib.sha256(step.read_bytes()).hexdigest()
-        triangles = write_html(job, restored, checks, digest, stage / f"{stem}.html")
-        labels = job.get("LABELS", {})
+        triangles = write_html(
+            job,
+            restored,
+            checks,
+            digest,
+            stage / f"{stem}.html",
+            part_manifest=part_manifest,
+            labels=effective_labels,
+        )
         report = dict(
             step=step.name,
             html=f"{stem}.html",
@@ -439,11 +583,16 @@ def build_pair(job_path, destination):
             bbox_mm=ux["bbox_mm"],
             aspect_ratio=ux["aspect_ratio"],
             engineering_checks=sanity,
-            part_labels={name: labels.get(name, name) for name in restored},
+            internal_audit=internal_audit,
+            part_labels={name: effective_labels.get(name, name) for name in restored},
             triangles_by_part=triangles,
             checks=checks,
             notes=job.get("NOTES", []),
         )
+        if part_manifest is not None:
+            report["part_manifest"] = part_manifest
+        if independent_verification is not None:
+            report["independent_verification"] = independent_verification
         (stage / "validation.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         stage.rename(destination)
     return report
@@ -454,9 +603,30 @@ if __name__ == "__main__":
     parser.add_argument("job", type=Path)
     parser.add_argument("output", type=Path, help="delivery directory")
     parser.add_argument("--refresh-html", action="store_true", help="update HTML from the existing validated STEP")
+    parser.add_argument("--require-manifest", action="store_true", help="require valid PART_MANIFEST definition")
+    parser.add_argument("--expected-manifest", type=Path, default=None, help="JSON path of external expected_part_manifest")
+    parser.add_argument("--reading-spec", type=Path, default=None, help="JSON path of frozen ReadingSpec")
+    parser.add_argument("--verify-mode", choices=("shadow", "gate"), default="shadow")
     args = parser.parse_args()
     if args.refresh_html:
         print(refresh_html(args.job.resolve(), args.output.resolve()))
     else:
-        result = build_pair(args.job.resolve(), args.output.resolve())
+        ext_manifest = (
+            json.loads(args.expected_manifest.read_text(encoding="utf-8"))
+            if args.expected_manifest is not None
+            else None
+        )
+        r_spec = (
+            json.loads(args.reading_spec.read_text(encoding="utf-8"))
+            if args.reading_spec is not None
+            else None
+        )
+        result = build_pair(
+            args.job.resolve(),
+            args.output.resolve(),
+            require_manifest=args.require_manifest,
+            expected_manifest=ext_manifest,
+            reading_spec=r_spec,
+            verify_mode=args.verify_mode,
+        )
         print(f"{args.output}: {result['solids']} solids, {len(result['checks'])} checks")

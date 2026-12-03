@@ -14,7 +14,7 @@ admin = pymysql.connect(host=os.environ["DB_HOST"], user=os.environ["DB_USER"], 
 with admin.cursor() as cursor:
     cursor.execute(f"CREATE DATABASE `{os.environ['DB_NAME']}` CHARACTER SET utf8mb4")
 
-from app.auth import password_hash
+from app.auth import default_workspace_id, password_hash
 from app.db import engine
 from app.main import app
 
@@ -36,12 +36,41 @@ def account():
     login = f"user-{suffix}"
     password = "M12-test-password-only"
     with engine.begin() as conn:
-        user_id = conn.execute(text("INSERT INTO app_user (login,password_hash) VALUES (:login,:hash)"),
-                               {"login": login, "hash": password_hash.hash(password)}).lastrowid
-        project_id = conn.execute(text("INSERT INTO project (name) VALUES (:name)"), {"name": suffix}).lastrowid
-        conn.execute(text("INSERT INTO project_member (project_id,user_id,role) VALUES (:p,:u,'operator')"),
-                     {"p": project_id, "u": user_id})
-    return {"login": login, "password": password, "id": user_id, "project": project_id}
+        ws_id = default_workspace_id(conn)
+        # Single-workspace tests share project_id=1, so reset per-workspace state between fixtures.
+        for table in (
+            "m3_publication",
+            "m3_revision",
+            "m2_version",
+            "m1_delivery",
+            "m2_confirmation",
+            "m2_product",
+            "dynamic_run",
+            "m1_basis",
+            "m1_call",
+            "stage_event",
+            "task_stage",
+            "product_task",
+            "source_file",
+            "upload_batch",
+            "m3_route",
+            "project_model_profile",
+            "project_model_config",
+        ):
+            conn.execute(text(f"DELETE FROM {table}"))
+        conn.execute(
+            text("UPDATE project SET daily_budget_cny=500, version_budget_cny=10 WHERE id=:p"),
+            {"p": ws_id},
+        )
+        user_id = conn.execute(
+            text("INSERT INTO app_user (login,password_hash) VALUES (:login,:hash)"),
+            {"login": login, "hash": password_hash.hash(password)},
+        ).lastrowid
+        conn.execute(
+            text("INSERT INTO project_member (project_id,user_id,role,view_scope) VALUES (:p,:u,'operator','all')"),
+            {"p": ws_id, "u": user_id},
+        )
+    return {"login": login, "password": password, "id": user_id, "project": ws_id}
 
 
 @pytest.fixture

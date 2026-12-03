@@ -2,10 +2,15 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { DynamicDetail } from './DynamicDetail';
 import { M1Evidence, m1States, m1Source } from './M1Evidence';
 import { M2Evidence, m2States } from './M2Evidence';
-import type { ModelConfigState, ModelProfile } from './ModelConfigPanel';
+import {
+  evaluateReviewerOption,
+  resolveReviewerValidationError,
+  type ModelConfigState,
+  type ModelProfile,
+} from './ModelConfigPanel';
 import { formatBatchTime, formatFullTime, type Version } from './Versions';
 
-export type BatchRef = { id: number; created_at: string };
+export type BatchRef = { id: number; created_at: string; is_eval?: boolean };
 export type Progress = { task_id: number; state: string; stage_state: string; error_text: string | null };
 export type Product = Progress & { part_number: string; version: string | null; version_id?: number | null };
 export type TaskFile = Progress & {
@@ -21,8 +26,8 @@ export type TaskFile = Progress & {
   version: string | null;
   products: Product[];
 };
-export type Batch = { id: number; created_at?: string | null; files: TaskFile[] };
-export type DisplayTaskFile = TaskFile & { batch_id: number; batch_created_at: string | null };
+export type Batch = { id: number; created_at?: string | null; is_eval?: boolean; files: TaskFile[] };
+export type DisplayTaskFile = TaskFile & { batch_id: number; batch_created_at: string | null; is_eval?: boolean };
 export type Task = {
   id: number;
   sha256: string;
@@ -122,6 +127,8 @@ export function BatchRail({
   batchesMap,
   progressScope,
   sidebarActiveCount,
+  includeEval,
+  onChangeIncludeEval,
   onSelectScope,
   railOpenMobile,
   onCloseMobile,
@@ -133,6 +140,8 @@ export function BatchRail({
   batchesMap: Record<number, Batch>;
   progressScope: 'active' | number;
   sidebarActiveCount: number;
+  includeEval: boolean;
+  onChangeIncludeEval: (next: boolean) => void;
   onSelectScope: (scope: 'active' | number) => void;
   railOpenMobile: boolean;
   onCloseMobile: () => void;
@@ -187,10 +196,20 @@ export function BatchRail({
           </option>
           {batches.map((b, idx) => (
             <option key={b.id} value={String(b.id)}>
-              {formatBatchTime(b.created_at)} 提交{idx === 0 ? '（最新）' : ''}
+              {formatBatchTime(b.created_at)} 提交{b.is_eval ? ' [评测]' : ''}{idx === 0 ? '（最新）' : ''}
             </option>
           ))}
         </select>
+
+        <label className="batch-eval-toggle">
+          <input
+            type="checkbox"
+            data-testid="workbench-show-eval-toggle"
+            checked={includeEval}
+            onChange={(e) => onChangeIncludeEval(e.target.checked)}
+          />
+          <span>显示评测记录</span>
+        </label>
       </div>
 
       <div
@@ -244,7 +263,14 @@ export function BatchRail({
                 }}
               >
                 <div className="batch-item-row">
-                  <span className="batch-item-time num">{formatBatchTime(ref.created_at)}</span>
+                  <span className="batch-item-time num">
+                    {formatBatchTime(ref.created_at)}
+                    {ref.is_eval && (
+                      <span className="eval-badge" data-testid="eval-badge">
+                        评测
+                      </span>
+                    )}
+                  </span>
                   {stats && (
                     <span className="batch-item-frac num">
                       {stats.done}/{stats.total}
@@ -280,10 +306,10 @@ export function NewBatchPanel({
   selected,
   uploadBusy,
   batchesLoading,
-  projectId,
   profiles,
   modelCfg,
   uploadProfileId,
+  uploadReviewerValue,
   userHint,
   uploadError,
   onClose,
@@ -291,6 +317,7 @@ export function NewBatchPanel({
   onRemoveFile,
   onClearFiles,
   onChangeProfile,
+  onChangeReviewer,
   onChangeHint,
   onSubmit,
   onDragStateChange,
@@ -303,10 +330,10 @@ export function NewBatchPanel({
   selected: File[];
   uploadBusy: boolean;
   batchesLoading: boolean;
-  projectId: number;
   profiles: ModelProfile[];
   modelCfg: ModelConfigState | null;
   uploadProfileId: string;
+  uploadReviewerValue: string;
   userHint: string;
   uploadError: string;
   onClose: () => void;
@@ -314,12 +341,25 @@ export function NewBatchPanel({
   onRemoveFile: (index: number) => void;
   onClearFiles: () => void;
   onChangeProfile: (id: string) => void;
+  onChangeReviewer: (value: string) => void;
   onChangeHint: (hint: string) => void;
   onSubmit: (event: React.FormEvent) => void;
   onDragStateChange: (dragging: boolean) => void;
 }) {
   if (!open || !canWrite) return null;
   const oversizeCount = selected.filter((f) => f.size > MAX_FILE_BYTES).length;
+  const enabledProfiles = profiles.filter((p) => p.enabled);
+  const selectedModeling = enabledProfiles.find((p) => String(p.id) === uploadProfileId) || null;
+  const effectiveModelingFamily = selectedModeling ? selectedModeling.model_family : modelCfg?.model_family;
+  const reviewerConflict = isAdmin
+    ? resolveReviewerValidationError(
+        effectiveModelingFamily,
+        uploadReviewerValue,
+        profiles,
+        modelCfg?.default_reviewer,
+      )
+    : '';
+  const visibleUploadError = reviewerConflict || uploadError;
 
   return (
     <section className="new-batch-panel" aria-label="新建上传批次">
@@ -426,25 +466,50 @@ export function NewBatchPanel({
 
         <div className={`new-batch-controls ${isAdmin ? '' : 'is-no-profile'}`}>
           {isAdmin && (
-            <label>
-              模型供应商
-              <select
-                value={uploadProfileId}
-                disabled={uploadBusy || batchesLoading}
-                onChange={(e) => onChangeProfile(e.target.value)}
-              >
-                <option value="">
-                  默认激活供应商{modelCfg?.configured ? `（${modelCfg.provider_name || modelCfg.model_name}）` : ''}
-                </option>
-                {profiles
-                  .filter((p) => p.enabled)
-                  .map((p) => (
+            <>
+              <label>
+                建模模型
+                <select
+                  aria-label="建模模型"
+                  value={uploadProfileId}
+                  disabled={uploadBusy || batchesLoading}
+                  onChange={(e) => onChangeProfile(e.target.value)}
+                >
+                  <option value="">
+                    默认激活供应商{modelCfg?.configured ? `（${modelCfg.provider_name || modelCfg.model_name}）` : ''}
+                  </option>
+                  {enabledProfiles.map((p) => (
                     <option key={p.id} value={String(p.id)}>
-                      {p.name}（{p.model_name}）{p.is_default ? ' · 默认' : ''}
+                      {p.name}（{p.model_name} · {p.model_family}）{p.is_default ? ' · 默认' : ''}
                     </option>
                   ))}
-              </select>
-            </label>
+                </select>
+              </label>
+              <label>
+                评审模型（不同源）
+                <select
+                  aria-label="评审模型"
+                  value={uploadReviewerValue}
+                  disabled={uploadBusy || batchesLoading}
+                  onChange={(e) => onChangeReviewer(e.target.value)}
+                >
+                  <option value="">
+                    {modelCfg?.default_reviewer
+                      ? `跟随默认评审（${modelCfg.default_reviewer.provider_name} · ${modelCfg.default_reviewer.model_family}）`
+                      : '不使用评审模型（未设默认评审）'}
+                  </option>
+                  <option value="none">本次不指定评审模型</option>
+                  {enabledProfiles.map((p) => {
+                    const opt = evaluateReviewerOption(p, effectiveModelingFamily);
+                    return (
+                      <option key={p.id} value={String(p.id)} disabled={opt.disabled}>
+                        {p.name}（{p.model_name} · {p.model_family}）{opt.suffix}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+            </>
           )}
           <label>
             备注 / 指定型号提示（可选）
@@ -462,7 +527,7 @@ export function NewBatchPanel({
             <button
               type="submit"
               className="upload-submit"
-              disabled={uploadBusy || batchesLoading || !projectId || !selected.length}
+              disabled={uploadBusy || batchesLoading || !selected.length || Boolean(reviewerConflict)}
             >
               {uploadBusy
                 ? '正在上传并入队…'
@@ -474,9 +539,9 @@ export function NewBatchPanel({
         </div>
       </form>
 
-      {uploadError && (
+      {visibleUploadError && (
         <p role="alert" className="error" style={{ marginTop: 10, marginBottom: 0 }}>
-          {uploadError}
+          {visibleUploadError}
         </p>
       )}
     </section>
@@ -788,9 +853,16 @@ export function TaskTable({
                 </td>
                 <td className="col-file">
                   <div className="task-file-cell">
-                    <span className="task-filename" title={file.filename}>
-                      {file.filename}
-                    </span>
+                    <div className="task-filename-row">
+                      <span className="task-filename" title={file.filename}>
+                        {file.filename}
+                      </span>
+                      {file.is_eval && (
+                        <span className="eval-badge" data-testid="eval-badge">
+                          评测
+                        </span>
+                      )}
+                    </div>
                     {file.part_number && (
                       <span className="task-part-sub mono" title={file.part_number}>
                         {file.part_number}
@@ -931,6 +1003,7 @@ export function Inspector({
   detailState,
   canWrite,
   profiles,
+  modelCfg,
   focusConfirmTaskId,
   onClose,
   onPreview,
@@ -942,6 +1015,7 @@ export function Inspector({
   detailState: string | undefined;
   canWrite: boolean;
   profiles: ModelProfile[];
+  modelCfg: ModelConfigState | null;
   focusConfirmTaskId: number | null;
   onClose: () => void;
   onPreview: (version: Version) => void;
@@ -1009,6 +1083,8 @@ export function Inspector({
               taskId={detail.id}
               canWrite={canWrite}
               profiles={profiles}
+              defaultReviewer={modelCfg?.default_reviewer ?? null}
+              defaultModelFamily={modelCfg?.model_family ?? null}
               focusConfirm={detail.id === focusConfirmTaskId}
               onPreview={onPreview}
             />
@@ -1037,13 +1113,13 @@ export function Inspector({
 }
 
 export function Workbench({
-  projectId,
   canWrite,
   isAdmin,
   batches,
   batchesMap,
   batchesLoading,
   progressScope,
+  includeEval,
   statusFilter,
   searchText,
   newBatchOpen,
@@ -1058,6 +1134,7 @@ export function Workbench({
   uploadBusy,
   uploadError,
   uploadProfileId,
+  uploadReviewerValue,
   userHint,
   profiles,
   modelCfg,
@@ -1075,6 +1152,7 @@ export function Workbench({
   dragDepthRef,
   searchInputRef,
   onSelectScope,
+  onChangeIncludeEval,
   onChangeStatusFilter,
   onChangeSearchText,
   onToggleNewBatch,
@@ -1084,6 +1162,7 @@ export function Workbench({
   onRemoveFile,
   onClearFiles,
   onChangeProfile,
+  onChangeReviewer,
   onChangeHint,
   onSubmitUpload,
   onRetryTask,
@@ -1095,13 +1174,13 @@ export function Workbench({
   onOpenVersionPreview,
   onRequestDelete,
 }: {
-  projectId: number;
   canWrite: boolean;
   isAdmin: boolean;
   batches: BatchRef[];
   batchesMap: Record<number, Batch>;
   batchesLoading: boolean;
   progressScope: 'active' | number;
+  includeEval: boolean;
   statusFilter: StatusBucket;
   searchText: string;
   newBatchOpen: boolean;
@@ -1116,6 +1195,7 @@ export function Workbench({
   uploadBusy: boolean;
   uploadError: string;
   uploadProfileId: string;
+  uploadReviewerValue: string;
   userHint: string;
   profiles: ModelProfile[];
   modelCfg: ModelConfigState | null;
@@ -1133,6 +1213,7 @@ export function Workbench({
   dragDepthRef: React.MutableRefObject<number>;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   onSelectScope: (scope: 'active' | number) => void;
+  onChangeIncludeEval: (next: boolean) => void;
   onChangeStatusFilter: (updater: StatusBucket | ((prev: StatusBucket) => StatusBucket)) => void;
   onChangeSearchText: (value: string) => void;
   onToggleNewBatch: () => void;
@@ -1142,6 +1223,7 @@ export function Workbench({
   onRemoveFile: (idx: number) => void;
   onClearFiles: () => void;
   onChangeProfile: (id: string) => void;
+  onChangeReviewer: (value: string) => void;
   onChangeHint: (hint: string) => void;
   onSubmitUpload: (event: React.FormEvent) => void;
   onRetryTask: (taskId: number) => void;
@@ -1253,6 +1335,8 @@ export function Workbench({
         batchesMap={batchesMap}
         progressScope={progressScope}
         sidebarActiveCount={sidebarActiveCount}
+        includeEval={includeEval}
+        onChangeIncludeEval={onChangeIncludeEval}
         onSelectScope={onSelectScope}
         railOpenMobile={railOpenMobile}
         onCloseMobile={() => setRailOpenMobile(false)}
@@ -1268,10 +1352,10 @@ export function Workbench({
           selected={selected}
           uploadBusy={uploadBusy}
           batchesLoading={batchesLoading}
-          projectId={projectId}
           profiles={profiles}
           modelCfg={modelCfg}
           uploadProfileId={uploadProfileId}
+          uploadReviewerValue={uploadReviewerValue}
           userHint={userHint}
           uploadError={uploadError}
           onClose={() => onSetNewBatchOpen(false)}
@@ -1279,6 +1363,7 @@ export function Workbench({
           onRemoveFile={onRemoveFile}
           onClearFiles={onClearFiles}
           onChangeProfile={onChangeProfile}
+          onChangeReviewer={onChangeReviewer}
           onChangeHint={onChangeHint}
           onSubmit={onSubmitUpload}
           onDragStateChange={onSetDragging}
@@ -1432,6 +1517,7 @@ export function Workbench({
         detailState={detailState}
         canWrite={canWrite}
         profiles={profiles}
+        modelCfg={modelCfg}
         focusConfirmTaskId={focusConfirmTaskId}
         onClose={onCloseDetail}
         onPreview={onOpenPreview}

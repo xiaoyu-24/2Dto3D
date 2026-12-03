@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { DrawingViewer, type DrawingImageItem } from './DrawingViewer';
-import type { ModelProfile } from './ModelConfigPanel';
+import {
+  evaluateReviewerOption,
+  resolveReviewerValidationError,
+  type DefaultReviewerInfo,
+  type ModelProfile,
+} from './ModelConfigPanel';
 import { VersionFiles, type Version } from './Versions';
 
 type StepItem = {
@@ -21,6 +26,52 @@ type ValidationCheck = {
   expected: number;
   measured: number;
   tolerance: number;
+  origin?: string;
+};
+
+type ReviewConflict = {
+  id: string;
+  desc?: string;
+  modeling_value?: unknown;
+  reviewer_value?: unknown;
+  detail?: string;
+  note?: string;
+  page?: number;
+  crop_image_key?: string | null;
+};
+
+type IndependentVerifyItem = {
+  id: string;
+  desc: string;
+  measure: string;
+  of?: string | string[] | null;
+  expected?: number | null;
+  tol?: number[];
+  measured?: number | null;
+  status: string;
+  source: string;
+  page: number;
+  bbox_confidence: string;
+  detail?: string;
+};
+
+type IndependentVerification = {
+  schema: string;
+  mode: string;
+  reading_version: number;
+  disclaimer: string;
+  counts: {
+    total: number;
+    verified_pass: number;
+    verified_fail: number;
+    manual_required: number;
+    unmatched: number;
+    not_applicable: number;
+  };
+  auto_checked_rate: number;
+  auto_pass_rate: number | null;
+  blocking_failures: number;
+  items: IndependentVerifyItem[];
 };
 
 type DynamicDetailData = {
@@ -38,21 +89,38 @@ type DynamicDetailData = {
   provider_name: string | null;
   model_protocol: string | null;
   model_name: string | null;
+  model_family?: string | null;
+  reviewer_profile_id: number | null;
+  reviewer_provider_name: string | null;
+  reviewer_model_protocol: string | null;
+  reviewer_model_name: string | null;
+  reviewer_model_family?: string | null;
   error_text: string | null;
   pages: { number: number; width: number; height: number; rotation: number; image_key: string }[];
   image_keys: string[];
   steps: StepItem[];
-  pending_question: { question: string; page: number; choices: string[]; image_key: string } | null;
+  pending_question: {
+    kind?: string;
+    question: string;
+    page: number;
+    choices: string[];
+    image_key: string;
+    conflicts?: ReviewConflict[];
+  } | null;
   answer_text: string | null;
   answered_by: string | null;
   answered_at: string | null;
   usage: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number } | null;
+  reading_version?: number;
+  reading_spec?: { version?: number; revision_reason?: string } | null;
+  review_diff?: { status: string; reviewer_model?: string; reviewer_family?: string; conflicts?: ReviewConflict[] } | null;
   validation: {
     solids: number;
     step_sha256: string;
     part_labels: Record<string, string>;
     triangles_by_part: Record<string, number>;
     checks: ValidationCheck[];
+    independent_verification?: IndependentVerification;
     notes: string[];
   } | null;
   job_code: string | null;
@@ -63,6 +131,11 @@ type DetailTab = 'images' | 'validation' | 'steps' | 'code';
 
 const stepLabels: Record<string, string> = {
   prepared: '预处理',
+  reading_started: '阶段 1·读图',
+  reading_frozen: '读图规格冻结',
+  reading_revised: '确认修订规格',
+  reading_validation_error: '读图规格修正',
+  review_crosscheck: '阶段 2·评审盲读',
   model_turn: '模型推理',
   tool_text: '矢量文字',
   tool_zoom: '局部放大',
@@ -74,6 +147,21 @@ const stepLabels: Record<string, string> = {
   needs_confirmation: '待人工确认',
   model_error: '模型错误',
   failed: '转化失败',
+};
+
+const verifyStatusLabels: Record<string, { label: string; cls: string }> = {
+  verified_pass: { label: '通过', cls: 'published' },
+  verified_fail: { label: '未通过', cls: 'failed' },
+  manual_required: { label: '人工确认', cls: 'needs_confirmation' },
+  unmatched: { label: '未匹配', cls: 'failed' },
+  not_applicable: { label: '不适用', cls: '' },
+};
+
+const sourceLabels: Record<string, string> = {
+  drawing: '图纸标注',
+  user_confirmed: '人工确认',
+  inferred: '工程推断',
+  rule: '规则补充',
 };
 
 function stepTone(kind: string): string {
@@ -119,12 +207,16 @@ export function DynamicDetail({
   taskId,
   canWrite,
   profiles,
+  defaultReviewer = null,
+  defaultModelFamily = null,
   focusConfirm = false,
   onPreview,
 }: {
   taskId: number;
   canWrite: boolean;
   profiles: ModelProfile[];
+  defaultReviewer?: DefaultReviewerInfo | null;
+  defaultModelFamily?: string | null;
   focusConfirm?: boolean;
   onPreview: (version: Version) => void;
 }) {
@@ -133,6 +225,7 @@ export function DynamicDetail({
   const [activeImage, setActiveImage] = useState<string>('page-1');
   const [answer, setAnswer] = useState('');
   const [rerunProfileId, setRerunProfileId] = useState<string>('');
+  const [rerunReviewerValue, setRerunReviewerValue] = useState<string>('');
   const [rerunOpen, setRerunOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -149,6 +242,8 @@ export function DynamicDetail({
     setData(null);
     setCopiedCode(false);
     setCopiedSha(false);
+    setRerunProfileId('');
+    setRerunReviewerValue('');
     setRerunOpen(false);
     setNotice('');
     setError('');
@@ -247,12 +342,33 @@ export function DynamicDetail({
     }
   }
 
+  const enabledProfiles = useMemo(() => profiles.filter((p) => p.enabled), [profiles]);
+  const selectedRerunModel = useMemo(
+    () => enabledProfiles.find((p) => String(p.id) === rerunProfileId) || null,
+    [enabledProfiles, rerunProfileId],
+  );
+  const effectiveRerunFamily = selectedRerunModel ? selectedRerunModel.model_family : defaultModelFamily;
+  const rerunConflict = useMemo(
+    () => resolveReviewerValidationError(effectiveRerunFamily, rerunReviewerValue, profiles, defaultReviewer),
+    [effectiveRerunFamily, rerunReviewerValue, profiles, defaultReviewer],
+  );
+
   async function rerunWithModel() {
+    if (rerunConflict) {
+      setError(rerunConflict);
+      return;
+    }
     setBusy(true);
     setNotice('');
     setError('');
     try {
-      const payload = rerunProfileId ? { profile_id: Number(rerunProfileId) } : {};
+      const payload: { profile_id?: number; reviewer_profile_id?: number; clear_reviewer?: boolean } = {};
+      if (rerunProfileId) payload.profile_id = Number(rerunProfileId);
+      if (rerunReviewerValue === 'none') {
+        payload.clear_reviewer = true;
+      } else if (rerunReviewerValue) {
+        payload.reviewer_profile_id = Number(rerunReviewerValue);
+      }
       await api(`/tasks/${taskId}/dynamic/rerun`, {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -331,6 +447,32 @@ export function DynamicDetail({
         <section className="confirm-box" aria-label="人工确认">
           <div className="confirm-box-title">需要人工确认</div>
           <p className="confirm-box-question">{data.pending_question.question}</p>
+          {data.pending_question.conflicts && data.pending_question.conflicts.length > 0 && (
+            <div className="table-scroll" style={{ marginBottom: 10 }}>
+              <table className="val-table confirm-conflicts-table">
+                <thead>
+                  <tr>
+                    <th>冲突项</th>
+                    <th>建模读数</th>
+                    <th>评审读数</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.pending_question.conflicts.map((c, idx) => (
+                    <tr key={`${c.id}-${idx}`}>
+                      <td>
+                        <code className="mono">{c.id}</code> {c.desc || ''}
+                      </td>
+                      <td className="mono">{c.modeling_value !== undefined && c.modeling_value !== null ? String(c.modeling_value) : '—'}</td>
+                      <td className="mono">{c.reviewer_value !== undefined && c.reviewer_value !== null ? String(c.reviewer_value) : '—'}</td>
+                      <td>{c.note || c.detail || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
           {data.pending_question.choices.length > 0 && (
             <div className="m1-regions">
               {data.pending_question.choices.map((choice) => (
@@ -389,10 +531,41 @@ export function DynamicDetail({
           </h3>
           <div className="detail-meta-row">
             <span>格式 <b>{data.source_kind.toUpperCase()}</b></span>
-            <span>供应商 <b>{data.provider_name || '默认'}</b></span>
             <span>
-              模型 <code className="mono">{data.model_name || '等待分配'}</code>
+              建模模型 <b>{data.provider_name || '默认'}</b>{' '}
+              <code className="mono">{data.model_name || '等待分配'}</code>
+              {data.model_family && <span className="detail-family-pill mono">{data.model_family}</span>}
             </span>
+            <span>
+              评审模型{' '}
+              {data.reviewer_model_name || data.reviewer_provider_name ? (
+                <>
+                  <b>{data.reviewer_provider_name || '默认评审'}</b>{' '}
+                  <code className="mono">{data.reviewer_model_name || '待解析'}</code>
+                  {data.reviewer_model_family && (
+                    <span className="detail-family-pill mono">{data.reviewer_model_family}</span>
+                  )}
+                </>
+              ) : (
+                <b className="muted">未指定</b>
+              )}
+            </span>
+            {Number(data.reading_version || 0) > 0 && (
+              <span className="detail-read-wrap">
+                <span className="detail-read-pill">读图 v{data.reading_version}</span>
+                {data.review_diff ? (
+                  data.review_diff.status === 'consistent' ? (
+                    <span className="reviewer-badge">双读一致</span>
+                  ) : (
+                    <span className="detail-read-pill is-warn">
+                      双读存疑 {data.review_diff.conflicts?.length || 1} 项
+                    </span>
+                  )
+                ) : (
+                  <span className="detail-family-pill">未执行双读</span>
+                )}
+              </span>
+            )}
             {data.usage && (
               <span className="num">
                 Token <b>{data.usage.input_tokens ?? 0}</b>/<b>{data.usage.output_tokens ?? 0}</b>
@@ -440,19 +613,51 @@ export function DynamicDetail({
               {rerunOpen && (
                 <div className="rerun-popover" role="dialog" aria-label="换模型重跑">
                   <label>
-                    选择模型供应商
+                    建模模型
                     <select value={rerunProfileId} onChange={(e) => setRerunProfileId(e.target.value)} disabled={busy}>
-                      <option value="">使用项目当前默认供应商</option>
-                      {profiles
-                        .filter((p) => p.enabled)
-                        .map((p) => (
-                          <option key={p.id} value={String(p.id)}>
-                            {p.name}（{p.model_name}）{p.is_default ? ' · 默认' : ''}
-                          </option>
-                        ))}
+                      <option value="">使用当前默认供应商</option>
+                      {enabledProfiles.map((p) => (
+                        <option key={p.id} value={String(p.id)}>
+                          {p.name}（{p.model_name} · {p.model_family}）{p.is_default ? ' · 默认' : ''}
+                        </option>
+                      ))}
                     </select>
                   </label>
-                  <button type="button" className="btn-sm" disabled={busy} onClick={() => void rerunWithModel()}>
+                  <label>
+                    评审模型（须与建模不同源）
+                    <select
+                      aria-label="重跑评审模型"
+                      value={rerunReviewerValue}
+                      onChange={(e) => setRerunReviewerValue(e.target.value)}
+                      disabled={busy}
+                    >
+                      <option value="">
+                        {defaultReviewer
+                          ? `跟随默认评审（${defaultReviewer.provider_name} · ${defaultReviewer.model_family}）`
+                          : '不使用评审模型（未设默认）'}
+                      </option>
+                      <option value="none">本次不指定评审模型</option>
+                      {enabledProfiles.map((p) => {
+                        const opt = evaluateReviewerOption(p, effectiveRerunFamily);
+                        return (
+                          <option key={p.id} value={String(p.id)} disabled={opt.disabled}>
+                            {p.name}（{p.model_name} · {p.model_family}）{opt.suffix}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  {rerunConflict && (
+                    <p className="rerun-error" role="alert">
+                      {rerunConflict}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={busy || Boolean(rerunConflict)}
+                    onClick={() => void rerunWithModel()}
+                  >
                     {busy ? '正在提交…' : '确认重跑'}
                   </button>
                 </div>
@@ -526,6 +731,68 @@ export function DynamicDetail({
       {activeTab === 'validation' && (
         data.validation ? (
           <div>
+            {data.validation.independent_verification && (() => {
+              const iv = data.validation.independent_verification;
+              const cnt = iv.counts;
+              const checkedPct = (iv.auto_checked_rate * 100).toFixed(1);
+              const passPct = iv.auto_pass_rate !== null ? `${(iv.auto_pass_rate * 100).toFixed(1)}%` : 'N/A';
+              return (
+                <section className="iv-section" aria-label="平台独立校验">
+                  <div className={`validation-summary-bar ${cnt.verified_fail > 0 ? 'is-err' : 'is-ok'}`}>
+                    <span className="num">
+                      平台独立校验（v{iv.reading_version} · {iv.mode}）：通过 <strong>{cnt.verified_pass}</strong> /
+                      未通过 <strong>{cnt.verified_fail}</strong> / 人工确认 <strong>{cnt.manual_required}</strong> /
+                      未匹配 <strong>{cnt.unmatched}</strong> / 不适用 <strong>{cnt.not_applicable}</strong>
+                    </span>
+                    <span className="num mono">
+                      自动覆盖 {checkedPct}% · 自动通过率 {passPct}
+                    </span>
+                  </div>
+                  <p className="iv-disclaimer">{iv.disclaimer}</p>
+                  <div className="table-scroll" style={{ marginBottom: 16 }}>
+                    <table className="val-table">
+                      <thead>
+                        <tr>
+                          <th>检查项</th>
+                          <th>出处</th>
+                          <th>页码 / 置信度</th>
+                          <th>目标零件</th>
+                          <th className="num-col">期望</th>
+                          <th className="num-col">实测</th>
+                          <th>结论</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {iv.items.map((it) => {
+                          const st = verifyStatusLabels[it.status] || { label: it.status, cls: '' };
+                          const targetTxt = Array.isArray(it.of) ? it.of.join(',') : (it.of || '—');
+                          return (
+                            <tr key={it.id} className={it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}>
+                              <td>
+                                <code className="mono">{it.id}</code> <strong>{it.desc}</strong>
+                              </td>
+                              <td>
+                                <span className={`detail-source-badge is-${it.source}`}>
+                                  {sourceLabels[it.source] || it.source}
+                                </span>
+                              </td>
+                              <td className="mono">P{it.page} · {it.bbox_confidence}</td>
+                              <td className="mono">{targetTxt}</td>
+                              <td className="num-col mono">{it.expected !== null && it.expected !== undefined ? formatNum(it.expected) : '—'}</td>
+                              <td className="num-col mono">{it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}</td>
+                              <td>
+                                <span className={`status ${st.cls}`}>{st.label}</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <h4 className="val-section-title">建模脚本补充校验（model_extra）</h4>
+                </section>
+              );
+            })()}
             <div className={`validation-summary-bar ${valFailCount > 0 ? 'is-err' : 'is-ok'}`}>
               <span className="num">
                 通过 <strong>{valPassCount}</strong> / 超差 <strong>{valFailCount}</strong> · 封闭实体{' '}

@@ -248,28 +248,36 @@ def seed_version(project, user, label, *, partial=False):
     return receipt, version, payloads
 
 
-def test_history_immutable_checks_zip_and_cross_project(client, account):
+def test_history_immutable_checks_zip_and_scope_isolation(client, account):
     own, version, own_files = seed_version(account["project"], account["id"], "own", partial=True)
     _, complete, complete_files = seed_version(account["project"], account["id"], "complete")
     with engine.begin() as conn:
-        outsider = conn.execute(text("INSERT INTO app_user (login,password_hash) VALUES (:login,:hash)"),
-                                {"login": uuid.uuid4().hex, "hash": password_hash.hash("qa-only-passphrase")}).lastrowid
-        project = conn.execute(text("INSERT INTO project(name) VALUES ('other')")).lastrowid
-        conn.execute(text("INSERT INTO project_member (project_id,user_id,role) VALUES (:project,:user,'operator')"), {"project": project, "user": outsider})
-    _, foreign, _ = seed_version(project, outsider, "outside")
-    path = f"/api/projects/{account['project']}"
-    search = client.get(f"{path}/versions", params={"batch_id": own["batch_id"], "part_number": "own", "version": "A0-M2"}).json()
+        outsider = conn.execute(
+            text("INSERT INTO app_user (login,password_hash) VALUES (:login,:hash)"),
+            {"login": uuid.uuid4().hex, "hash": password_hash.hash("qa-only-passphrase")},
+        ).lastrowid
+        conn.execute(
+            text("INSERT INTO project_member (project_id,user_id,role,view_scope) VALUES (:project,:user,'operator','own')"),
+            {"project": account["project"], "user": outsider},
+        )
+        conn.execute(
+            text("UPDATE project_member SET view_scope='own' WHERE project_id=:project AND user_id=:user"),
+            {"project": account["project"], "user": account["id"]},
+        )
+    _, foreign, _ = seed_version(account["project"], outsider, "outside")
+    search = client.get("/api/versions", params={"batch_id": own["batch_id"], "part_number": "own", "version": "A0-M2"}).json()
     assert [item["id"] for item in search] == [version]
     assert search[0]["state"] == "partial" and set(search[0]["files"]) == {"html"}
     assert client.get(f"/api/artifacts/{version}-html/download").content == own_files["html"]
     assert client.get(f"/api/artifacts/{version}-step/download").status_code == 404
     assert client.get(f"/api/artifacts/{foreign}-html/download").status_code == 404
-    assert client.post(f"{path}/zip", json={"version_ids": [version, foreign]}).status_code == 404
-    assert client.post(f"/api/projects/{project}/zip", json={"version_ids": [foreign]}).status_code == 404
+    assert client.post("/api/zip", json={"version_ids": [version, foreign]}).status_code == 404
+    assert client.post("/api/projects/999999/zip", json={"version_ids": [foreign]}).status_code == 404
+    assert client.post("/api/projects", json={"name": "不允许新建"}).status_code == 410
     with TestClient(app, headers={"X-Requested-With": "drawing-web"}) as anonymous:
         assert anonymous.get(f"/api/artifacts/{version}-html/download").status_code == 401
-        assert anonymous.post(f"{path}/zip", json={"version_ids": [version]}).status_code == 401
-    zipped = client.post(f"{path}/zip", json={"version_ids": [version, complete, complete]})
+        assert anonymous.post("/api/zip", json={"version_ids": [version]}).status_code == 401
+    zipped = client.post("/api/zip", json={"version_ids": [version, complete, complete]})
     assert zipped.status_code == 200
     with ZipFile(BytesIO(zipped.content)) as archive:
         manifest = json.loads(archive.read("manifest.json"))["versions"]
@@ -283,7 +291,7 @@ def test_history_immutable_checks_zip_and_cross_project(client, account):
         conn.execute(text("UPDATE m2_version SET report_sha=html_sha WHERE id=:id"), {"id": complete})
     assert client.get(f"/api/versions/{complete}").json()["state"] == "rejected"
     assert client.get(f"/api/artifacts/{complete}-html/download").status_code == 404
-    assert client.post(f"{path}/zip", json={"version_ids": [complete]}).status_code == 409
+    assert client.post("/api/zip", json={"version_ids": [complete]}).status_code == 409
 
 
 def test_retry_isolated_and_stale_cad_worker_cannot_write(client, account, m12):

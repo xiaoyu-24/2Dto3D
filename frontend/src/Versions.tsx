@@ -6,6 +6,7 @@ export type Version = {
   id: number;
   task_id?: number;
   batch_id: number;
+  is_eval?: boolean;
   owner_user_id?: number;
   owner_login?: string;
   filename?: string;
@@ -236,17 +237,15 @@ function VersionRowMenu({
 }
 
 export function Versions({
-  projectId,
   canWrite,
-  isProjectAdmin = false,
+  isAdmin = false,
   currentUserId,
   viewScope = 'all',
   onPreview,
   onDeleted,
 }: {
-  projectId: number;
   canWrite: boolean;
-  isProjectAdmin?: boolean;
+  isAdmin?: boolean;
   currentUserId?: number;
   viewScope?: 'all' | 'own';
   onPreview?: (version: Version) => void;
@@ -255,6 +254,7 @@ export function Versions({
   const [partFilter, setPartFilter] = useState('');
   const [versionFilter, setVersionFilter] = useState('');
   const [filters, setFilters] = useState('');
+  const [includeEval, setIncludeEval] = useState(false);
   const [versions, setVersions] = useState<Version[]>([]);
   const [selected, setSelected] = useState<number[]>([]);
   const [openMenuId, setOpenMenuId] = useState<number | null>(null);
@@ -262,12 +262,14 @@ export function Versions({
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const path = `/projects/${projectId}`;
 
   useEffect(() => {
     let active = true;
+    const params = new URLSearchParams(filters);
+    params.set('include_eval', includeEval ? 'true' : 'false');
+    const qs = params.toString();
     const refresh = () =>
-      api<Version[]>(`${path}/versions?${filters}`)
+      api<Version[]>(`/versions?${qs}`)
         .then((items) => {
           if (active) setVersions(items);
         })
@@ -280,7 +282,7 @@ export function Versions({
       active = false;
       window.clearInterval(timer);
     };
-  }, [path, filters]);
+  }, [filters, includeEval]);
 
   useEffect(() => {
     if (!pendingDelete) return;
@@ -325,7 +327,7 @@ export function Versions({
     setBusy(true);
     setError('');
     try {
-      const response = await fetch(`/api${path}/zip`, {
+      const response = await fetch('/api/zip', {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
@@ -337,7 +339,7 @@ export function Versions({
       if (!response.ok) throw new Error((await response.json()).detail || '无法下载 ZIP');
       const link = document.createElement('a');
       link.href = URL.createObjectURL(await response.blob());
-      link.download = `project-${projectId}-deliveries.zip`;
+      link.download = 'deliveries.zip';
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (failure) {
@@ -404,6 +406,18 @@ export function Versions({
             <button type="button" className="secondary btn-sm" onClick={resetFilters}>
               重置
             </button>
+            <label className="versions-eval-toggle">
+              <input
+                type="checkbox"
+                data-testid="versions-show-eval-toggle"
+                checked={includeEval}
+                onChange={(e) => {
+                  setIncludeEval(e.target.checked);
+                  setSelected([]);
+                }}
+              />
+              <span>显示评测记录</span>
+            </label>
           </form>
         </div>
 
@@ -462,9 +476,16 @@ export function Versions({
                         />
                       </td>
                       <td>
-                        <strong className="cell-ellipsis mono" title={item.part_number}>
-                          {item.part_number}
-                        </strong>
+                        <div className="versions-part-cell">
+                          <strong className="cell-ellipsis mono" title={item.part_number}>
+                            {item.part_number}
+                          </strong>
+                          {item.is_eval && (
+                            <span className="eval-badge" data-testid="eval-badge">
+                              评测
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="mono num">
                         {item.version} / {item.geometry_revision}
@@ -485,7 +506,7 @@ export function Versions({
                           <VersionRowMenu
                             version={item}
                             isOpen={openMenuId === item.id}
-                            canWrite={canWrite && (isProjectAdmin || !item.owner_user_id || item.owner_user_id === currentUserId)}
+                            canWrite={canWrite && (isAdmin || !item.owner_user_id || item.owner_user_id === currentUserId)}
                             busy={busy}
                             onToggle={() => setOpenMenuId((prev) => (prev === item.id ? null : item.id))}
                             onClose={() => setOpenMenuId(null)}

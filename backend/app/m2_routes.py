@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
-from app.auth import current_user, require_member_access, require_owner_if_own
+from app.auth import current_user, require_owner_if_own, require_workspace_access
 from app.db import engine, one, rows
 from app.m1_read import call_summaries
 from app.m1_sample import encode_json
@@ -25,7 +25,7 @@ def task_scope(conn, task_id, user_id, write=False):
         LEFT JOIN m2_product p ON p.task_id=t.id WHERE t.id=:id""", id=task_id)
     if not task:
         raise HTTPException(404, "任务不存在")
-    access = require_member_access(conn, task["project_id"], user_id, write=write)
+    access = require_workspace_access(conn, user_id, write=write)
     require_owner_if_own(access, task["owner_user_id"], user_id, detail="任务不存在")
     return task
 
@@ -193,6 +193,6 @@ def retry_batch(batch_id: int, user: User):
         batch = one(conn, "SELECT project_id, user_id FROM upload_batch WHERE id=:id", id=batch_id)
         if not batch:
             raise HTTPException(404, "批次不存在")
-        access = require_member_access(conn, batch["project_id"], user["id"], write=True)
+        access = require_workspace_access(conn, user["id"], write=True)
         require_owner_if_own(access, batch["user_id"], user["id"], detail="批次不存在")
         return retry_stages(conn, batch_id=batch_id)

@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import uuid
 
 from fastapi.testclient import TestClient
@@ -50,18 +51,18 @@ def test_model_config_admin_only_and_masked(account, client, monkeypatch):
 
     # Operator (default fixture) cannot PUT or test
     res_op = client.put(
-        f"/api/projects/{project_id}/model-config",
+        "/api/model-config",
         json={"protocol": "anthropic", "base_url": "https://api.deepseek.com/anthropic", "model_name": "deepseek-chat", "api_key": "sk-test-op-123456"},
     )
     assert res_op.status_code == 403
 
-    res_op_test = client.post(f"/api/projects/{project_id}/model-config/test", json={})
+    res_op_test = client.post("/api/model-config/test", json={})
     assert res_op_test.status_code == 403
 
     # Reader sees only minimal non-sensitive status
     reader = _create_user_with_role(project_id, "reader")
     with _login_client(reader["login"], reader["password"]) as rc:
-        r_get = rc.get(f"/api/projects/{project_id}/model-config")
+        r_get = rc.get("/api/model-config")
         assert r_get.status_code == 200
         assert r_get.json()["can_edit"] is False
         assert "base_url" not in r_get.json()
@@ -71,14 +72,14 @@ def test_model_config_admin_only_and_masked(account, client, monkeypatch):
     admin_user = _create_user_with_role(project_id, "admin")
     with _login_client(admin_user["login"], admin_user["password"], with_csrf=False) as no_csrf:
         bad = no_csrf.put(
-            f"/api/projects/{project_id}/model-config",
+            "/api/model-config",
             json={"protocol": "openai", "base_url": "https://api.deepseek.com/v1", "model_name": "deepseek-reasoner", "api_key": "sk-admin-secret-9988"},
         )
         assert bad.status_code == 403
 
     with _login_client(admin_user["login"], admin_user["password"]) as ac:
         saved = ac.put(
-            f"/api/projects/{project_id}/model-config",
+            "/api/model-config",
             json={
                 "protocol": "openai",
                 "base_url": "https://api.deepseek.com/v1/",
@@ -106,7 +107,7 @@ def test_model_config_admin_only_and_masked(account, client, monkeypatch):
 
         # Updating model name without sending api_key keeps existing secret intact
         updated = ac.put(
-            f"/api/projects/{project_id}/model-config",
+            "/api/model-config",
             json={
                 "protocol": "anthropic",
                 "base_url": "https://api.deepseek.com/anthropic",
@@ -125,7 +126,7 @@ def test_model_config_admin_only_and_masked(account, client, monkeypatch):
             "app.model_config.DeepSeekClient.test_connection",
             lambda self: {"ok": True, "protocol": self.config.protocol, "actual_model": self.config.model_name, "elapsed_ms": 123, "message": "连接通过"},
         )
-        tested = ac.post(f"/api/projects/{project_id}/model-config/test", json={})
+        tested = ac.post("/api/model-config/test", json={})
         assert tested.status_code == 200
         assert tested.json()["ok"] is True
 
@@ -135,7 +136,7 @@ def test_dynamic_image_upload_convert_confirm_and_preview(account, client):
     admin_user = _create_user_with_role(project_id, "admin")
     with _login_client(admin_user["login"], admin_user["password"]) as ac:
         res = ac.put(
-            f"/api/projects/{project_id}/model-config",
+            "/api/model-config",
             json={
                 "protocol": "anthropic",
                 "base_url": "https://api.deepseek.com/anthropic",
@@ -145,7 +146,7 @@ def test_dynamic_image_upload_convert_confirm_and_preview(account, client):
         )
         assert res.status_code == 200
 
-    batch = client.post(f"/api/projects/{project_id}/batches", json={"request_key": f"dyn-{uuid.uuid4().hex[:8]}"})
+    batch = client.post("/api/batches", json={"request_key": f"dyn-{uuid.uuid4().hex[:8]}"})
     assert batch.status_code == 200
     batch_id = batch.json()["id"]
 
@@ -271,5 +272,310 @@ def test_dynamic_image_upload_convert_confirm_and_preview(account, client):
     # Download STEP & Report & ZIP all work
     assert client.get(f"/api/artifacts/{ver_id}-step/download").status_code == 200
     assert client.get(f"/api/artifacts/{ver_id}-report/download").status_code == 200
-    z = client.post(f"/api/projects/{project_id}/zip", json={"version_ids": [ver_id]})
+    z = client.post("/api/zip", json={"version_ids": [ver_id]})
     assert z.status_code == 200
+
+
+def test_cad_runner_build_enforces_require_part_manifest(monkeypatch):
+    import httpx
+    from app.dynamic_work import _cad_runner_build
+
+    captured = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"ok": True}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, json=None):
+            captured.append((url, json))
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    res = _cad_runner_build("print(1)")
+    assert res["ok"] is True
+    assert captured and captured[0][1]["require_part_manifest"] is True
+
+
+def _setup_cross_family_profiles(ac):
+    suffix = uuid.uuid4().hex[:6]
+    p_mod = ac.post(
+        "/api/model-profiles",
+        json={
+            "name": f"Mod3C-{suffix}",
+            "provider_type": "openai",
+            "protocol": "openai",
+            "base_url": "https://api.openai.com/v1",
+            "model_name": "gpt-6.2-astra",
+            "api_key": "sk-mod-3c",
+            "is_default": True,
+        },
+    ).json()["id"]
+    p_rev = ac.post(
+        "/api/model-profiles",
+        json={
+            "name": f"Rev3C-{suffix}",
+            "provider_type": "deepseek",
+            "protocol": "anthropic",
+            "base_url": "https://api.deepseek.com/anthropic",
+            "model_name": "deepseek-flash",
+            "api_key": "sk-rev-3c",
+            "is_default": False,
+            "is_default_reviewer": True,
+        },
+    ).json()["id"]
+    return p_mod, p_rev
+
+
+def _sample_spec_args():
+    return {
+        "part_number": {"value": "PN-3C-01", "source": "drawing", "page": 1, "bbox": [0.5, 0.8, 0.7, 0.85]},
+        "title": "3C 接插件",
+        "unit": "mm",
+        "parts": [{"part_id": "housing", "label": "胶壳主体", "role": "outer_shell", "expected_solids": 1, "source": "drawing", "page": 1, "bbox": [0.2, 0.2, 0.5, 0.4]}],
+        "dimensions": [
+            {
+                "id": "D_BODY",
+                "desc": "主体总长",
+                "value": 48.0,
+                "tol": [-0.5, 0.5],
+                "measure": "extent",
+                "rank": "max",
+                "of": "housing",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.2, 0.1, 0.4, 0.16],
+                "critical": True,
+            }
+        ],
+        "technical_notes": [{"id": "N1", "text": "边缘去毛刺", "page": 1, "status_hint": "manual_required"}],
+    }
+
+
+def _fake_cad_payload(tag: str, mode: str, *, verified_pass: int = 1, verified_fail: int = 0):
+    import hashlib
+    step_b = f"ISO-10303-21;\n/* {tag} */\nEND-ISO-10303-21;\n".encode()
+    html_b = f"<!doctype html><html><body>{tag}</body></html>".encode()
+    step_sha = hashlib.sha256(step_b).hexdigest()
+    return {
+        "ok": True,
+        "product": tag,
+        "step_filename": f"{tag}.step",
+        "html_filename": f"{tag}.html",
+        "step_sha256": step_sha,
+        "html_sha256": hashlib.sha256(html_b).hexdigest(),
+        "step_b64": base64.b64encode(step_b).decode(),
+        "html_b64": base64.b64encode(html_b).decode(),
+        "validation": {
+            "step": f"{tag}.step",
+            "html": f"{tag}.html",
+            "step_sha256": step_sha,
+            "solids": 1,
+            "part_labels": {"housing": "胶壳主体"},
+            "part_manifest": {"housing": {"label": "胶壳主体", "role": "outer_shell", "expected_solids": 1}},
+            "triangles_by_part": {"housing": 120},
+            "checks": [{"label": "本体长", "expected": 48, "measured": 48.0, "tolerance": 0.1, "origin": "model_extra"}],
+            "independent_verification": {
+                "schema": "independent-verify-v1",
+                "mode": mode,
+                "reading_version": 1,
+                "disclaimer": "覆盖率基于已识别标注清单，不代表原图全部标注均已检出。",
+                "part_manifest_diff": {"missing_drawing_parts": [], "solid_count_mismatches": [], "extra_in_model": []},
+                "counts": {"total": 2, "verified_pass": verified_pass, "verified_fail": verified_fail, "manual_required": 1, "unmatched": 0, "not_applicable": 0},
+                "auto_checked_rate": 0.5,
+                "auto_pass_rate": 1.0 if verified_fail == 0 else 0.0,
+                "blocking_failures": verified_fail,
+                "items": [{"id": "D_BODY", "desc": "主体总长", "measure": "extent", "of": "housing", "expected": 48.0, "tol": [-0.5, 0.5], "measured": 48.0 if verified_fail == 0 else 42.0, "status": "verified_pass" if verified_fail == 0 else "verified_fail", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision"}],
+            },
+            "notes": [],
+        },
+        "elapsed_ms": 40,
+    }
+
+
+def test_shadow_mode_three_phase_pipeline_and_rerun_resets_reading(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "shadow")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        p_mod, _ = _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"s3c-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "s3c-1", "workflow": "dynamic"},
+        files={"file": ("s3c.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202, up.text
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    seen_cad = []
+
+    class _ThreePhaseFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-3C-01", "page": 1, "note": "ok"},
+                                "items": [{"id": "D_BODY", "status": "ok", "value": 52.0, "present": None, "page": 1, "note": "disputed"}],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-1", response_id="rev-1", usage={"input_tokens": 30, "output_tokens": 15, "cache_read_input_tokens": 0},
+                            elapsed_ms=20, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    if "submit_reading_spec" in tool_names:
+                        return ModelTurn(
+                            text="submit reading", thinking="",
+                            tool_calls=[ToolCall(id="rs1", name="submit_reading_spec", arguments=_sample_spec_args())],
+                            stop_reason="tool_use", actual_model=cfg.model_name, request_id="r1", response_id="r1",
+                            usage={"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0}, elapsed_ms=30,
+                            raw_assistant={"role": "assistant", "content": []},
+                        )
+                    return ModelTurn(
+                        text="build", thinking="",
+                        tool_calls=[ToolCall(id="b1", name="build_and_verify_cad", arguments={"code": "PRODUCT='PN-3C-01'\nEXPECTED_SOLIDS=1\ndef build(): pass\ndef checks(p): pass", "part_number": "PN-3C-01", "title": "3C 接插件"})],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="m1", response_id="m1",
+                        usage={"input_tokens": 200, "output_tokens": 80, "cache_read_input_tokens": 0}, elapsed_ms=40,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    def _cad_exec(code, *, reading_spec=None, independent_verify_mode="shadow"):
+        seen_cad.append((reading_spec, independent_verify_mode))
+        return _fake_cad_payload("PN-3C-01", independent_verify_mode, verified_pass=1, verified_fail=0)
+
+    stage = claim("w-3c-shadow", stage_id=stage_id)
+    assert run_dynamic_stage(stage, client_factory=_ThreePhaseFactory(), cad_executor=_cad_exec) is True
+
+    # Shadow publishes cleanly even though blind review had a disputed item
+    det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det["state"] == "published"
+    assert det["reading_version"] == 1
+    assert det["reading_spec"]["schema"] == "reading-spec-v1"
+    assert det["review_diff"]["status"] == "disputed"
+    assert det["validation"]["independent_verification"]["mode"] == "shadow"
+    assert det["usage"]["input_tokens"] == 330
+    assert set(det["usage"]["phases"].keys()) == {"reading", "review", "modeling"}
+    assert seen_cad and seen_cad[0][0]["version"] == 1 and seen_cad[0][1] == "shadow"
+    assert any(k.startswith("review-crop-") for k in det["image_keys"])
+
+    ver_id = det["version"]["id"]
+    rep = client.get(f"/api/artifacts/{ver_id}-report/download").content.decode("utf-8")
+    assert "读图规格" in rep
+    assert "评审模型盲读结果" in rep
+    assert "平台独立 STEP 校验" in rep
+
+    # Rerun resets reading_version, reading_spec, and review_diff
+    with _login_client(admin["login"], admin["password"]) as ac:
+        rr = ac.post(f"/api/tasks/{task_id}/dynamic/rerun", json={"profile_id": p_mod, "clear_reviewer": True})
+        assert rr.status_code == 200
+    det_after = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det_after["reading_version"] == 0
+    assert det_after["reading_spec"] is None
+    assert det_after["review_diff"] is None
+
+
+def test_gate_mode_suspends_on_conflict_resumes_v2_and_honest_unreviewed_report(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"g3c-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "g3c-1", "workflow": "dynamic"},
+        files={"file": ("g3c.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    phase_calls = []
+
+    class _GateClientFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        phase_calls.append("review")
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-3C-01", "page": 1, "note": "ok"},
+                                "items": [{"id": "D_BODY", "status": "ok", "value": 52.0, "present": None, "page": 1, "note": "unclear"}],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-g", response_id="rev-g", usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                            elapsed_ms=10, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    if "submit_reading_spec" in tool_names:
+                        phase_calls.append("reading")
+                        return ModelTurn(
+                            text="spec", thinking="",
+                            tool_calls=[ToolCall(id="rsg", name="submit_reading_spec", arguments=_sample_spec_args())],
+                            stop_reason="tool_use", actual_model=cfg.model_name, request_id="rg", response_id="rg",
+                            usage={"input_tokens": 80, "output_tokens": 30, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                            raw_assistant={"role": "assistant", "content": []},
+                        )
+                    phase_calls.append("modeling")
+                    return ModelTurn(
+                        text="build", thinking="",
+                        tool_calls=[ToolCall(id="mg", name="build_and_verify_cad", arguments={"code": "PRODUCT='PN-3C-01'\nEXPECTED_SOLIDS=1\ndef build(): pass\ndef checks(p): pass", "part_number": "PN-3C-01", "title": "3C 接插件"})],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="mg", response_id="mg",
+                        usage={"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    st1 = claim("w-gate-1", stage_id=stage_id)
+    assert run_dynamic_stage(st1, client_factory=_GateClientFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    assert phase_calls == ["reading", "review"]  # Stopped before modeling!
+
+    wait_det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert wait_det["state"] == "needs_confirmation"
+    assert wait_det["reading_version"] == 1
+    assert wait_det["pending_question"]["kind"] == "reading_review_conflict"
+    assert len(wait_det["pending_question"]["conflicts"]) == 1
+
+    # Confirm user resolution -> freeze v2 and run modeling directly without repeating reading/review
+    assert client.post(f"/api/tasks/{task_id}/dynamic/confirm", json={"answer": "D_BODY=48"}).status_code == 200
+    phase_calls.clear()
+    st2 = claim("w-gate-2", stage_id=stage_id)
+    assert run_dynamic_stage(st2, client_factory=_GateClientFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    assert phase_calls == ["modeling"]  # Skipped reading & review!
+
+    pub_det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert pub_det["state"] == "published"
+    assert pub_det["reading_version"] == 2
+    assert pub_det["reading_spec"]["dimensions"][0]["source"] == "user_confirmed"
+
+    # Separate upload with disable_reviewer=true in shadow mode -> acceptance report states no blind review ran
+    monkeypatch.setenv("READING_PIPELINE_MODE", "shadow")
+    up2 = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "norev-1", "workflow": "dynamic", "disable_reviewer": "true"},
+        files={"file": ("norev.png", _make_png(), "image/png")},
+    )
+    assert up2.status_code == 202
+    st3 = claim("w-norev", stage_id=up2.json()["stage_id"])
+    assert run_dynamic_stage(st3, client_factory=_GateClientFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "shadow")) is True
+    det3 = client.get(f"/api/tasks/{up2.json()['task_id']}/dynamic").json()
+    rep3 = client.get(f"/api/artifacts/{det3['version']['id']}-report/download").content.decode("utf-8")
+    assert "未执行二次盲读" in rep3
+    assert "双读一致" not in rep3
+

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import text
 
-from app.auth import DEFAULT_INITIAL_PASSWORD, password_hash
+from app.auth import DEFAULT_INITIAL_PASSWORD, default_workspace_id, password_hash
 from app.db import engine
 from app.deepseek_client import ModelTurn, ToolCall
 from app.dynamic_work import run_dynamic_stage
@@ -29,23 +29,27 @@ def _login(login: str, password: str) -> TestClient:
     return c
 
 
-def _make_sys_admin(project_id: int):
+def _make_global_admin():
     login = f"sysadmin-{uuid.uuid4().hex[:8]}"
     pwd = "Strong-SysAdmin-2026!"
     with engine.begin() as conn:
+        ws_id = default_workspace_id(conn)
         uid = conn.execute(
-            text("INSERT INTO app_user (login, display_name, password_hash, is_admin, must_change_password, is_active) VALUES (:l, '系统管理员', :h, TRUE, FALSE, TRUE)"),
+            text(
+                "INSERT INTO app_user (login, display_name, password_hash, is_admin, must_change_password, is_active) "
+                "VALUES (:l, '管理员', :h, TRUE, FALSE, TRUE)"
+            ),
             {"l": login, "h": password_hash.hash(pwd)},
         ).lastrowid
         conn.execute(
             text("INSERT INTO project_member (project_id, user_id, role, view_scope) VALUES (:p, :u, 'admin', 'all')"),
-            {"p": project_id, "u": uid},
+            {"p": ws_id, "u": uid},
         )
     return {"id": uid, "login": login, "password": pwd}
 
 
-def _upload_and_publish_dynamic(client: TestClient, project_id: int, part_number: str, filename: str):
-    batch = client.post(f"/api/projects/{project_id}/batches", json={"request_key": f"b-{uuid.uuid4().hex[:10]}"})
+def _upload_and_publish_dynamic(client: TestClient, part_number: str, filename: str, *, is_eval: bool = False):
+    batch = client.post("/api/batches", json={"request_key": f"b-{uuid.uuid4().hex[:10]}", "is_eval": is_eval})
     assert batch.status_code == 200, batch.text
     batch_id = batch.json()["id"]
     up = client.post(
@@ -62,7 +66,13 @@ def _upload_and_publish_dynamic(client: TestClient, project_id: int, part_number
             return ModelTurn(
                 text="ok",
                 thinking="ok",
-                tool_calls=[ToolCall(id="b1", name="build_and_verify_cad", arguments={"code": f"PRODUCT='{part_number}'", "part_number": part_number, "title": part_number})],
+                tool_calls=[
+                    ToolCall(
+                        id="b1",
+                        name="build_and_verify_cad",
+                        arguments={"code": f"PRODUCT='{part_number}'", "part_number": part_number, "title": part_number},
+                    )
+                ],
                 stop_reason="tool_use",
                 actual_model="deepseek-vl-test",
                 request_id="req-1",
@@ -107,66 +117,111 @@ def _upload_and_publish_dynamic(client: TestClient, project_id: int, part_number
     return {"batch_id": batch_id, "task_id": task_id, "version_id": detail["version"]["id"]}
 
 
-def test_admin_creates_user_forces_password_change_and_manages_lifecycle(account):
-    project_id = account["project"]
-    sys_admin = _make_sys_admin(project_id)
+def test_admin_creates_user_forces_password_change_and_manages_global_roles(account):
+    sys_admin = _make_global_admin()
 
     with _login(sys_admin["login"], sys_admin["password"]) as admin_c:
+        me_admin = admin_c.get("/api/me").json()
+        assert me_admin["role"] == "admin"
+        assert me_admin["view_scope"] == "all"
+        assert me_admin["is_admin"] is True
+
+        # Multi-project endpoints are decommissioned (410 Gone negative regression)
+        assert admin_c.get("/api/projects").status_code == 410
+        assert admin_c.post("/api/projects", json={"name": "不允许新建"}).status_code == 410
+        assert admin_c.patch("/api/projects/1", json={"name": "不允许改名"}).status_code == 410
+        assert admin_c.get("/api/admin/projects").status_code == 410
+        assert admin_c.get("/api/projects/1/members").status_code == 410
+        assert admin_c.put("/api/projects/1/members/1", json={"role": "operator", "view_scope": "all"}).status_code == 410
+        assert admin_c.delete("/api/projects/1/members/1").status_code == 410
+
         new_login = f"alice-{uuid.uuid4().hex[:6]}"
         created = admin_c.post(
             "/api/admin/users",
             json={
                 "login": new_login,
                 "display_name": "爱丽丝",
-                "is_admin": False,
-                "memberships": [{"project_id": project_id, "role": "operator", "view_scope": "own"}],
+                "role": "operator",
+                "view_scope": "own",
             },
         )
         assert created.status_code == 201, created.text
         cbody = created.json()
         assert cbody["must_change_password"] is True
         assert cbody["initial_password"] == DEFAULT_INITIAL_PASSWORD
+        assert cbody["role"] == "operator"
+        assert cbody["view_scope"] == "own"
+        assert cbody["is_admin"] is False
         alice_id = cbody["id"]
+
+        listed = admin_c.get("/api/admin/users").json()
+        alice_row = next(u for u in listed if u["id"] == alice_id)
+        assert "projects" not in alice_row
+        assert alice_row["role"] == "operator" and alice_row["view_scope"] == "own"
 
         # Duplicate login rejected
         dup = admin_c.post("/api/admin/users", json={"login": new_login})
         assert dup.status_code == 409
 
-        # Promote to system admin & demote back
-        promoted = admin_c.patch(f"/api/admin/users/{alice_id}", json={"is_admin": True})
-        assert promoted.status_code == 200 and promoted.json()["is_admin"] is True
-        demoted = admin_c.patch(f"/api/admin/users/{alice_id}", json={"is_admin": False})
-        assert demoted.status_code == 200 and demoted.json()["is_admin"] is False
+        # Promote to admin (forces view_scope='all') & demote back
+        promoted = admin_c.patch(f"/api/admin/users/{alice_id}", json={"role": "admin"})
+        assert promoted.status_code == 200
+        assert promoted.json()["is_admin"] is True
+        assert promoted.json()["role"] == "admin"
+        assert promoted.json()["view_scope"] == "all"
 
-        # Cannot deactivate or demote self
+        demoted = admin_c.patch(f"/api/admin/users/{alice_id}", json={"role": "operator", "view_scope": "own"})
+        assert demoted.status_code == 200
+        assert demoted.json()["is_admin"] is False
+        assert demoted.json()["role"] == "operator"
+        assert demoted.json()["view_scope"] == "own"
+
+        # Cannot deactivate or demote self / last admin
         assert admin_c.patch(f"/api/admin/users/{sys_admin['id']}", json={"is_active": False}).status_code == 409
-        assert admin_c.patch(f"/api/admin/users/{sys_admin['id']}", json={"is_admin": False}).status_code == 409
+        assert admin_c.patch(f"/api/admin/users/{sys_admin['id']}", json={"role": "operator"}).status_code == 409
+
+        # With a second active admin, one admin may demote & restore the other cleanly
+        admin2 = _make_global_admin()
+        try:
+            with _login(admin2["login"], admin2["password"]) as admin2_c:
+                assert admin2_c.patch(f"/api/admin/users/{sys_admin['id']}", json={"role": "operator"}).status_code == 200
+                assert admin2_c.patch(f"/api/admin/users/{sys_admin['id']}", json={"role": "admin"}).status_code == 200
+            assert admin_c.patch(f"/api/admin/users/{admin2['id']}", json={"is_active": False}).status_code == 200
+        finally:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("UPDATE app_user SET is_active=FALSE, is_admin=FALSE WHERE id=:id"),
+                    {"id": admin2["id"]},
+                )
 
     # Alice logs in with initial password 888888 -> must change password before calling business APIs
     with _login(new_login, "888888") as alice_c:
         me = alice_c.get("/api/me")
         assert me.status_code == 200
         assert me.json()["must_change_password"] is True
+        assert me.json()["role"] == "operator"
+        assert me.json()["view_scope"] == "own"
 
         # Blocked on all business routes until password changed
-        assert alice_c.get("/api/projects").status_code == 403
-        assert alice_c.get(f"/api/projects/{project_id}/versions").status_code == 403
+        assert alice_c.get("/api/batches").status_code == 403
+        assert alice_c.get("/api/versions").status_code == 403
+        assert alice_c.get("/api/model-profiles").status_code == 403
 
         # Reject weak or default password
         assert alice_c.post("/api/me/password", json={"old_password": "888888", "new_password": "1234567"}).status_code == 422
         assert alice_c.post("/api/me/password", json={"old_password": "888888", "new_password": "888888"}).status_code == 422
 
-        # Change password -> now unlocked
+        # Change password -> now unlocked & immediately usable in global workspace
         changed = alice_c.post("/api/me/password", json={"old_password": "888888", "new_password": "Alice-New-2026"})
         assert changed.status_code == 200, changed.text
         assert changed.json()["must_change_password"] is False
+        assert changed.json()["role"] == "operator"
+        assert changed.json()["view_scope"] == "own"
 
-        projs = alice_c.get("/api/projects")
-        assert projs.status_code == 200
-        assert projs.json()[0]["view_scope"] == "own"
-        # Non-sys-admin cannot access admin user list or create projects
+        assert alice_c.get("/api/batches").status_code == 200
+        # Non-admin cannot access admin user list or create projects
         assert alice_c.get("/api/admin/users").status_code == 403
-        assert alice_c.post("/api/projects", json={"name": "非法项目"}).status_code == 403
+        assert alice_c.post("/api/projects", json={"name": "非法项目"}).status_code == 410
 
     # Admin resets password -> forces 888888 login + must_change_password again; deactivation blocks login
     with _login(sys_admin["login"], sys_admin["password"]) as admin_c:
@@ -183,18 +238,12 @@ def test_admin_creates_user_forces_password_change_and_manages_lifecycle(account
     assert blocked.status_code == 403
 
 
-def test_project_permissions_view_scope_own_vs_all_and_delete_ownership(account):
-    sys_admin = _make_sys_admin(account["project"])
+def test_global_permissions_view_scope_own_vs_all_delete_and_is_eval(account):
+    sys_admin = _make_global_admin()
 
     with _login(sys_admin["login"], sys_admin["password"]) as admin_c:
-        # System admin creates a dedicated project
-        proj_res = admin_c.post("/api/projects", json={"name": f"权限测试项目-{uuid.uuid4().hex[:4]}"})
-        assert proj_res.status_code == 201, proj_res.text
-        pid = proj_res.json()["id"]
-
-        # Configure model config for this project so dynamic pipeline can run
         mc = admin_c.put(
-            f"/api/projects/{pid}/model-config",
+            "/api/model-config",
             json={
                 "protocol": "anthropic",
                 "base_url": "https://api.deepseek.com/anthropic",
@@ -204,7 +253,6 @@ def test_project_permissions_view_scope_own_vs_all_and_delete_ownership(account)
         )
         assert mc.status_code == 200, mc.text
 
-        # Create 3 users: op_own (operator + own), op_all (operator + all), reader_all (reader + all)
         def make_active_user(prefix: str, role: str, scope: str):
             u_login = f"{prefix}-{uuid.uuid4().hex[:6]}"
             r = admin_c.post(
@@ -212,7 +260,8 @@ def test_project_permissions_view_scope_own_vs_all_and_delete_ownership(account)
                 json={
                     "login": u_login,
                     "display_name": prefix,
-                    "memberships": [{"project_id": pid, "role": role, "view_scope": scope}],
+                    "role": role,
+                    "view_scope": scope,
                 },
             )
             assert r.status_code == 201, r.text
@@ -224,17 +273,44 @@ def test_project_permissions_view_scope_own_vs_all_and_delete_ownership(account)
         u_own = make_active_user("opown", "operator", "own")
         u_all = make_active_user("opall", "operator", "all")
         u_read = make_active_user("rdall", "reader", "all")
+        u_read_own = make_active_user("rdown", "reader", "own")
 
-        # Admin uploads model A; u_own uploads model B
-        item_admin = _upload_and_publish_dynamic(admin_c, pid, "PART-ADMIN", "admin.png")
+        # Admin uploads normal model A and eval model E
+        item_admin = _upload_and_publish_dynamic(admin_c, "PART-ADMIN", "admin.png", is_eval=False)
+        item_eval = _upload_and_publish_dynamic(admin_c, "PART-EVAL", "eval.png", is_eval=True)
+
+        # Default lists hide is_eval=True; include_eval=true shows both; eval_only=true shows only eval
+        def_batches = {b["id"]: b for b in admin_c.get("/api/batches").json()}
+        assert item_admin["batch_id"] in def_batches
+        assert item_eval["batch_id"] not in def_batches
+        assert def_batches[item_admin["batch_id"]]["is_eval"] is False
+
+        inc_batches = {b["id"]: b for b in admin_c.get("/api/batches?include_eval=true").json()}
+        assert item_admin["batch_id"] in inc_batches and item_eval["batch_id"] in inc_batches
+        assert inc_batches[item_eval["batch_id"]]["is_eval"] is True
+
+        only_batches = {b["id"] for b in admin_c.get("/api/batches?eval_only=true").json()}
+        assert item_eval["batch_id"] in only_batches and item_admin["batch_id"] not in only_batches
+
+        def_vers = {v["id"]: v for v in admin_c.get("/api/versions").json()}
+        assert item_admin["version_id"] in def_vers and item_eval["version_id"] not in def_vers
+        inc_vers = {v["id"]: v for v in admin_c.get("/api/versions?include_eval=true").json()}
+        assert item_admin["version_id"] in inc_vers and item_eval["version_id"] in inc_vers
+        assert inc_vers[item_eval["version_id"]]["is_eval"] is True
+        only_vers = {v["id"] for v in admin_c.get("/api/versions?eval_only=true").json()}
+        assert item_eval["version_id"] in only_vers and item_admin["version_id"] not in only_vers
+
+        # Invalid project_id in legacy compatibility routes returns 404
+        assert admin_c.get("/api/projects/99999/batches").status_code == 404
+        assert admin_c.get("/api/projects/99999/versions").status_code == 404
 
     with _login(u_own["login"], u_own["password"]) as c_own:
-        item_own = _upload_and_publish_dynamic(c_own, pid, "PART-OWN", "own.png")
+        item_own = _upload_and_publish_dynamic(c_own, "PART-OWN", "own.png")
 
         # u_own ONLY sees own batches & versions
-        own_batches = [b["id"] for b in c_own.get(f"/api/projects/{pid}/batches").json()]
+        own_batches = [b["id"] for b in c_own.get("/api/batches").json()]
         assert own_batches == [item_own["batch_id"]]
-        own_versions = [v["id"] for v in c_own.get(f"/api/projects/{pid}/versions").json()]
+        own_versions = [v["id"] for v in c_own.get("/api/versions").json()]
         assert own_versions == [item_own["version_id"]]
 
         # u_own CANNOT access admin's batch, task, dynamic detail, drawing, preview, download, zip, or delete
@@ -246,17 +322,18 @@ def test_project_permissions_view_scope_own_vs_all_and_delete_ownership(account)
         assert c_own.get(f"/api/versions/{item_admin['version_id']}/drawing").status_code == 404
         assert c_own.get(f"/api/artifacts/{item_admin['version_id']}-html/preview").status_code == 404
         assert c_own.get(f"/api/artifacts/{item_admin['version_id']}-step/download").status_code == 404
-        assert c_own.post(f"/api/projects/{pid}/zip", json={"version_ids": [item_admin["version_id"]]}).status_code == 404
+        assert c_own.post("/api/zip", json={"version_ids": [item_admin["version_id"]]}).status_code == 404
         assert c_own.delete(f"/api/tasks/{item_admin['task_id']}").status_code == 404
         assert c_own.delete(f"/api/versions/{item_admin['version_id']}").status_code == 404
 
-        # u_own CAN view/preview/download own artifacts
+        # u_own CAN view/preview/download/zip own artifacts
         assert c_own.get(f"/api/artifacts/{item_own['version_id']}-html/preview").status_code == 200
         assert c_own.get(f"/api/versions/{item_own['version_id']}/drawing").status_code == 200
+        assert c_own.post("/api/zip", json={"version_ids": [item_own["version_id"]]}).status_code == 200
 
     with _login(u_all["login"], u_all["password"]) as c_all:
         # u_all (operator + all) sees BOTH models & can preview/download both
-        all_versions = {v["id"] for v in c_all.get(f"/api/projects/{pid}/versions").json()}
+        all_versions = {v["id"] for v in c_all.get("/api/versions").json()}
         assert {item_admin["version_id"], item_own["version_id"]}.issubset(all_versions)
         assert c_all.get(f"/api/artifacts/{item_admin['version_id']}-html/preview").status_code == 200
         assert c_all.get(f"/api/artifacts/{item_own['version_id']}-html/preview").status_code == 200
@@ -266,20 +343,26 @@ def test_project_permissions_view_scope_own_vs_all_and_delete_ownership(account)
         assert c_all.delete(f"/api/versions/{item_own['version_id']}").status_code == 403
 
         # u_all CAN upload and delete their own version
-        item_all = _upload_and_publish_dynamic(c_all, pid, "PART-ALL", "all.png")
+        item_all = _upload_and_publish_dynamic(c_all, "PART-ALL", "all.png")
         assert c_all.delete(f"/api/versions/{item_all['version_id']}").status_code == 200
 
     with _login(u_read["login"], u_read["password"]) as c_read:
         # Reader sees both, can preview/download, cannot create batch or delete
-        read_versions = {v["id"] for v in c_read.get(f"/api/projects/{pid}/versions").json()}
+        read_versions = {v["id"] for v in c_read.get("/api/versions").json()}
         assert {item_admin["version_id"], item_own["version_id"]}.issubset(read_versions)
         assert c_read.get(f"/api/artifacts/{item_admin['version_id']}-html/preview").status_code == 200
-        assert c_read.post(f"/api/projects/{pid}/batches", json={"request_key": "rd-nope"}).status_code == 403
+        assert c_read.post("/api/batches", json={"request_key": "rd-nope"}).status_code == 403
         assert c_read.delete(f"/api/versions/{item_own['version_id']}").status_code == 403
 
-    # Project admin CAN delete u_own's version & manage members (but cannot remove last admin)
+    with _login(u_read_own["login"], u_read_own["password"]) as c_rdown:
+        # Reader with scope='own' sees nothing from others and cannot write
+        assert c_rdown.get("/api/batches").json() == []
+        assert c_rdown.get("/api/versions").json() == []
+        assert c_rdown.get(f"/api/versions/{item_admin['version_id']}").status_code == 404
+        assert c_rdown.post("/api/batches", json={"request_key": "rdo-nope"}).status_code == 403
+
+    # Admin CAN delete u_own's version & update global user role/scope (but cannot demote last admin)
     with _login(sys_admin["login"], sys_admin["password"]) as admin_c:
         assert admin_c.delete(f"/api/versions/{item_own['version_id']}").status_code == 200
-        assert admin_c.delete(f"/api/projects/{pid}/members/{sys_admin['id']}").status_code == 409
-        upd = admin_c.put(f"/api/projects/{pid}/members/{u_own['id']}", json={"role": "operator", "view_scope": "all"})
+        upd = admin_c.patch(f"/api/admin/users/{u_own['id']}", json={"role": "operator", "view_scope": "all"})
         assert upd.status_code == 200 and upd.json()["view_scope"] == "all"

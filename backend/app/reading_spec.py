@@ -1,0 +1,665 @@
+"""Versioned reading-spec normalization, coordinate calibration, and deterministic consistency checks."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+from typing import Any
+
+from app.drawing_input import PreparedDrawing, _normalize_bbox, calibrate_bbox
+
+PART_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+
+VALID_PART_ROLES = frozenset(
+    {
+        "outer_shell",
+        "metal_shell",
+        "insulator",
+        "pin",
+        "conductor",
+        "cable_jacket",
+        "cable_core",
+        "shield",
+        "seal",
+        "sleeve",
+        "fastener",
+        "plate",
+        "other",
+    }
+)
+
+VALID_SOURCES = frozenset({"drawing", "user_confirmed", "inferred", "rule"})
+VALID_MEASURES = frozenset({"extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"})
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_tol(raw_tol: Any) -> list[float]:
+    """Normalize scalar or asymmetric tolerance into [low, high] with low <= 0 <= high."""
+    if raw_tol is None:
+        return [0.0, 0.0]
+    if isinstance(raw_tol, bool):
+        raise ValueError("tol 不能为布尔值")
+    if isinstance(raw_tol, (int, float)):
+        val = float(raw_tol)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"tol 标量公差必须为非负有限数值，收到：{raw_tol!r}")
+        if val == 0.0:
+            return [0.0, 0.0]
+        return [-val, val]
+    if isinstance(raw_tol, (list, tuple)) and len(raw_tol) == 2:
+        if any(isinstance(v, bool) for v in raw_tol):
+            raise ValueError("tol 二元公差不能包含布尔值")
+        try:
+            low = float(raw_tol[0])
+            high = float(raw_tol[1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"tol 二元公差必须为数值：{raw_tol!r}") from exc
+        if not (math.isfinite(low) and math.isfinite(high)) or low > 0.0 or high < 0.0:
+            raise ValueError(f"tol 二元公差必须满足 low <= 0 <= high，收到：{raw_tol!r}")
+        return [0.0 if low == 0.0 else low, 0.0 if high == 0.0 else high]
+    raise ValueError(f"tol 格式非法：{raw_tol!r}")
+
+
+def _validate_source(raw: Any, default: str = "drawing", ctx: str = "字段") -> str:
+    val = str(raw or default).strip()
+    if val not in VALID_SOURCES:
+        raise ValueError(f"{ctx}.source 非法：{val!r}，允许值为 {sorted(VALID_SOURCES)}")
+    return val
+
+
+def _page_info(drawing: PreparedDrawing | None, page: int) -> dict[str, Any]:
+    if drawing is None or not drawing.pages:
+        return {}
+    if 1 <= page <= len(drawing.pages):
+        return drawing.pages[page - 1]
+    return {}
+
+
+def _calibrate_entry(
+    target_text: Any,
+    approx_bbox: Any,
+    page: int,
+    source: str,
+    drawing: PreparedDrawing | None,
+) -> tuple[list[float] | None, str, str | None]:
+    norm_approx = _normalize_bbox(approx_bbox)
+    if source == "inferred" and norm_approx is None:
+        return None, "not_applicable", None
+    pinfo = _page_info(drawing, page)
+    if target_text is None:
+        return norm_approx, "low_confidence_vision", None
+    return calibrate_bbox(
+        target_text,
+        norm_approx,
+        pinfo.get("text_boxes") or [],
+        text_kind=pinfo.get("text_kind") or "raster_or_outlined",
+    )
+
+
+def _normalize_ref_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return []
+
+
+def _intervals_overlap(v1: float, t1: list[float], v2: float, t2: list[float], eps: float = 1e-6) -> bool:
+    lo1, hi1 = v1 + t1[0], v1 + t1[1]
+    lo2, hi2 = v2 + t2[0], v2 + t2[1]
+    return max(lo1, lo2) <= min(hi1, hi2) + eps
+
+
+def _run_consistency_checks(
+    parts_by_id: dict[str, dict[str, Any]],
+    dimensions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    checks: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    dims_by_id = {d["id"]: d for d in dimensions}
+
+    # 1. segment_sum_equals_overall
+    seg_dims = [d for d in dimensions if d.get("segment_ids")]
+    seg_failures = 0
+    for d in seg_dims:
+        sids = d["segment_ids"]
+        missing = [sid for sid in sids if sid not in dims_by_id]
+        if missing:
+            seg_failures += 1
+            msg = f"{d['id']} 引用了不存在的分段尺寸：{', '.join(missing)}"
+            checks.append({"id": f"C_SEG_{d['id']}", "rule": "segment_sum_equals_overall", "status": "fail", "detail": msg})
+            conflicts.append({"id": d["id"], "kind": "consistency", "rule": "segment_sum_equals_overall", "detail": msg})
+            continue
+        segs = [dims_by_id[sid] for sid in sids]
+        if d["value"] is None or any(s["value"] is None for s in segs):
+            seg_failures += 1
+            msg = f"{d['id']} 或分段尺寸缺少数值，无法校验分段求和"
+            checks.append({"id": f"C_SEG_{d['id']}", "rule": "segment_sum_equals_overall", "status": "fail", "detail": msg})
+            conflicts.append({"id": d["id"], "kind": "consistency", "rule": "segment_sum_equals_overall", "detail": msg})
+            continue
+        sum_val = sum(float(s["value"]) for s in segs)
+        sum_lo = sum(float(s["tol"][0]) for s in segs)
+        sum_hi = sum(float(s["tol"][1]) for s in segs)
+        # Combined tolerance takes the envelope (wider of overall vs summed segment tolerances) without double-counting.
+        allow_lo = min(float(d["tol"][0]), sum_lo)
+        allow_hi = max(float(d["tol"][1]), sum_hi)
+        diff = sum_val - float(d["value"])
+        sum_expr = " + ".join(f"{s['id']}({s['value']:g})" for s in segs)
+        if (allow_lo - 1e-4) <= diff <= (allow_hi + 1e-4):
+            checks.append(
+                {
+                    "id": f"C_SEG_{d['id']}",
+                    "rule": "segment_sum_equals_overall",
+                    "status": "pass",
+                    "detail": f"{sum_expr} = {sum_val:g}，与 {d['id']}({d['value']:g}) 一致",
+                }
+            )
+        else:
+            seg_failures += 1
+            msg = f"{sum_expr} = {sum_val:g}，与 {d['id']}({d['value']:g} [{allow_lo:g}, {allow_hi:g}]) 超差冲突"
+            checks.append({"id": f"C_SEG_{d['id']}", "rule": "segment_sum_equals_overall", "status": "fail", "detail": msg})
+            conflicts.append({"id": d["id"], "kind": "consistency", "rule": "segment_sum_equals_overall", "detail": msg})
+    if not seg_dims:
+        checks.append(
+            {
+                "id": "C_SEG_ALL",
+                "rule": "segment_sum_equals_overall",
+                "status": "pass",
+                "detail": "无声明分段求和约束或全部通过",
+            }
+        )
+
+    # 2. count_matches_part_solids
+    cnt_dims = [
+        d for d in dimensions
+        if d["measure"] == "count" and isinstance(d.get("of"), str) and d["of"] in parts_by_id
+    ]
+    if not cnt_dims:
+        checks.append(
+            {
+                "id": "C_CNT_ALL",
+                "rule": "count_matches_part_solids",
+                "status": "pass",
+                "detail": "数量尺寸与零件 expected_solids 一致",
+            }
+        )
+    else:
+        for d in cnt_dims:
+            part = parts_by_id[d["of"]]
+            val = float(d["value"])
+            exp = int(part["expected_solids"])
+            if abs(val - round(val)) <= 1e-6 and int(round(val)) == exp:
+                checks.append(
+                    {
+                        "id": f"C_CNT_{d['id']}",
+                        "rule": "count_matches_part_solids",
+                        "status": "pass",
+                        "detail": f"{d['id']}({exp}) 与 {part['part_id']}.expected_solids={exp} 一致",
+                    }
+                )
+            else:
+                msg = f"{d['id']} count={val:g} 与零件 {part['part_id']}.expected_solids={exp} 矛盾"
+                checks.append({"id": f"C_CNT_{d['id']}", "rule": "count_matches_part_solids", "status": "fail", "detail": msg})
+                conflicts.append({"id": d["id"], "kind": "consistency", "rule": "count_matches_part_solids", "detail": msg})
+
+    # 3. dimension_part_ref_valid
+    ref_bad = False
+    for d in dimensions:
+        if d["measure"] in ("manual", "not_applicable"):
+            continue
+        of_refs = _normalize_ref_list(d.get("of"))
+        if not of_refs:
+            ref_bad = True
+            msg = f"{d['id']} 缺少目标零件引用 of"
+            checks.append({"id": f"C_REF_{d['id']}", "rule": "dimension_part_ref_valid", "status": "fail", "detail": msg})
+            conflicts.append({"id": d["id"], "kind": "consistency", "rule": "dimension_part_ref_valid", "detail": msg})
+            continue
+        if of_refs != ["*"]:
+            unknown_of = [r for r in of_refs if r not in parts_by_id]
+            if unknown_of:
+                ref_bad = True
+                msg = f"{d['id']} 的 of 引用了未在 parts 中声明的零件：{', '.join(unknown_of)}"
+                checks.append({"id": f"C_REF_{d['id']}", "rule": "dimension_part_ref_valid", "status": "fail", "detail": msg})
+                conflicts.append({"id": d["id"], "kind": "consistency", "rule": "dimension_part_ref_valid", "detail": msg})
+        if d["measure"] == "touch":
+            to_refs = _normalize_ref_list(d.get("to"))
+            unknown_to = [r for r in to_refs if r not in parts_by_id]
+            if not to_refs or unknown_to:
+                ref_bad = True
+                msg = f"{d['id']} (touch) 的 to 目标零件无效或缺失：{to_refs}"
+                checks.append({"id": f"C_REF_{d['id']}_TO", "rule": "dimension_part_ref_valid", "status": "fail", "detail": msg})
+                conflicts.append({"id": d["id"], "kind": "consistency", "rule": "dimension_part_ref_valid", "detail": msg})
+    if not ref_bad:
+        checks.append(
+            {
+                "id": "C_REF_ALL",
+                "rule": "dimension_part_ref_valid",
+                "status": "pass",
+                "detail": "所有几何检查项的零件引用均有效",
+            }
+        )
+
+    # 4. conflicting_same_target_dimensions
+    seen_targets: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for d in dimensions:
+        if d["measure"] not in ("extent", "count", "pitch") or d["value"] is None:
+            continue
+        if d["measure"] == "extent" and not d.get("rank"):
+            continue
+        of_key = ",".join(sorted(_normalize_ref_list(d.get("of"))))
+        key = (of_key, d["measure"], str(d.get("rank") or ""))
+        seen_targets.setdefault(key, []).append(d)
+
+    dup_conflict = False
+    for key, group in seen_targets.items():
+        if len(group) < 2:
+            continue
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                if not _intervals_overlap(float(a["value"]), a["tol"], float(b["value"]), b["tol"]):
+                    dup_conflict = True
+                    msg = (
+                        f"同一目标 {key} 上存在矛盾声明：{a['id']}({a['value']:g}) 与 "
+                        f"{b['id']}({b['value']:g}) 公差区间不重叠"
+                    )
+                    checks.append(
+                        {
+                            "id": f"C_DUP_{a['id']}_{b['id']}",
+                            "rule": "conflicting_same_target_dimensions",
+                            "status": "fail",
+                            "detail": msg,
+                        }
+                    )
+                    conflicts.append(
+                        {
+                            "id": f"{a['id']}/{b['id']}",
+                            "kind": "consistency",
+                            "rule": "conflicting_same_target_dimensions",
+                            "detail": msg,
+                        }
+                    )
+    if not dup_conflict:
+        checks.append(
+            {
+                "id": "C_DUP_ALL",
+                "rule": "conflicting_same_target_dimensions",
+                "status": "pass",
+                "detail": "同一目标零件指标未发现相互矛盾的重复尺寸声明",
+            }
+        )
+
+    return checks, conflicts
+
+
+def normalize_and_validate_reading_spec(
+    raw_spec: dict[str, Any],
+    drawing: PreparedDrawing | None,
+    *,
+    version: int = 1,
+    revision_reason: str = "initial_read",
+    confirmation_answer: str | None = None,
+) -> dict[str, Any]:
+    """Validate structural ReadingSpec rules, auto-calibrate bboxes, and run consistency checks."""
+    if not isinstance(raw_spec, dict):
+        raise ValueError("reading_spec 必须为 JSON 对象")
+
+    max_page = len(drawing.pages) if drawing and drawing.pages else 1
+
+    # part_number
+    raw_pn = raw_spec.get("part_number")
+    if isinstance(raw_pn, str):
+        pn_obj = {"value": raw_pn.strip(), "source": "drawing", "page": 1, "bbox": None}
+    elif isinstance(raw_pn, dict):
+        pn_obj = dict(raw_pn)
+    else:
+        pn_obj = {"value": "", "source": "drawing", "page": 1, "bbox": None}
+    pn_val = str(pn_obj.get("value") or "").strip()
+    pn_src = _validate_source(pn_obj.get("source"), "drawing", "part_number")
+    pn_page = max(1, min(max_page, int(pn_obj.get("page") or 1)))
+    pn_box, pn_conf, pn_matched = _calibrate_entry(pn_val or None, pn_obj.get("bbox"), pn_page, pn_src, drawing)
+    if not pn_val:
+        pn_conf = "not_applicable" if pn_src == "inferred" else "low_confidence_vision"
+    part_number = {
+        "value": pn_val,
+        "source": pn_src,
+        "page": pn_page,
+        "bbox": pn_box,
+        "bbox_confidence": pn_conf,
+        "matched_text": pn_matched,
+    }
+
+    title = str(raw_spec.get("title") or "").strip()
+    unit = str(raw_spec.get("unit") or "mm").strip() or "mm"
+
+    # views
+    views: list[dict[str, Any]] = []
+    for idx, raw_v in enumerate(raw_spec.get("views") or [], 1):
+        if not isinstance(raw_v, dict):
+            continue
+        vp = max(1, min(max_page, int(raw_v.get("page") or 1)))
+        views.append(
+            {
+                "id": str(raw_v.get("id") or f"V{idx}").strip(),
+                "kind": str(raw_v.get("kind") or "main").strip(),
+                "broken": bool(raw_v.get("broken", False)),
+                "page": vp,
+                "bbox": _normalize_bbox(raw_v.get("bbox")),
+            }
+        )
+
+    # parts
+    raw_parts = raw_spec.get("parts")
+    if not isinstance(raw_parts, list) or not raw_parts:
+        raise ValueError("reading_spec.parts 必须是非空数组，至少包含 1 个部件定义")
+    parts: list[dict[str, Any]] = []
+    parts_by_id: dict[str, dict[str, Any]] = {}
+    for idx, rp in enumerate(raw_parts):
+        if not isinstance(rp, dict):
+            raise ValueError(f"parts[{idx}] 必须为对象")
+        pid = str(rp.get("part_id") or "").strip()
+        if not PART_ID_RE.fullmatch(pid):
+            raise ValueError(f"parts[{idx}].part_id={pid!r} 非法，必须匹配 ^[a-z][a-z0-9_]{{1,47}}$")
+        if pid in parts_by_id:
+            raise ValueError(f"parts 中存在重复 part_id：{pid!r}")
+        label = str(rp.get("label") or "").strip()
+        if not label:
+            raise ValueError(f"parts[{pid!r}].label 不能为空")
+        role = str(rp.get("role") or "").strip()
+        if role not in VALID_PART_ROLES:
+            raise ValueError(f"parts[{pid!r}].role={role!r} 非法，允许角色：{sorted(VALID_PART_ROLES)}")
+        exp_solids = rp.get("expected_solids")
+        if not _is_strict_int(exp_solids) or exp_solids < 1:
+            raise ValueError(f"parts[{pid!r}].expected_solids={exp_solids!r} 必须为正整数 >= 1")
+        src = _validate_source(rp.get("source"), "drawing", f"parts[{pid}]")
+        pp = max(1, min(max_page, int(rp.get("page") or 1)))
+        pbox, pconf, pmatched = _calibrate_entry(None, rp.get("bbox"), pp, src, drawing)
+        entry = {
+            "part_id": pid,
+            "label": label,
+            "role": role,
+            "expected_solids": int(exp_solids),
+            "source": src,
+            "page": pp,
+            "bbox": pbox,
+            "bbox_confidence": pconf,
+            "matched_text": pmatched,
+        }
+        parts.append(entry)
+        parts_by_id[pid] = entry
+
+    # dimensions
+    raw_dims = raw_spec.get("dimensions") or []
+    if not isinstance(raw_dims, list):
+        raise ValueError("reading_spec.dimensions 必须为数组")
+    dimensions: list[dict[str, Any]] = []
+    seen_dim_ids: set[str] = set()
+    for idx, rd in enumerate(raw_dims, 1):
+        if not isinstance(rd, dict):
+            raise ValueError(f"dimensions[{idx - 1}] 必须为对象")
+        did = str(rd.get("id") or f"D{idx}").strip()
+        if did in seen_dim_ids:
+            raise ValueError(f"dimensions 中存在重复 id：{did!r}")
+        seen_dim_ids.add(did)
+        measure = str(rd.get("measure") or "manual").strip()
+        if measure not in VALID_MEASURES:
+            raise ValueError(f"dimensions[{did}].measure={measure!r} 非法，允许值：{sorted(VALID_MEASURES)}")
+        src = _validate_source(rd.get("source"), "drawing", f"dimensions[{did}]")
+        tol = normalize_tol(rd.get("tol"))
+        raw_val = rd.get("value")
+        val_num: float | None = None
+        if raw_val is not None and not isinstance(raw_val, bool):
+            try:
+                fval = float(raw_val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"dimensions[{did}].value={raw_val!r} 必须为数值或 null") from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"dimensions[{did}].value={raw_val!r} 不是有限数值")
+            val_num = fval
+        if measure in ("extent", "count", "pitch") and val_num is None:
+            raise ValueError(f"dimensions[{did}] measure={measure} 必须提供数值 value")
+
+        rank = rd.get("rank")
+        if rank is not None:
+            rank = str(rank).strip()
+            if rank not in ("min", "mid", "max"):
+                raise ValueError(f"dimensions[{did}].rank={rank!r} 非法，允许值为 min/mid/max")
+
+        dp = max(1, min(max_page, int(rd.get("page") or 1)))
+        cal_target: Any = None
+        if val_num is not None and measure in ("extent", "pitch"):
+            cal_target = val_num
+        dbox, dconf, dmatched = _calibrate_entry(cal_target, rd.get("bbox"), dp, src, drawing)
+
+        raw_of = rd.get("of")
+        if isinstance(raw_of, list):
+            of_val: Any = [str(x).strip() for x in raw_of if str(x or "").strip()]
+        elif raw_of is None:
+            of_val = "*" if measure not in ("manual", "not_applicable") else None
+        else:
+            of_val = str(raw_of).strip()
+
+        raw_to = rd.get("to")
+        if isinstance(raw_to, list):
+            to_val: Any = [str(x).strip() for x in raw_to if str(x or "").strip()]
+        elif raw_to is not None:
+            to_val = str(raw_to).strip() or None
+        else:
+            to_val = None
+
+        seg_ids = [str(x).strip() for x in (rd.get("segment_ids") or []) if str(x or "").strip()]
+        entry = {
+            "id": did,
+            "desc": str(rd.get("desc") or "").strip() or did,
+            "value": val_num,
+            "tol": tol,
+            "unit": str(rd.get("unit") or unit).strip() or unit,
+            "measure": measure,
+            "rank": rank,
+            "of": of_val,
+            "to": to_val,
+            "source": src,
+            "page": dp,
+            "bbox": dbox,
+            "bbox_confidence": dconf,
+            "matched_text": dmatched,
+            "segment_ids": seg_ids,
+            "critical": bool(rd.get("critical", of_val == "*")),
+        }
+        if rd.get("reason"):
+            entry["reason"] = str(rd["reason"]).strip()
+        dimensions.append(entry)
+
+    # technical_notes
+    raw_notes = raw_spec.get("technical_notes") or []
+    if not isinstance(raw_notes, list):
+        raise ValueError("reading_spec.technical_notes 必须为数组")
+    technical_notes: list[dict[str, Any]] = []
+    for idx, rn in enumerate(raw_notes, 1):
+        if not isinstance(rn, dict):
+            continue
+        np = max(1, min(max_page, int(rn.get("page") or 1)))
+        nb, nconf, nmatched = _calibrate_entry(None, rn.get("bbox"), np, "drawing", drawing)
+        hint = str(rn.get("status_hint") or "manual_required").strip()
+        if hint not in ("manual_required", "not_applicable"):
+            hint = "manual_required"
+        technical_notes.append(
+            {
+                "id": str(rn.get("id") or f"N{idx}").strip(),
+                "text": str(rn.get("text") or "").strip(),
+                "page": np,
+                "bbox": nb,
+                "bbox_confidence": nconf,
+                "matched_text": nmatched,
+                "status_hint": hint,
+                "reason": str(rn.get("reason") or "技术要求需人工目视核对").strip(),
+            }
+        )
+
+    cal_entries = [part_number, *parts, *dimensions, *technical_notes]
+    cal_summary = {
+        "vector_calibrated": sum(1 for e in cal_entries if e.get("bbox_confidence") == "vector_calibrated"),
+        "low_confidence_vision": sum(1 for e in cal_entries if e.get("bbox_confidence") == "low_confidence_vision"),
+        "not_applicable": sum(1 for e in cal_entries if e.get("bbox_confidence") == "not_applicable"),
+        "total": len(cal_entries),
+    }
+
+    checks, conflicts = _run_consistency_checks(parts_by_id, dimensions)
+    out = {
+        "schema": "reading-spec-v1",
+        "version": int(version),
+        "revision_reason": revision_reason,
+        "part_number": part_number,
+        "title": title,
+        "unit": unit,
+        "views": views,
+        "parts": parts,
+        "dimensions": dimensions,
+        "technical_notes": technical_notes,
+        "calibration_summary": cal_summary,
+        "consistency_checks": checks,
+        "conflicts": conflicts,
+    }
+    if confirmation_answer:
+        out["confirmation_answer"] = confirmation_answer
+    return out
+
+
+def parse_confirmation_updates(
+    answer_text: str,
+    prev_spec: dict[str, Any],
+    *,
+    review_diff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministically extract part_number / dimension confirmation overrides from operator answer."""
+    ans = str(answer_text or "").strip()
+    updates: dict[str, Any] = {"dimensions": {}}
+    if not ans:
+        return updates
+
+    try:
+        loaded = json.loads(ans) if ans.startswith("{") else None
+        if isinstance(loaded, dict):
+            return loaded
+    except Exception:
+        pass
+
+    dims_by_id = {d["id"]: d for d in (prev_spec.get("dimensions") or []) if isinstance(d, dict)}
+    pn_match = re.search(r"(?:part_number|料号|图号)\s*[=:：]\s*([A-Za-z0-9._/\-]+)", ans, flags=re.IGNORECASE)
+    if pn_match:
+        updates["part_number"] = pn_match.group(1).strip()
+
+    for did_raw, val_raw in re.findall(r"\b([A-Za-z][A-Za-z0-9_]{0,24})\s*[=:：]\s*(-?\d+(?:\.\d+)?)\b", ans):
+        if did_raw in dims_by_id:
+            updates["dimensions"][did_raw] = {"value": float(val_raw)}
+
+    # If the operator answered a single disputed dimension with a bare value or generic confirmation, apply cleanly.
+    disputed_ids: list[str] = []
+    if isinstance(review_diff, dict):
+        for item in review_diff.get("item_diffs") or []:
+            if item.get("status") == "disputed" and item.get("id") in dims_by_id:
+                disputed_ids.append(item["id"])
+    for c in prev_spec.get("conflicts") or []:
+        cid = str(c.get("id") or "").split("/")[0]
+        if cid in dims_by_id and cid not in disputed_ids:
+            disputed_ids.append(cid)
+
+    if not updates["dimensions"] and len(disputed_ids) == 1:
+        num_hits = re.findall(r"-?\d+(?:\.\d+)?", ans)
+        only_id = disputed_ids[0]
+        updates["dimensions"][only_id] = {"value": float(num_hits[0])} if len(num_hits) == 1 else {}
+
+    for did in disputed_ids:
+        if did not in updates["dimensions"] and any(w in ans for w in ("确认", "按原图", "采纳", "不变", "为准")):
+            updates["dimensions"][did] = {}
+
+    if not updates["dimensions"]:
+        updates.pop("dimensions")
+    return updates
+
+
+def apply_user_confirmation_to_reading_spec(
+    prev_spec: dict[str, Any],
+    answer_text: str,
+    resolved_updates: dict[str, Any] | None = None,
+    *,
+    drawing: PreparedDrawing | None = None,
+) -> dict[str, Any]:
+    """Produce immutable version N+1 of a ReadingSpec with user-confirmed overrides."""
+    updated = copy.deepcopy(prev_spec)
+    updates = resolved_updates if isinstance(resolved_updates, dict) else {}
+
+    if "part_number" in updates and updates["part_number"] is not None:
+        pn_upd = updates["part_number"]
+        if isinstance(pn_upd, dict):
+            updated["part_number"] = {**updated.get("part_number", {}), **pn_upd, "source": "user_confirmed"}
+        else:
+            updated["part_number"] = {**updated.get("part_number", {}), "value": str(pn_upd).strip(), "source": "user_confirmed"}
+
+    part_updates = updates.get("parts") if isinstance(updates.get("parts"), dict) else {}
+    if part_updates:
+        for p in updated.get("parts") or []:
+            if p["part_id"] in part_updates and isinstance(part_updates[p["part_id"]], dict):
+                p.update(part_updates[p["part_id"]])
+                p["source"] = "user_confirmed"
+
+    dim_updates = updates.get("dimensions") if isinstance(updates.get("dimensions"), dict) else {}
+    if dim_updates:
+        for d in updated.get("dimensions") or []:
+            if d["id"] in dim_updates:
+                du = dim_updates[d["id"]]
+                if isinstance(du, dict):
+                    d.update(du)
+                elif isinstance(du, (int, float)) and not isinstance(du, bool):
+                    d["value"] = float(du)
+                d["source"] = "user_confirmed"
+
+    next_ver = int(prev_spec.get("version") or 1) + 1
+    return normalize_and_validate_reading_spec(
+        updated,
+        drawing,
+        version=next_ver,
+        revision_reason="user_confirmed",
+        confirmation_answer=str(answer_text or "").strip(),
+    )
+
+
+def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
+    """Format frozen ReadingSpec into concise read-only engineering prompt text for modeling agent."""
+    pn = (spec.get("part_number") or {}).get("value") or "（未标明）"
+    lines = [
+        f"## 已冻结读图规格 v{spec.get('version', 1)}（只读事实契约，建模与 PART_MANIFEST 须严格遵守）",
+        f"- 图号/料号：{pn}（出处：{(spec.get('part_number') or {}).get('source', 'drawing')}）",
+        f"- 图纸标题：{spec.get('title') or '（未标明）'} | 单位：{spec.get('unit', 'mm')}",
+        "- 部件清单（建模 PART_MANIFEST 须覆盖所有 source=drawing/user_confirmed 部件，并补充必要的内部线芯/绝缘层等 inferred 部件）：",
+    ]
+    for p in spec.get("parts") or []:
+        lines.append(
+            f"  - `{p['part_id']}`: label={p['label']} | role={p['role']} | "
+            f"expected_solids={p['expected_solids']} | source={p['source']}"
+        )
+    lines.append("- 尺寸与几何约束清单：")
+    for d in spec.get("dimensions") or []:
+        tol = d.get("tol") or [0.0, 0.0]
+        val_txt = f"{d['value']:g} [{tol[0]:+g}, {tol[1]:+g}]" if d.get("value") is not None else "（存在/接触约束）"
+        to_txt = f" -> {d['to']}" if d.get("to") else ""
+        rank_txt = f" ({d['rank']})" if d.get("rank") else ""
+        lines.append(
+            f"  - {d['id']}: {d['desc']} | measure={d['measure']}{rank_txt} | of={d.get('of')}{to_txt} | "
+            f"value={val_txt} | source={d['source']} | bbox_conf={d.get('bbox_confidence')}"
+        )
+    if spec.get("technical_notes"):
+        lines.append("- 技术要求（需并在代码中核实工艺合理性，不计入自动包围盒通过数）：")
+        for n in spec["technical_notes"]:
+            lines.append(f"  - {n['id']}: {n['text']}")
+    if spec.get("confirmation_answer"):
+        lines.append(f"- 人工确认裁决（v{spec.get('version')}）：{spec['confirmation_answer']}")
+    return "\n".join(lines)

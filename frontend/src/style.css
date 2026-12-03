@@ -1292,7 +1292,7 @@ aside.rail.is-expanded .rail-toggle {
 
 .new-batch-controls {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) auto;
+  grid-template-columns: 200px 210px minmax(0, 1fr) auto;
   gap: 10px;
   align-items: end;
   margin-top: 10px;
@@ -2420,7 +2420,7 @@ td.num-col {
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  width: 264px;
+  width: 296px;
   padding: 10px;
   background: var(--bg-surface);
   border: 1px solid var(--border);
@@ -4250,4 +4250,193 @@ pre {
   .access-add-member {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.batch-eval-toggle {
+  margin-top: 8px;
+  padding: 2px 2px 0;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.versions-eval-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  padding-left: 4px;
+}
+
+.batch-eval-toggle input,
+.versions-eval-toggle input {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--brand-600);
+}
+
+.task-filename-row,
+.versions-part-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.eval-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--brand-50);
+  color: var(--brand-700);
+  border: 1px solid var(--info-border);
+}
+
+.family-tag,
+.detail-family-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.family-tag.is-unknown {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-color: var(--warn-border);
+}
+
+.detail-family-pill {
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.reviewer-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  border: 1px solid var(--ok-border);
+  white-space: nowrap;
+}
+
+.reviewer-conflict-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--r-md);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 13px;
+}
+
+.reviewer-conflict-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rerun-error {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--err-bg);
+  border: 1px solid var(--err-border);
+  color: var(--err-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.detail-read-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.detail-read-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--brand-50);
+  color: var(--brand-700);
+  border: 1px solid var(--info-border);
+  white-space: nowrap;
+}
+
+.detail-read-pill.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-color: var(--warn-border);
+}
+
+.iv-disclaimer {
+  margin: 6px 0 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.val-section-title {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.detail-source-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.detail-source-badge.is-user_confirmed {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.detail-source-badge.is-drawing {
+  background: var(--brand-50);
+  color: var(--brand-700);
 }

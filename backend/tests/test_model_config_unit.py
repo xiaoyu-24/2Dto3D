@@ -334,3 +334,102 @@ def test_deepseek_client_anthropic_thinking_400_fallback():
     assert turn.text == "OK"
 
 
+def test_model_family_detection_base_url_and_assert_cross_family():
+    from app.model_family import (
+        CANONICAL_FAMILIES,
+        assert_cross_family,
+        check_cross_family,
+        detect_model_family,
+        is_cross_family,
+    )
+
+    assert {"deepseek", "anthropic", "openai", "google", "qwen", "zhipu", "moonshot"}.issubset(CANONICAL_FAMILIES)
+
+    # 1. Single-vendor base_url fallback only triggers when model_name & single-vendor provider_type miss
+    assert detect_model_family("custom-alias-v1", "custom", "https://api.deepseek.com/v1") == "deepseek"
+    assert detect_model_family("custom-alias-v1", "custom", "https://api.openai.com/v1") == "openai"
+    assert detect_model_family("custom-alias-v1", "custom", "https://api.anthropic.com") == "anthropic"
+    assert detect_model_family("custom-alias-v1", "custom", "https://generativelanguage.googleapis.com/v1beta") == "google"
+    assert detect_model_family("custom-alias-v1", "custom", "https://dashscope.aliyuncs.com/compatible-mode/v1") == "qwen"
+
+    # OpenRouter and custom relay base_url MUST NOT guess family by URL
+    assert detect_model_family("my-private-model", "openrouter", "https://openrouter.ai/api/v1") == "unknown"
+    assert detect_model_family("my-private-model", "custom", "https://cdn.shuaiapi.com/v1") == "unknown"
+    # Model name still beats OpenRouter / custom relay
+    assert detect_model_family("anthropic/claude-sonnet-4", "openrouter", "https://openrouter.ai/api/v1") == "anthropic"
+
+    # 2. Same-family tiers / OpenRouter + direct same-family / unknown rejected
+    ok_tier1, _ = check_cross_family("deepseek-flash", "deepseek-reasoner")
+    assert ok_tier1 is False
+    ok_tier2, _ = check_cross_family("gpt-4.1", "gpt-6.2-astra")
+    assert ok_tier2 is False
+    ok_or, _ = check_cross_family(
+        "anthropic/claude-sonnet-4",
+        "claude-opus-4",
+        modeling_provider="openrouter",
+        reviewer_provider="anthropic",
+    )
+    assert ok_or is False
+    assert is_cross_family("my-private-model", "deepseek-flash", modeling_provider="custom") is False
+
+    with pytest.raises(ValueError):
+        assert_cross_family("gpt-4.1", "gpt-6.2-astra")
+
+    # 3. Distinct families accepted and assert_cross_family returns normalized tuple
+    assert assert_cross_family("gpt-6.2-astra", "deepseek-flash") == ("openai", "deepseek")
+    assert assert_cross_family("claude-sonnet-4", "gemini-2.5-pro") == ("anthropic", "google")
+
+    # 4. eval.model_family thin re-export preserves identical callables when eval/ is present on ROOT
+    root_dir = Path(__file__).resolve().parents[2]
+    if (root_dir / "eval" / "model_family.py").is_file():
+        if str(root_dir) not in sys.path:
+            sys.path.insert(0, str(root_dir))
+        import eval.model_family as eval_mf
+        import app.model_family as app_mf
+
+        assert eval_mf.detect_model_family is app_mf.detect_model_family
+        assert eval_mf.check_cross_family is app_mf.check_cross_family
+        assert eval_mf.assert_cross_family is app_mf.assert_cross_family
+
+
+def test_resolve_reviewer_config_never_falls_back_to_env(monkeypatch):
+    from sqlalchemy import create_engine, text
+    from app.model_config import resolve_reviewer_config
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env-should-not-leak-to-reviewer")
+    mem = create_engine("sqlite:///:memory:")
+    with mem.begin() as conn:
+        conn.execute(text("CREATE TABLE project (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("INSERT INTO project (id) VALUES (1)"))
+        conn.execute(
+            text(
+                """CREATE TABLE project_model_profile (
+                    id INTEGER PRIMARY KEY,
+                    project_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    provider_type TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    api_key_ciphertext BLOB,
+                    enable_thinking BOOLEAN NOT NULL DEFAULT 1,
+                    max_steps INTEGER NOT NULL DEFAULT 10,
+                    timeout_seconds INTEGER NOT NULL DEFAULT 180,
+                    is_default BOOLEAN NOT NULL DEFAULT 0,
+                    is_default_reviewer BOOLEAN NOT NULL DEFAULT 0,
+                    enabled BOOLEAN NOT NULL DEFAULT 1
+                )"""
+            )
+        )
+        assert resolve_reviewer_config(conn, 1) is None
+        conn.execute(
+            text(
+                """INSERT INTO project_model_profile
+                   (id, project_id, name, provider_type, protocol, base_url, model_name, api_key_ciphertext, is_default_reviewer, enabled)
+                   VALUES (7, 1, 'NoKeyRev', 'openai', 'openai', 'https://api.openai.com/v1', 'gpt-6.2-sol', NULL, 1, 1)"""
+            )
+        )
+        assert resolve_reviewer_config(conn, 1) is None
+        assert resolve_reviewer_config(conn, 1, reviewer_profile_id=7) is None
+
+

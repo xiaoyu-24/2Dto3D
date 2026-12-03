@@ -7,3 +7,7 @@ frontend/dist/
 output/
 .playwright-cli/
 *.local.md
+
+# Local accuracy test set: drawings and answers stay on this machine
+eval/cases/
+eval/drawings/

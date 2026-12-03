@@ -47,7 +47,7 @@ def test_download_and_zip_use_bounded_reads(client, account):
         assert downloaded.status_code == 200 and downloaded.content == body
         assert downloaded.headers["content-length"] == str(len(body))
         assert downloaded.headers["x-content-sha256"] == sha.hex()
-        zipped = client.post(f"/api/projects/{account['project']}/zip", json={"version_ids": [version]})
+        zipped = client.post("/api/zip", json={"version_ids": [version]})
         assert zipped.status_code == 200
         assert int(zipped.headers["content-length"]) == len(zipped.content)
         with ZipFile(BytesIO(zipped.content)) as archive:

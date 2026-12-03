@@ -298,3 +298,180 @@ def test_system_prompt_enforces_full_length_harness_and_omit_button():
     assert "缩短中间纯直线缆" not in SYSTEM_PROMPT
 
 
+def test_system_prompt_requires_internal_wiring_completion():
+    from app.agent_runner import SYSTEM_PROMPT
+
+    assert "图纸未示的内部结构按行业常识补全" in SYSTEM_PROMPT
+    assert "内部自查" in SYSTEM_PROMPT
+    assert "导电连通门禁" in SYSTEM_PROMPT
+    assert "图纸未示，按常识补全" in SYSTEM_PROMPT
+    assert "plug_wires" in SYSTEM_PROMPT
+    assert "从接头出线根部一直贯通延伸到线缆末端全长" not in SYSTEM_PROMPT
+
+
+def test_system_prompt_requires_part_manifest_and_snake_case_ids():
+    from app.agent_runner import SYSTEM_PROMPT
+
+    assert "PART_MANIFEST" in SYSTEM_PROMPT
+    assert "expected_solids" in SYSTEM_PROMPT
+    assert "小写蛇形" in SYSTEM_PROMPT
+    for std_id in ("housing", "plug_body", "coupling_nut", "pins", "conductors", "cable_jacket", "flange_plate"):
+        assert std_id in SYSTEM_PROMPT
+    assert "PlugWires" not in SYSTEM_PROMPT
+    assert '"Plate"' not in SYSTEM_PROMPT
+
+
+def test_acceptance_report_lists_internal_audit_and_warnings():
+    from app.agent_runner import render_acceptance_report
+
+    def report(validation):
+        return render_acceptance_report(
+            part_number="P",
+            title="T",
+            filename="f.pdf",
+            source_sha256="0" * 64,
+            model_name="m",
+            validation=validation,
+            step_sha256="1" * 64,
+            html_sha256="2" * 64,
+            job_sha256="3" * 64,
+            usage={},
+        ).decode("utf-8")
+
+    ok_text = report(
+        {
+            "internal_audit": {
+                "status": "pass",
+                "floating_solids": [],
+                "disconnected_pin_parts": [],
+                "pin_conductor_summary": {"total_pins": 3, "connected_pins": 2},
+                "severe_interference": [],
+                "interference_warnings": [
+                    {"a": "Jacket#1", "b": "P1Leads#1", "volume_mm3": 0.3123, "ratio": 0.197}
+                ],
+                "skipped_pairs": 0,
+                "contact_budget_exceeded": False,
+                "elapsed_ms": 120,
+            }
+        }
+    )
+    assert "几何内部自查：通过（无实体级悬空、无严重穿插；耗时 120 ms）" in ok_text
+    assert "导电连通校验：通过（已确认 2/3 个插脚实体接到导体）" in ok_text
+    assert "几何重叠预警（未阻断）" in ok_text
+    assert "Jacket#1" in ok_text
+
+    partial_text = report(
+        {
+            "internal_audit": {
+                "status": "pass",
+                "floating_solids": [],
+                "disconnected_pin_parts": [],
+                "pin_conductor_summary": {"total_pins": 0, "connected_pins": 0},
+                "severe_interference": [],
+                "interference_warnings": [],
+                "skipped_pairs": 4,
+                "contact_budget_exceeded": True,
+                "elapsed_ms": 5100,
+            }
+        }
+    )
+    assert "跳过 4 对" in partial_text
+    assert "接触图达到时间预算上限" in partial_text
+    assert "导电连通校验" not in partial_text
+
+    empty_text = report({})
+    assert "几何内部自查" not in empty_text
+    assert "导电连通校验" not in empty_text
+
+
+def test_acceptance_report_renders_part_manifest_roles_and_legacy_fallback():
+    from app.agent_runner import render_acceptance_report
+
+    def report(validation):
+        return render_acceptance_report(
+            part_number="P",
+            title="T",
+            filename="f.pdf",
+            source_sha256="0" * 64,
+            model_name="m",
+            validation=validation,
+            step_sha256="1" * 64,
+            html_sha256="2" * 64,
+            job_sha256="3" * 64,
+            usage={},
+        ).decode("utf-8")
+
+    with_manifest = report(
+        {
+            "part_labels": {"housing": "塑胶本体", "pins": "镀金插针组 (4针)"},
+            "part_manifest": {
+                "housing": {"label": "塑胶本体", "role": "outer_shell", "expected_solids": 1},
+                "pins": {"label": "镀金插针组 (4针)", "role": "pin", "expected_solids": 4},
+            },
+            "triangles_by_part": {"housing": 120, "pins": 48},
+        }
+    )
+    assert "部件角色" in with_manifest and "实体数" in with_manifest
+    assert "| `housing` | 塑胶本体 | `outer_shell` | 1 | 120 |" in with_manifest
+    assert "| `pins` | 镀金插针组 (4针) | `pin` | 4 | 48 |" in with_manifest
+
+    legacy = report(
+        {
+            "part_labels": {"Housing": "胶壳"},
+            "triangles_by_part": {"Housing": 64},
+        }
+    )
+    assert "| STEP 部件名 | 显示名称 | 显示三角面数 |" in legacy
+    assert "| `Housing` | 胶壳 | 64 |" in legacy
+
+
+def test_acceptance_report_3c_sections_and_honest_unreviewed_label():
+    from app.agent_runner import render_acceptance_report
+
+    rep_unrev = render_acceptance_report(
+        part_number="P-3C",
+        title="接插件",
+        filename="p.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation={
+            "solids": 1,
+            "part_labels": {"housing": "壳体"},
+            "triangles_by_part": {"housing": 10},
+            "checks": [{"label": "L", "expected": 10, "measured": 10.0, "tolerance": 0.1, "origin": "model_extra"}],
+            "independent_verification": {
+                "schema": "independent-verify-v1",
+                "mode": "shadow",
+                "reading_version": 1,
+                "disclaimer": "覆盖率基于已识别标注清单，不代表原图全部标注均已检出。",
+                "counts": {"total": 2, "verified_pass": 1, "verified_fail": 0, "manual_required": 1, "unmatched": 0, "not_applicable": 0},
+                "auto_checked_rate": 0.5,
+                "auto_pass_rate": 1.0,
+                "items": [
+                    {"id": "D1", "desc": "总长", "source": "drawing", "page": 1, "bbox_confidence": "vector_calibrated", "of": "housing", "expected": 10.0, "measured": 10.0, "status": "verified_pass"}
+                ],
+            },
+        },
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+        reading_spec={
+            "version": 1,
+            "revision_reason": "initial_read",
+            "part_number": {"value": "P-3C", "source": "drawing"},
+            "calibration_summary": {"vector_calibrated": 1, "low_confidence_vision": 0, "not_applicable": 0, "total": 1},
+            "parts": [{"source": "drawing"}],
+            "dimensions": [{"source": "drawing"}],
+        },
+        review_diff=None,
+    ).decode("utf-8")
+    assert "读图 v1" in rep_unrev
+    assert "未执行二次盲读" in rep_unrev
+    assert "双读一致" not in rep_unrev
+    assert "平台独立 STEP 校验" in rep_unrev
+    assert "model_extra" in rep_unrev
+
+
+
+

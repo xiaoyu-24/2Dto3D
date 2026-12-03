@@ -4,7 +4,7 @@ from collections.abc import Iterable
 from fastapi import HTTPException
 from sqlalchemy import bindparam, text
 
-from app.auth import require_can_delete, require_member_access
+from app.auth import require_can_delete, require_workspace_access
 from app.db import one, rows
 
 _VERSION_SHA_FIELDS = (
@@ -94,7 +94,8 @@ def cleanup_orphan_blobs(conn, candidate_shas: Iterable[bytes | None]) -> int:
                 OR geometry_sha=:s OR step_sha=:s OR html_sha=:s OR report_sha=:s
              UNION ALL SELECT 1 FROM m2_version WHERE basis_sha=:s OR checklist_sha=:s
                 OR geometry_sha=:s OR snapshot_sha=:s OR html_sha=:s OR step_sha=:s OR report_sha=:s
-             UNION ALL SELECT 1 FROM dynamic_run WHERE job_code_sha=:s OR validation_sha=:s
+             UNION ALL SELECT 1 FROM dynamic_run
+               WHERE job_code_sha=:s OR validation_sha=:s OR reading_sha=:s OR review_diff_sha=:s
            ) refs LIMIT 1"""
     )
     for sha in candidates:
@@ -141,11 +142,15 @@ def _collect_task_shas(conn, task_ids: list[int], stage_ids: list[int]) -> set[b
             if v[col]:
                 shas.add(bytes(v[col]))
 
-    for r in _in_rows(conn, "SELECT job_code_sha, validation_sha FROM dynamic_run WHERE task_id IN :tids", "tids", task_ids):
-        if r["job_code_sha"]:
-            shas.add(bytes(r["job_code_sha"]))
-        if r["validation_sha"]:
-            shas.add(bytes(r["validation_sha"]))
+    for r in _in_rows(
+        conn,
+        "SELECT job_code_sha, validation_sha, reading_sha, review_diff_sha FROM dynamic_run WHERE task_id IN :tids",
+        "tids",
+        task_ids,
+    ):
+        for col in ("job_code_sha", "validation_sha", "reading_sha", "review_diff_sha"):
+            if r[col]:
+                shas.add(bytes(r[col]))
     return shas
 
 
@@ -196,7 +201,7 @@ def delete_task(conn, task_id: int, user_id: int, *, delete_artifacts: bool = Fa
     )
     if not task or task["deleted_at"] is not None:
         raise HTTPException(404, "任务不存在")
-    access = require_member_access(conn, task["project_id"], user_id, write=True)
+    access = require_workspace_access(conn, user_id, write=True)
     require_can_delete(access, task["owner_user_id"], user_id, detail="任务不存在")
 
     is_file_scope = task["scope_key"] in (b"file", "file")
@@ -252,7 +257,7 @@ def delete_version(conn, version_id: int, user_id: int) -> dict:
     )
     if not ver:
         raise HTTPException(404, "交付版本不存在")
-    access = require_member_access(conn, ver["project_id"], user_id, write=True)
+    access = require_workspace_access(conn, user_id, write=True)
     require_can_delete(access, ver["owner_user_id"], user_id, detail="交付版本不存在")
 
     task_id = int(ver["task_id"])

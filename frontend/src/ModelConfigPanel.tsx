@@ -1,12 +1,24 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
 
+export type DefaultReviewerInfo = {
+  profile_id: number;
+  provider_name: string;
+  provider_type: string;
+  protocol: 'anthropic' | 'openai';
+  model_name: string;
+  model_family: string;
+  cross_family_ok: boolean;
+  cross_family_message: string;
+};
+
 export type ModelProfile = {
   id: number;
   name: string;
   provider_type: string;
   protocol: 'anthropic' | 'openai';
   model_name: string;
+  model_family: string;
   base_url?: string;
   has_api_key?: boolean;
   api_key_hint?: string | null;
@@ -15,6 +27,7 @@ export type ModelProfile = {
   max_steps: number;
   timeout_seconds: number;
   is_default: boolean;
+  is_default_reviewer: boolean;
   enabled: boolean;
   configured: boolean;
   can_edit: boolean;
@@ -25,7 +38,7 @@ export type ModelProfile = {
 
 export type ModelConfigState = {
   configured: boolean;
-  source: 'project' | 'env' | 'none';
+  source: 'global' | 'project' | 'env' | 'none';
   profile_id?: number | null;
   provider_name?: string | null;
   provider_type?: string;
@@ -33,6 +46,8 @@ export type ModelConfigState = {
   protocol: 'anthropic' | 'openai';
   base_url?: string;
   model_name: string;
+  model_family?: string;
+  default_reviewer?: DefaultReviewerInfo | null;
   has_api_key?: boolean;
   api_key_hint?: string | null;
   using_env_key?: boolean;
@@ -43,6 +58,53 @@ export type ModelConfigState = {
   last_test_message: string | null;
   last_tested_at: string | null;
 };
+
+export function evaluateReviewerOption(
+  candidate: ModelProfile,
+  modelingFamily: string | null | undefined,
+): { disabled: boolean; suffix: string } {
+  if (candidate.model_family === 'unknown') {
+    return { disabled: true, suffix: '（家族未知）' };
+  }
+  if (modelingFamily && modelingFamily !== 'unknown' && candidate.model_family === modelingFamily) {
+    return { disabled: true, suffix: '（同源不可选）' };
+  }
+  return { disabled: false, suffix: '' };
+}
+
+export function resolveReviewerValidationError(
+  modelingFamily: string | null | undefined,
+  reviewerValue: string,
+  profiles: ModelProfile[],
+  defaultReviewer?: DefaultReviewerInfo | null,
+): string {
+  if (reviewerValue === 'none') return '';
+  if (reviewerValue) {
+    const rev = profiles.find((p) => String(p.id) === reviewerValue);
+    if (!rev) return '';
+    if (rev.model_family === 'unknown') {
+      return `评审模型「${rev.name}（${rev.model_name}）」家族未知，无法认定不同源，请改选或选不指定评审。`;
+    }
+    if (!modelingFamily || modelingFamily === 'unknown') {
+      return '当前建模模型家族未知，无法校验不同源，请改选已知家族建模模型或本次不指定评审模型。';
+    }
+    if (rev.model_family === modelingFamily) {
+      return `所选评审模型「${rev.name}」与建模模型同属 ${modelingFamily} 家族，请改选其他家族或选不指定评审。`;
+    }
+    return '';
+  }
+  if (!defaultReviewer) return '';
+  if (defaultReviewer.model_family === 'unknown') {
+    return `默认评审模型「${defaultReviewer.provider_name}」家族未知，请改选评审模型或选择「本次不指定评审模型」。`;
+  }
+  if (!modelingFamily || modelingFamily === 'unknown') {
+    return '当前建模模型家族未知，无法与默认评审校验不同源，请选择「本次不指定评审模型」。';
+  }
+  if (defaultReviewer.model_family === modelingFamily) {
+    return `默认评审「${defaultReviewer.provider_name}（${defaultReviewer.model_family}）」与当前建模同源，请改选异源评审或选「本次不指定评审模型」。`;
+  }
+  return '';
+}
 
 type Preset = {
   label: string;
@@ -121,10 +183,8 @@ const PRESETS: Preset[] = [
 ];
 
 export function ModelConfigPanel({
-  projectId,
   onUpdated,
 }: {
-  projectId: number;
   onUpdated?: (cfg: ModelConfigState, profiles: ModelProfile[]) => void;
 }) {
   const [config, setConfig] = useState<ModelConfigState | null>(null);
@@ -142,6 +202,7 @@ export function ModelConfigPanel({
   const [maxSteps, setMaxSteps] = useState(10);
   const [timeoutSeconds, setTimeoutSeconds] = useState(180);
   const [isDefault, setIsDefault] = useState(true);
+  const [isDefaultReviewer, setIsDefaultReviewer] = useState(false);
   const [busy, setBusy] = useState(false);
   const [testingId, setTestingId] = useState<number | 'form' | null>(null);
   const [notice, setNotice] = useState('');
@@ -160,12 +221,13 @@ export function ModelConfigPanel({
     setMaxSteps(item.max_steps);
     setTimeoutSeconds(item.timeout_seconds);
     setIsDefault(item.is_default);
+    setIsDefaultReviewer(item.is_default_reviewer);
   }
 
   async function loadAll() {
     const [cfg, list] = await Promise.all([
-      api<ModelConfigState>(`/projects/${projectId}/model-config`),
-      api<ModelProfile[]>(`/projects/${projectId}/model-profiles`),
+      api<ModelConfigState>('/model-config'),
+      api<ModelProfile[]>('/model-profiles'),
     ]);
     setConfig(cfg);
     setProfiles(list);
@@ -179,8 +241,8 @@ export function ModelConfigPanel({
     setPendingDelete(null);
     resetForm();
     Promise.all([
-      api<ModelConfigState>(`/projects/${projectId}/model-config`),
-      api<ModelProfile[]>(`/projects/${projectId}/model-profiles`),
+      api<ModelConfigState>('/model-config'),
+      api<ModelProfile[]>('/model-profiles'),
     ])
       .then(([cfg, list]) => {
         if (!active) return;
@@ -199,7 +261,7 @@ export function ModelConfigPanel({
     return () => {
       active = false;
     };
-  }, [projectId]);
+  }, []);
 
   useEffect(() => {
     if (!pendingDelete) return;
@@ -226,6 +288,7 @@ export function ModelConfigPanel({
     setMaxSteps(10);
     setTimeoutSeconds(180);
     setIsDefault(defaultChecked ?? profiles.length === 0);
+    setIsDefaultReviewer(false);
   }
 
   function applyPreset(preset: Preset) {
@@ -241,6 +304,7 @@ export function ModelConfigPanel({
     setMaxSteps(10);
     setTimeoutSeconds(180);
     setIsDefault(profiles.length === 0);
+    setIsDefaultReviewer(false);
     setNotice(`已填入「${preset.label}」预设，请补充 API Key 后保存。`);
     setError('');
   }
@@ -269,16 +333,17 @@ export function ModelConfigPanel({
         max_steps: Number(maxSteps),
         timeout_seconds: Number(timeoutSeconds),
         is_default: isDefault,
+        is_default_reviewer: isDefaultReviewer,
         enabled: true,
       };
       if (editingId) {
-        await api<ModelProfile>(`/projects/${projectId}/model-profiles/${editingId}`, {
+        await api<ModelProfile>(`/model-profiles/${editingId}`, {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
         setNotice(`已更新供应商配置「${payload.name}」。`);
       } else {
-        await api<ModelProfile>(`/projects/${projectId}/model-profiles`, {
+        await api<ModelProfile>('/model-profiles', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
@@ -298,8 +363,38 @@ export function ModelConfigPanel({
     setNotice('');
     setError('');
     try {
-      await api<ModelProfile>(`/projects/${projectId}/model-profiles/${item.id}/activate`, { method: 'POST' });
+      await api<ModelProfile>(`/model-profiles/${item.id}/activate`, { method: 'POST' });
       setNotice(`已将默认模型供应商切换为「${item.name}（${item.model_name}）」。`);
+      await loadAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function activateReviewer(item: ModelProfile) {
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      await api<ModelProfile>(`/model-profiles/${item.id}/activate-reviewer`, { method: 'POST' });
+      setNotice(`已将默认评审模型切换为「${item.name}（${item.model_name}）」。`);
+      await loadAll();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearDefaultReviewer() {
+    setBusy(true);
+    setNotice('');
+    setError('');
+    try {
+      await api<ModelConfigState>('/model-profiles/default-reviewer', { method: 'DELETE' });
+      setNotice('已取消全局默认评审模型。');
       await loadAll();
     } catch (err) {
       setError((err as Error).message);
@@ -315,7 +410,7 @@ export function ModelConfigPanel({
     setNotice('');
     setError('');
     try {
-      await api(`/projects/${projectId}/model-profiles/${target.id}`, { method: 'DELETE' });
+      await api(`/model-profiles/${target.id}`, { method: 'DELETE' });
       if (editingId === target.id) resetForm(false);
       setPendingDelete(null);
       setNotice(`已删除供应商配置「${target.name}」。`);
@@ -345,7 +440,7 @@ export function ModelConfigPanel({
             enable_thinking: enableThinking,
             timeout_seconds: Math.min(Number(timeoutSeconds) || 45, 60),
           };
-      const result = await api<{ ok: boolean; message: string }>(`/projects/${projectId}/model-profiles/test`, {
+      const result = await api<{ ok: boolean; message: string }>('/model-profiles/test', {
         method: 'POST',
         body: JSON.stringify(body),
       });
@@ -374,6 +469,22 @@ export function ModelConfigPanel({
       {readOnly && (
         <div className="readonly-banner" role="note">
           仅管理员可修改模型供应商与密钥配置；点击左侧列表项可查看对应模型参数。
+        </div>
+      )}
+
+      {!readOnly && config.default_reviewer && !config.default_reviewer.cross_family_ok && (
+        <div className="reviewer-conflict-banner" role="alert" data-testid="reviewer-conflict-banner">
+          <div className="reviewer-conflict-text">
+            <strong>默认建模与默认评审存在同源或家族未知冲突</strong>
+            <span>
+              当前默认建模为 <code>{config.model_name}</code>（<code>{config.model_family || 'unknown'}</code>），默认评审为{' '}
+              <code>{config.default_reviewer.model_name}</code>（<code>{config.default_reviewer.model_family}</code>）：
+              {config.default_reviewer.cross_family_message}
+            </span>
+          </div>
+          <button type="button" className="secondary btn-sm" disabled={busy} onClick={() => void clearDefaultReviewer()}>
+            取消默认评审
+          </button>
         </div>
       )}
 
@@ -443,7 +554,14 @@ export function ModelConfigPanel({
                         {item.name}
                       </strong>
                       <div className="provider-item-badges">
+                        <span
+                          className={`family-tag mono ${item.model_family === 'unknown' ? 'is-unknown' : ''}`}
+                          title={`模型家族：${item.model_family}`}
+                        >
+                          {item.model_family}
+                        </span>
                         {item.is_default && <span className="default-badge mono">DEFAULT</span>}
+                        {item.is_default_reviewer && <span className="reviewer-badge mono">REVIEWER</span>}
                         <span className={`enabled-tag ${item.enabled ? 'is-on' : 'is-off'}`}>
                           {item.enabled ? '已启用' : '已停用'}
                         </span>
@@ -467,6 +585,25 @@ export function ModelConfigPanel({
                         {!item.is_default && (
                           <button type="button" className="secondary btn-sm" disabled={busy} onClick={() => void activateProfile(item)}>
                             设为默认
+                          </button>
+                        )}
+                        {item.is_default_reviewer ? (
+                          <button
+                            type="button"
+                            className="secondary btn-sm"
+                            disabled={busy}
+                            onClick={() => void clearDefaultReviewer()}
+                          >
+                            取消默认评审
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="secondary btn-sm"
+                            disabled={busy}
+                            onClick={() => void activateReviewer(item)}
+                          >
+                            设为默认评审
                           </button>
                         )}
                         <button
@@ -654,7 +791,16 @@ export function ModelConfigPanel({
                   disabled={readOnly}
                   onChange={(e) => setIsDefault(e.target.checked)}
                 />
-                保存后设为项目默认供应商
+                保存后设为系统默认供应商
+              </label>
+              <label className="m2-check">
+                <input
+                  type="checkbox"
+                  checked={isDefaultReviewer}
+                  disabled={readOnly}
+                  onChange={(e) => setIsDefaultReviewer(e.target.checked)}
+                />
+                保存后设为默认评审模型
               </label>
             </div>
 
@@ -697,7 +843,7 @@ export function ModelConfigPanel({
             </p>
             {pendingDelete.is_default && (
               <p className="error" style={{ marginBottom: 0 }}>
-                该配置当前是项目默认供应商，删除后需确保项目仍有其他可用供应商。
+                该配置当前是系统默认供应商，删除后需确保系统仍有其他可用供应商。
               </p>
             )}
             <div className="confirm-dialog-actions">

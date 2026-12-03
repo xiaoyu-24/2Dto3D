@@ -23,14 +23,13 @@ import {
 import './style.css';
 
 type User = AuthUser;
-type Project = { id: number; name: string; role: string; view_scope?: 'all' | 'own' };
 type Receipt = { task_id: number; reused: boolean; message: string };
 type WorkspaceTab = 'workbench' | 'versions' | 'model' | 'access';
 
 const ROLE_TEXT: Record<string, string> = {
-  admin: '项目管理员',
+  admin: '管理员',
   operator: '操作员',
-  reader: '只读',
+  reader: '只读查看员',
 };
 
 const ALLOWED_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
@@ -224,7 +223,7 @@ function App() {
               <p className="muted">登录后上传图纸、跟踪转化进度并查看 3D 成品。</p>
               <label>
                 账号
-                <input name="login" autoComplete="username" required maxLength={160} placeholder="输入项目账号" />
+                <input name="login" autoComplete="username" required maxLength={160} placeholder="输入工程账号" />
               </label>
               <label>
                 密码
@@ -263,10 +262,8 @@ function Workspace({
   onUserChange: (next: User) => void;
   onLogout: () => void;
 }) {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [projectsLoaded, setProjectsLoaded] = useState(false);
-  const [projectId, setProjectId] = useState(0);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('workbench');
+  const [includeEval, setIncludeEval] = useState(false);
   const [railExpanded, setRailExpanded] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('ui.railExpanded') === 'true';
@@ -280,6 +277,7 @@ function Workspace({
   const [modelCfg, setModelCfg] = useState<ModelConfigState | null>(null);
   const [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [uploadProfileId, setUploadProfileId] = useState<string>('');
+  const [uploadReviewerValue, setUploadReviewerValue] = useState<string>('');
 
   const [batches, setBatches] = useState<BatchRef[]>([]);
   const [batchesMap, setBatchesMap] = useState<Record<number, Batch>>({});
@@ -343,17 +341,20 @@ function Workspace({
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [accountMenuOpen]);
 
-  const project = projects.find((p) => p.id === projectId);
-  const canWrite = Boolean(project && project.role !== 'reader');
-  const isAdmin = Boolean(project && project.role === 'admin');
-  const viewScope: 'all' | 'own' = project?.role === 'admin' ? 'all' : (project?.view_scope ?? 'all');
-  const canManageAccess = Boolean(user.is_admin || projects.some((p) => p.role === 'admin'));
+  const role = user.role || (user.is_admin ? 'admin' : 'reader');
+  const isAdmin = role === 'admin' || Boolean(user.is_admin);
+  const canWrite = role !== 'reader';
+  const viewScope: 'all' | 'own' = isAdmin ? 'all' : (user.view_scope ?? 'own');
+  const canManageAccess = isAdmin;
 
   useEffect(() => {
     if (!isAdmin && activeTab === 'model') {
       setActiveTab('workbench');
     }
-  }, [isAdmin, activeTab]);
+    if (!canManageAccess && activeTab === 'access') {
+      setActiveTab('workbench');
+    }
+  }, [isAdmin, canManageAccess, activeTab]);
 
   const report = useCallback(
     (e: unknown, target: 'upload' | 'progress' = 'progress') => {
@@ -368,28 +369,9 @@ function Workspace({
     [onLogout],
   );
 
-  const reloadProjects = useCallback(() => {
-    if (user.must_change_password) return Promise.resolve();
-    return api<Project[]>('/projects')
-      .then((items) => {
-        setProjects(items);
-        setProjectsLoaded(true);
-        setProjectId((prev) => (prev && items.some((p) => p.id === prev) ? prev : (items[0]?.id || 0)));
-      })
-      .catch((e) => report(e));
-  }, [report, user.must_change_password]);
-
-  useEffect(() => {
-    if (user.must_change_password) {
-      setBatchesLoading(false);
-      return;
-    }
-    void reloadProjects();
-  }, [reloadProjects, user.must_change_password]);
-
   const refreshBatchesAndDetails = useCallback(
-    async (pid: number, scope: 'active' | number) => {
-      const list = await api<BatchRef[]>(`/projects/${pid}/batches`);
+    async (scope: 'active' | number, showEval: boolean) => {
+      const list = await api<BatchRef[]>(`/batches?include_eval=${showEval ? 'true' : 'false'}`);
       setBatches(list);
       const idsToFetch = new Set<number>(list.slice(0, ACTIVE_BATCH_POLL_LIMIT).map((b) => b.id));
       if (typeof scope === 'number' && list.some((b) => b.id === scope)) {
@@ -438,11 +420,15 @@ function Workspace({
     setModelCfg(null);
     setProfiles([]);
     setUploadProfileId('');
-    if (!projectId) return;
+    setUploadReviewerValue('');
+    if (user.must_change_password) {
+      setBatchesLoading(false);
+      return;
+    }
     setBatchesLoading(true);
     Promise.all([
-      api<ModelConfigState>(`/projects/${projectId}/model-config`),
-      api<ModelProfile[]>(`/projects/${projectId}/model-profiles`),
+      api<ModelConfigState>('/model-config'),
+      api<ModelProfile[]>('/model-profiles'),
     ])
       .then(([cfg, list]) => {
         if (!active) return;
@@ -451,7 +437,23 @@ function Workspace({
       })
       .catch(() => {});
 
-    refreshBatchesAndDetails(projectId, 'active')
+    return () => {
+      active = false;
+    };
+  }, [user.id, user.must_change_password]);
+
+  useEffect(() => {
+    if (user.must_change_password) {
+      setBatchesLoading(false);
+      return;
+    }
+    let active = true;
+    setBatchesLoading(true);
+    refreshBatchesAndDetails('active', includeEval)
+      .then((list) => {
+        if (!active) return;
+        setProgressScope((prev) => (typeof prev === 'number' && !list.some((b) => b.id === prev) ? 'active' : prev));
+      })
       .catch((e) => {
         if (active) report(e);
       })
@@ -461,16 +463,16 @@ function Workspace({
     return () => {
       active = false;
     };
-  }, [projectId, refreshBatchesAndDetails, report]);
+  }, [user.id, user.must_change_password, includeEval, refreshBatchesAndDetails, report]);
 
   useEffect(() => {
-    if (!projectId) return;
+    if (user.must_change_password) return;
     const intervalMs = activeTab === 'workbench' ? 2000 : 4000;
     const timer = window.setInterval(() => {
-      void refreshBatchesAndDetails(projectId, progressScope).catch((e) => report(e));
+      void refreshBatchesAndDetails(progressScope, includeEval).catch((e) => report(e));
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [projectId, activeTab, progressScope, refreshBatchesAndDetails, report]);
+  }, [user.must_change_password, activeTab, progressScope, includeEval, refreshBatchesAndDetails, report]);
 
   // Keep version artifact cache populated for direct HTML/STEP downloads on progress cards.
   useEffect(() => {
@@ -597,6 +599,7 @@ function Workspace({
         ...file,
         batch_id: ref.id,
         batch_created_at: b.created_at || ref.created_at,
+        is_eval: Boolean(b.is_eval ?? ref.is_eval),
       });
     }
   }
@@ -677,9 +680,9 @@ function Workspace({
     setUploadError('');
     setUploadNotice('');
     try {
-      const created = await api<{ id: number }>(`/projects/${projectId}/batches`, {
+      const created = await api<{ id: number }>('/batches', {
         method: 'POST',
-        body: JSON.stringify({ request_key: createRequestKey() }),
+        body: JSON.stringify({ request_key: createRequestKey(), is_eval: false }),
       });
       const receipts: string[] = [];
       const failures: string[] = [];
@@ -693,6 +696,8 @@ function Workspace({
           data.append('workflow', 'dynamic');
           if (userHint.trim()) data.append('user_hint', userHint.trim());
           if (uploadProfileId) data.append('profile_id', uploadProfileId);
+          if (uploadReviewerValue === 'none') data.append('disable_reviewer', 'true');
+          else if (uploadReviewerValue) data.append('reviewer_profile_id', uploadReviewerValue);
           const receipt = await api<Receipt>(`/batches/${created.id}/files`, { method: 'POST', body: data });
           receipts.push(`${file.name}：${receipt.message} · 任务 #${receipt.task_id}`);
         } catch (e) {
@@ -712,7 +717,7 @@ function Workspace({
       }
       if (failures.length) setUploadError(failures.join('\n'));
       setSelected([]);
-      await refreshBatchesAndDetails(projectId, receipts.length ? created.id : progressScope);
+      await refreshBatchesAndDetails(receipts.length ? created.id : progressScope, includeEval);
     } catch (e) {
       report(e, 'upload');
     } finally {
@@ -759,7 +764,7 @@ function Workspace({
       setProgressNotice(
         result.retried.length ? `已重新入队任务 ${result.retried.map((id) => `#${id}`).join('、')}` : '没有待重试的失败项',
       );
-      await refreshBatchesAndDetails(projectId, progressScope);
+      await refreshBatchesAndDetails(progressScope, includeEval);
     } catch (e) {
       report(e);
     }
@@ -785,7 +790,7 @@ function Workspace({
       setProgressNotice(
         retriedIds.length ? `已重新入队失败任务 ${retriedIds.map((id) => `#${id}`).join('、')}` : '没有待重试的失败项',
       );
-      await refreshBatchesAndDetails(projectId, progressScope);
+      await refreshBatchesAndDetails(progressScope, includeEval);
     } catch (e) {
       report(e);
     }
@@ -818,7 +823,7 @@ function Workspace({
           ? `已删除任务「${target.label}」及其生成的 3D 模型与数据。`
           : `已移除任务「${target.label}」（已生成的 3D 成品仍保留在成品库）。`,
       );
-      const nextList = await refreshBatchesAndDetails(projectId, progressScope);
+      const nextList = await refreshBatchesAndDetails(progressScope, includeEval);
       if (typeof progressScope === 'number' && !nextList.some((b) => b.id === progressScope)) {
         setProgressScope('active');
       }
@@ -833,8 +838,8 @@ function Workspace({
   function selectBatchScope(scope: 'active' | number) {
     setProgressScope(scope);
     setStatusFilter('all');
-    if (typeof scope === 'number' && !batchesMap[scope] && projectId) {
-      void refreshBatchesAndDetails(projectId, scope).catch((e) => report(e));
+    if (typeof scope === 'number' && !batchesMap[scope] && !user.must_change_password) {
+      void refreshBatchesAndDetails(scope, includeEval).catch((e) => report(e));
     }
   }
 
@@ -850,7 +855,7 @@ function Workspace({
     access: '用户与权限',
   };
 
-  const pickerDisabled = uploadBusy || batchesLoading || !projectId;
+  const pickerDisabled = uploadBusy || batchesLoading;
   const hasVisibleFailures = scopedJobs.some((job) => job.stage_state === 'failed');
 
   const isWorkbenchDesktop = activeTab === 'workbench' && !isNarrowViewport;
@@ -982,23 +987,8 @@ function Workspace({
               </svg>
             </button>
             <h1>{pageTitles[activeTab]}</h1>
-            {projects.length > 1 && (
-              <select
-                aria-label="工作项目"
-                className="topbar-project-select"
-                value={projectId}
-                disabled={uploadBusy}
-                onChange={(e) => setProjectId(Number(e.target.value))}
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({ROLE_TEXT[p.role] || p.role})
-                  </option>
-                ))}
-              </select>
-            )}
-            {project && viewScope === 'own' && activeTab !== 'access' && (
-              <span className="scope-chip" data-testid="own-scope-badge" title="您在此项目中仅可查看与操作本人上传的图纸与 3D 成品">
+            {viewScope === 'own' && activeTab !== 'access' && (
+              <span className="scope-chip" data-testid="own-scope-badge" title="您在此系统中仅可查看与操作本人上传的图纸与 3D 成品">
                 仅看本人上传
               </span>
             )}
@@ -1022,7 +1012,7 @@ function Workspace({
                 <div className="account-menu" role="menu">
                   <div className="account-menu-meta">
                     <span className="mono">{user.login}</span>
-                    <span>{ROLE_TEXT[project?.role || ''] || project?.role || '未分配项目'}</span>
+                    <span>{ROLE_TEXT[role] || role}</span>
                   </div>
                   <button
                     type="button"
@@ -1117,48 +1107,37 @@ function Workspace({
           {activeTab === 'access' && canManageAccess ? (
             <AccessControlPanel
               currentUser={user}
-              activeProjectId={projectId}
-              onProjectsChanged={() => void reloadProjects()}
+              onUsersChanged={() => {
+                void api<User>('/me').then(onUserChange).catch(() => {});
+              }}
             />
-          ) : projectId === 0 && projectsLoaded && !user.must_change_password ? (
-            <div className="card" style={{ margin: 20 }}>
-              <h2>尚未分配项目</h2>
-              <p className="muted">您当前尚未加入任何项目，请联系系统管理员在「用户与权限」中为您分配项目与访问权限。</p>
-            </div>
           ) : activeTab === 'model' && isAdmin ? (
-            projectId > 0 && (
-              <ModelConfigPanel
-                projectId={projectId}
-                onUpdated={(cfg, list) => {
-                  setModelCfg(cfg);
-                  setProfiles(list);
-                }}
-              />
-            )
+            <ModelConfigPanel
+              onUpdated={(cfg, list) => {
+                setModelCfg(cfg);
+                setProfiles(list);
+              }}
+            />
           ) : activeTab === 'versions' ? (
-            projectId > 0 && (
-              <Versions
-                key={projectId}
-                projectId={projectId}
-                canWrite={canWrite}
-                isProjectAdmin={isAdmin}
-                currentUserId={user.id}
-                viewScope={viewScope}
-                onPreview={setPreviewVersion}
-                onDeleted={() => {
-                  void refreshBatchesAndDetails(projectId, progressScope);
-                }}
-              />
-            )
+            <Versions
+              canWrite={canWrite}
+              isAdmin={isAdmin}
+              currentUserId={user.id}
+              viewScope={viewScope}
+              onPreview={setPreviewVersion}
+              onDeleted={() => {
+                void refreshBatchesAndDetails(progressScope, includeEval);
+              }}
+            />
           ) : (
             <Workbench
-              projectId={projectId}
               canWrite={canWrite}
               isAdmin={isAdmin}
               batches={batches}
               batchesMap={batchesMap}
               batchesLoading={batchesLoading}
               progressScope={progressScope}
+              includeEval={includeEval}
               statusFilter={statusFilter}
               searchText={searchText}
               newBatchOpen={newBatchOpen}
@@ -1173,6 +1152,7 @@ function Workspace({
               uploadBusy={uploadBusy}
               uploadError={uploadError}
               uploadProfileId={uploadProfileId}
+              uploadReviewerValue={uploadReviewerValue}
               userHint={userHint}
               profiles={isAdmin ? profiles : []}
               modelCfg={modelCfg}
@@ -1190,6 +1170,7 @@ function Workspace({
               dragDepthRef={dragDepthRef}
               searchInputRef={searchInputRef}
               onSelectScope={selectBatchScope}
+              onChangeIncludeEval={setIncludeEval}
               onChangeStatusFilter={setStatusFilter}
               onChangeSearchText={setSearchText}
               onToggleNewBatch={() => setNewBatchOpen((v) => !v)}
@@ -1202,6 +1183,7 @@ function Workspace({
               onRemoveFile={removeSelectedFile}
               onClearFiles={() => setSelected([])}
               onChangeProfile={setUploadProfileId}
+              onChangeReviewer={setUploadReviewerValue}
               onChangeHint={setUserHint}
               onSubmitUpload={(e) => void upload(e)}
               onRetryTask={(id) => void retryTask(id)}

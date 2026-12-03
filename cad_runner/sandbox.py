@@ -52,7 +52,7 @@ FORBIDDEN_ATTRIBUTES = frozenset({
 })
 
 
-def validate_job_source(source: str) -> ast.Module:
+def validate_job_source(source: str, *, require_part_manifest: bool = False) -> ast.Module:
     if not isinstance(source, str) or not source.strip():
         raise ValueError("CAD 建模脚本不能为空")
     if len(source.encode("utf-8")) > 200_000:
@@ -73,7 +73,10 @@ def validate_job_source(source: str) -> ast.Module:
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             defined_names.add(node.target.id)
 
-    missing = [name for name in ("PRODUCT", "EXPECTED_SOLIDS", "build", "checks") if name not in defined_names]
+    required = ["PRODUCT", "EXPECTED_SOLIDS", "build", "checks"]
+    if require_part_manifest:
+        required.append("PART_MANIFEST")
+    missing = [name for name in required if name not in defined_names]
     if missing:
         raise ValueError(f"CAD 建模脚本缺少必需定义：{', '.join(missing)}")
 
@@ -120,10 +123,14 @@ def run_cad_job(
     *,
     timeout_seconds: int = 90,
     python_executable: str | None = None,
+    require_part_manifest: bool = False,
+    expected_part_manifest: dict[str, Any] | None = None,
+    reading_spec: dict[str, Any] | None = None,
+    independent_verify_mode: str = "shadow",
 ) -> dict[str, Any]:
     started = time.monotonic()
     try:
-        validate_job_source(source)
+        validate_job_source(source, require_part_manifest=require_part_manifest)
     except ValueError as error:
         return {
             "ok": False,
@@ -140,9 +147,21 @@ def run_cad_job(
         job_file = work / "job.py"
         out_dir = work / "out"
         job_file.write_text(source, encoding="utf-8")
+        cmd = [py, "-X", "utf8", str(BUILD_SCRIPT), str(job_file), str(out_dir)]
+        if require_part_manifest:
+            cmd.append("--require-manifest")
+        if expected_part_manifest is not None:
+            expected_file = work / "expected_manifest.json"
+            expected_file.write_text(json.dumps(expected_part_manifest, ensure_ascii=False), encoding="utf-8")
+            cmd.extend(["--expected-manifest", str(expected_file)])
+        if reading_spec is not None:
+            spec_file = work / "reading_spec.json"
+            spec_file.write_text(json.dumps(reading_spec, ensure_ascii=False), encoding="utf-8")
+            mode = independent_verify_mode if independent_verify_mode in ("shadow", "gate") else "shadow"
+            cmd.extend(["--reading-spec", str(spec_file), "--verify-mode", mode])
         try:
             proc = subprocess.run(
-                [py, "-X", "utf8", str(BUILD_SCRIPT), str(job_file), str(out_dir)],
+                cmd,
                 cwd=str(work),
                 env=_clean_env(work),
                 capture_output=True,

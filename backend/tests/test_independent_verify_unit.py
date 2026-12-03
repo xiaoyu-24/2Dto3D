@@ -1,0 +1,332 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+CAD_PYTHON = Path(r"D:\projects\3D\.venv-cad\Scripts\python.exe")
+
+
+def _sample_reading_spec(*, body_len: float = 48.0, extra_part: bool = False):
+    parts = [
+        {
+            "part_id": "plug_body",
+            "label": "插头主体",
+            "role": "outer_shell",
+            "expected_solids": 1,
+            "source": "drawing",
+            "page": 1,
+            "bbox": [0.1, 0.1, 0.3, 0.3],
+            "bbox_confidence": "vector_calibrated",
+        },
+        {
+            "part_id": "pins",
+            "label": "插针组",
+            "role": "pin",
+            "expected_solids": 4,
+            "source": "drawing",
+            "page": 1,
+            "bbox": [0.1, 0.2, 0.2, 0.3],
+            "bbox_confidence": "vector_calibrated",
+        },
+        {
+            "part_id": "conductors",
+            "label": "铜芯导体",
+            "role": "conductor",
+            "expected_solids": 4,
+            "source": "drawing",
+            "page": 1,
+            "bbox": [0.3, 0.2, 0.5, 0.3],
+            "bbox_confidence": "low_confidence_vision",
+        },
+    ]
+    if extra_part:
+        parts.append(
+            {
+                "part_id": "missing_shield",
+                "label": "外屏蔽壳",
+                "role": "shield",
+                "expected_solids": 1,
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.1, 0.1, 0.2, 0.2],
+                "bbox_confidence": "low_confidence_vision",
+            }
+        )
+    return {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "revision_reason": "initial_read",
+        "part_number": {"value": "IV-TEST-01", "source": "drawing", "page": 1, "bbox": None, "bbox_confidence": "low_confidence_vision"},
+        "parts": parts,
+        "dimensions": [
+            {
+                "id": "D_EXT",
+                "desc": "胶壳长度（非对称公差）",
+                "value": body_len,
+                "tol": [-0.5, 1.0],
+                "measure": "extent",
+                "rank": "max",
+                "of": "plug_body",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.1, 0.1, 0.2, 0.2],
+                "bbox_confidence": "vector_calibrated",
+                "critical": True,
+            },
+            {
+                "id": "D_CNT",
+                "desc": "插针数量",
+                "value": 4,
+                "tol": [0.0, 0.0],
+                "measure": "count",
+                "of": "pins",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.1, 0.2, 0.2, 0.3],
+                "bbox_confidence": "vector_calibrated",
+            },
+            {
+                "id": "D_PITCH",
+                "desc": "插针中心距",
+                "value": 4.5,
+                "tol": [-0.1, 0.1],
+                "measure": "pitch",
+                "of": "pins",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.2, 0.2, 0.3, 0.3],
+                "bbox_confidence": "vector_calibrated",
+            },
+            {
+                "id": "D_EXISTS",
+                "desc": "胶壳存在性",
+                "value": None,
+                "tol": [0.0, 0.0],
+                "measure": "exists",
+                "of": "plug_body",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.1, 0.1, 0.2, 0.2],
+                "bbox_confidence": "low_confidence_vision",
+            },
+            {
+                "id": "D_TOUCH",
+                "desc": "导体接触插针",
+                "value": None,
+                "tol": [0.0, 0.0],
+                "measure": "touch",
+                "of": "conductors",
+                "to": "pins",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.2, 0.2, 0.3, 0.3],
+                "bbox_confidence": "low_confidence_vision",
+            },
+            {
+                "id": "D_NA",
+                "desc": "辅助电性能标注",
+                "value": None,
+                "tol": [0.0, 0.0],
+                "measure": "not_applicable",
+                "of": None,
+                "source": "drawing",
+                "page": 1,
+                "bbox": None,
+                "bbox_confidence": "not_applicable",
+                "reason": "非几何电性能要求",
+            },
+        ],
+        "technical_notes": [
+            {
+                "id": "N1",
+                "text": "线尾平齐裁断",
+                "page": 1,
+                "bbox": [0.5, 0.5, 0.7, 0.6],
+                "bbox_confidence": "vector_calibrated",
+                "status_hint": "manual_required",
+                "reason": "工艺要求需目视确认",
+            }
+        ],
+    }
+
+
+def _job_source(*, body_len: float = 48.0, add_extra_inferred: bool = True, pin_gap_y: float = 4.5, touch: bool = True):
+    extra_manifest = (
+        '    "wire_retainer": {"label": "线束定位胶芯", "role": "insulator", "expected_solids": 1},\n'
+        if add_extra_inferred
+        else ""
+    )
+    extra_build = (
+        f'    ret = cq.Workplane("XY").box(4, 18, 6).translate(({body_len + 2.0}, 0, 0))\n'
+        '    assy.add(ret, name="wire_retainer", color=cq.Color(0.2, 0.2, 0.8))\n'
+        if add_extra_inferred
+        else ""
+    )
+    extra_solids = 10 if add_extra_inferred else 9
+    cond_x0 = 8.0 if touch else 9.0
+    return f"""
+import cadquery as cq
+
+PRODUCT = "IV-TEST-01"
+TITLE = "独立验证连接器"
+SOURCE = "test"
+EXPECTED_SOLIDS = {extra_solids}
+PART_MANIFEST = {{
+    "plug_body": {{"label": "插头主体", "role": "outer_shell", "expected_solids": 1}},
+    "pins": {{"label": "插针组", "role": "pin", "expected_solids": 4}},
+    "conductors": {{"label": "铜芯导体", "role": "conductor", "expected_solids": 4}},
+{extra_manifest}}}
+
+def build():
+    assy = cq.Assembly(name=PRODUCT)
+    pins = cq.Compound.makeCompound([
+        cq.Solid.makeCylinder(0.8, 16, cq.Vector(-8.0, (i - 1.5) * {pin_gap_y}, 0), cq.Vector(1, 0, 0))
+        for i in range(4)
+    ])
+    conds = cq.Compound.makeCompound([
+        cq.Solid.makeCylinder(0.7, 14, cq.Vector({cond_x0}, (i - 1.5) * {pin_gap_y}, 0), cq.Vector(1, 0, 0))
+        for i in range(4)
+    ])
+    body = cq.Workplane("XY").box({body_len}, 24, 12).translate(({body_len / 2.0}, 0, 0))
+    body = body.cut(cq.Shape.cast(pins.wrapped)).cut(cq.Shape.cast(conds.wrapped))
+    assy.add(body.solids().first(), name="plug_body", color=cq.Color(0.2, 0.2, 0.2))
+    assy.add(pins, name="pins", color=cq.Color(0.85, 0.7, 0.2))
+    assy.add(conds, name="conductors", color=cq.Color(0.75, 0.4, 0.2))
+{extra_build}
+    return assy
+
+def checks(parts):
+    bb = parts["plug_body"].BoundingBox()
+    yield "胶壳参考长度 (mm)", bb.xlen, bb.xlen, 0.1
+"""
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_independent_verify_all_five_primitives_and_model_extra():
+    from cad_runner.sandbox import run_cad_job
+
+    spec = _sample_reading_spec(body_len=47.7)  # 48.0 inside [-0.5, +1.0] asymmetric tolerance of 47.7
+    res = run_cad_job(
+        _job_source(body_len=48.0, add_extra_inferred=True),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="shadow",
+    )
+    assert res["ok"] is True, res
+    val = res["validation"]
+    assert val["checks"][0]["origin"] == "model_extra"
+    iv = val["independent_verification"]
+    assert iv["schema"] == "independent-verify-v1"
+    assert iv["mode"] == "shadow"
+    assert iv["disclaimer"]
+    assert "wire_retainer" in iv["part_manifest_diff"]["extra_in_model"]
+    assert iv["part_manifest_diff"]["missing_drawing_parts"] == []
+    # 6 dims (5 auto pass + 1 not_applicable) + 1 technical note (manual_required) = 7 total
+    assert iv["counts"]["total"] == 7
+    assert iv["counts"]["verified_pass"] == 5
+    assert iv["counts"]["verified_fail"] == 0
+    assert iv["counts"]["manual_required"] == 1
+    assert iv["counts"]["not_applicable"] == 1
+    assert iv["counts"]["unmatched"] == 0
+    assert iv["blocking_failures"] == 0
+    assert iv["auto_pass_rate"] == 1.0
+    assert abs(iv["auto_checked_rate"] - 5 / 7) < 1e-4
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_independent_verify_catches_wrong_dimension_and_blocks_only_in_gate():
+    from cad_runner.sandbox import run_cad_job
+
+    # Spec expects 48.0 [-0.5, +1.0], but model builds 42.0 while self checks() returns 42==42 (PASS)!
+    spec = _sample_reading_spec(body_len=48.0)
+    wrong_job = _job_source(body_len=42.0, add_extra_inferred=False)
+
+    shadow_res = run_cad_job(
+        wrong_job,
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="shadow",
+    )
+    assert shadow_res["ok"] is True, shadow_res
+    s_iv = shadow_res["validation"]["independent_verification"]
+    assert s_iv["counts"]["verified_fail"] >= 1
+    assert s_iv["blocking_failures"] >= 1
+    d_ext = next(i for i in s_iv["items"] if i["id"] == "D_EXT")
+    assert d_ext["status"] == "verified_fail"
+
+    gate_res = run_cad_job(
+        wrong_job,
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="gate",
+    )
+    assert gate_res["ok"] is False
+    assert "D_EXT" in (gate_res["error"] + gate_res.get("stderr", ""))
+
+    # Missing drawing-declared part also fails in gate mode
+    gate_missing_part = run_cad_job(
+        _job_source(body_len=48.0, add_extra_inferred=False),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=_sample_reading_spec(body_len=48.0, extra_part=True),
+        independent_verify_mode="gate",
+    )
+    assert gate_missing_part["ok"] is False
+    assert "missing_shield" in (gate_missing_part["error"] + gate_missing_part.get("stderr", ""))
+
+
+def test_unmatched_and_strict_denominator_and_server_validation():
+    from cad_runner.scripts.independent_verify import verify_against_reading_spec
+
+    spec = _sample_reading_spec(body_len=48.0)
+    spec["dimensions"] = [
+        {"id": "U1", "desc": "失配尺寸", "value": 10.0, "tol": [-0.1, 0.1], "measure": "extent", "rank": "max", "of": "ghost", "source": "drawing", "page": 1},
+        {"id": "M1", "desc": "人工项", "value": None, "tol": [0.0, 0.0], "measure": "manual", "of": None, "source": "drawing", "page": 1},
+        {"id": "N_A", "desc": "不适用", "value": None, "tol": [0.0, 0.0], "measure": "not_applicable", "of": None, "source": "drawing", "page": 1, "reason": "工艺说明"},
+    ]
+    res = verify_against_reading_spec({}, spec, mode="shadow")
+    assert res["counts"]["verified_pass"] == 0
+    assert res["counts"]["unmatched"] == 1
+    assert res["counts"]["manual_required"] == 2  # M1 + N1 technical note
+    assert res["counts"]["not_applicable"] == 1
+    assert res["auto_pass_rate"] is None
+    assert res["auto_checked_rate"] == 0.0
+
+    if CAD_PYTHON.is_file():
+        probe = """
+import json, sys, urllib.error, urllib.request
+from http.server import HTTPServer
+from threading import Thread
+sys.path.insert(0, r"%s")
+from server import Handler
+srv = HTTPServer(("127.0.0.1", 0), Handler)
+th = Thread(target=srv.serve_forever, daemon=True)
+th.start()
+try:
+    port = srv.server_address[1]
+    for bad_payload in ({"code": "x", "reading_spec": ["not-dict"]}, {"code": "x", "independent_verify_mode": "invalid"}):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/build", data=json.dumps(bad_payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+            raise AssertionError("Expected HTTP 400")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400, exc.code
+finally:
+    srv.shutdown()
+    srv.server_close()
+print("HTTP400_OK")
+""" % str(ROOT / "cad_runner").replace("\\", "\\\\")
+        proc = subprocess.run([str(CAD_PYTHON), "-c", probe], capture_output=True, text=True, check=True, timeout=30)
+        assert "HTTP400_OK" in proc.stdout

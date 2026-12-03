@@ -1,26 +1,56 @@
 import hashlib
 import json
+import logging
 import os
 from typing import Any
 
 import httpx
 from sqlalchemy import text
 
-from app.agent_runner import render_acceptance_report, run_drawing_agent
+from app.agent_runner import (
+    get_reading_pipeline_mode,
+    render_acceptance_report,
+    run_drawing_agent,
+    run_modeling_phase,
+    run_reading_phase,
+)
 from app.db import engine, one
 from app.deepseek_client import DeepSeekClient
 from app.drawing_input import prepare_drawing
 from app.ingest import put_bytes
 from app.m1_sample import checked_blob, encode_json
-from app.model_config import resolve_runtime_config
+from app.model_config import resolve_reviewer_config, resolve_runtime_config
+from app.model_family import check_cross_family
 from app.queue import event, live_stage
+from app.reading_review import run_reviewer_crosscheck
+from app.reading_spec import apply_user_confirmation_to_reading_spec, parse_confirmation_updates
+
+logger = logging.getLogger(__name__)
 
 
-def _cad_runner_build(code: str, *, timeout_seconds: int = 90) -> dict[str, Any]:
+def _cad_runner_build(
+    code: str,
+    *,
+    timeout_seconds: int = 90,
+    require_part_manifest: bool = True,
+    expected_part_manifest: dict[str, Any] | None = None,
+    reading_spec: dict[str, Any] | None = None,
+    independent_verify_mode: str = "shadow",
+) -> dict[str, Any]:
     url = os.environ.get("CAD_RUNNER_URL", "http://cad-runner:8020").rstrip("/") + "/build"
+    body: dict[str, Any] = {
+        "code": code,
+        "timeout_seconds": timeout_seconds,
+        "require_part_manifest": bool(require_part_manifest),
+    }
+    if expected_part_manifest is not None:
+        body["expected_part_manifest"] = expected_part_manifest
+    if reading_spec is not None:
+        body["reading_spec"] = reading_spec
+        body["independent_verify_mode"] = independent_verify_mode if independent_verify_mode in ("shadow", "gate") else "shadow"
     try:
         with httpx.Client(timeout=httpx.Timeout(float(timeout_seconds + 20), connect=10.0)) as client:
-            response = client.post(url, json={"code": code, "timeout_seconds": timeout_seconds})
+            response = client.post(url, json=body)
     except httpx.TimeoutException:
         return {"ok": False, "error": f"CAD 执行器通信超时（>{timeout_seconds}s）", "stderr": ""}
     except httpx.HTTPError as error:
@@ -79,10 +109,35 @@ def fail_dynamic_stage(stage: dict[str, Any], reason: str, *, steps: list[dict[s
     return True
 
 
+def _read_optional_json_blob(conn, sha: bytes | None) -> dict[str, Any] | None:
+    if not sha:
+        return None
+    item = one(conn, "SELECT body FROM file_bytes WHERE sha=:sha", sha=sha)
+    if not item:
+        return None
+    raw = checked_blob(item["body"], sha)
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except ValueError:
+        return None
+
+
+def _reindex_steps(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    for grp in groups:
+        for st in grp:
+            item = dict(st)
+            item["index"] = len(merged) + 1
+            merged.append(item)
+    return merged
+
+
 def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executor=None) -> bool:
     with engine.connect() as conn:
         row = one(conn, """SELECT t.id AS task_id, s.filename, s.sha, b.project_id,
-            r.profile_id, r.source_kind, r.user_hint, r.answer_text, f.body
+            r.profile_id, r.reviewer_profile_id, r.source_kind, r.user_hint, r.answer_text,
+            r.reading_sha, r.reading_version, r.review_diff_sha, f.body
             FROM product_task t
             JOIN source_file s ON s.id=t.source_id
             JOIN upload_batch b ON b.id=s.batch_id
@@ -92,13 +147,37 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         if not row:
             return fail_dynamic_stage(stage, "找不到动态转化任务记录")
         config = resolve_runtime_config(conn, row["project_id"], profile_id=row["profile_id"])
+        reviewer_config = (
+            resolve_reviewer_config(conn, row["project_id"], reviewer_profile_id=row["reviewer_profile_id"])
+            if row["reviewer_profile_id"] is not None
+            else None
+        )
+        prev_reading_spec = _read_optional_json_blob(conn, row["reading_sha"])
+        prev_review_diff = _read_optional_json_blob(conn, row["review_diff_sha"])
         source_bytes = checked_blob(row["body"], row["sha"])
 
     if not config:
         return fail_dynamic_stage(
             stage,
-            "当前项目尚未配置可用的模型供应商（或所选供应商已停用/删除）。请项目管理员在「模型供应商」中配置并启用后重试。",
+            "系统尚未配置可用的模型供应商（或所选供应商已停用/删除）。请联系管理员在「模型供应商」中配置并启用后重试。",
         )
+
+    if row["reviewer_profile_id"] is not None:
+        if not reviewer_config:
+            return fail_dynamic_stage(
+                stage,
+                "本次任务绑定的评审模型供应商已停用、删除或缺少独立 API Key，请在任务详情重新选择不同源的评审模型（或取消评审）后重试。",
+            )
+        cross_ok, cross_reason = check_cross_family(
+            config.model_name,
+            reviewer_config.model_name,
+            modeling_provider=config.provider_type,
+            reviewer_provider=reviewer_config.provider_type,
+            modeling_base_url=config.base_url,
+            reviewer_base_url=reviewer_config.base_url,
+        )
+        if not cross_ok:
+            return fail_dynamic_stage(stage, f"任务启动前不同源校验失败：{cross_reason}")
 
     try:
         drawing = prepare_drawing(source_bytes, filename=row["filename"], source_kind=row["source_kind"])
@@ -110,7 +189,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         "filename": drawing.filename,
         "source_kind": drawing.source_kind,
         "source_sha256": drawing.source_sha256,
-        "pages": [{k: v for k, v in page.items() if k != "text"} for page in drawing.pages],
+        "pages": [{k: v for k, v in page.items() if k not in ("text", "text_boxes")} for page in drawing.pages],
         "images": {},
     }
     if not _persist_progress(stage, steps=[], usage={"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
@@ -120,28 +199,237 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
     with engine.begin() as conn:
         if not live_stage(conn, stage):
             return False
-        conn.execute(text("""UPDATE dynamic_run SET
-            profile_id=:pid, provider_name=:pname, model_protocol=:proto, model_name=:model, error_text=NULL
-            WHERE task_id=:task"""),
-            {"pid": config.profile_id, "pname": config.provider_name or config.model_name,
-             "proto": config.protocol, "model": config.model_name, "task": stage["task_id"]})
+        update_params: dict[str, Any] = {
+            "pid": config.profile_id,
+            "pname": config.provider_name or config.model_name,
+            "proto": config.protocol,
+            "model": config.model_name,
+            "task": stage["task_id"],
+        }
+        rev_sql = ""
+        if reviewer_config is not None:
+            rev_sql = (
+                ", reviewer_profile_id=:rpid, reviewer_provider_name=:rpname, "
+                "reviewer_model_protocol=:rproto, reviewer_model_name=:rmodel"
+            )
+            update_params.update(
+                rpid=reviewer_config.profile_id,
+                rpname=reviewer_config.provider_name or reviewer_config.model_name,
+                rproto=reviewer_config.protocol,
+                rmodel=reviewer_config.model_name,
+            )
+        conn.execute(
+            text(
+                f"""UPDATE dynamic_run SET
+                    profile_id=:pid, provider_name=:pname, model_protocol=:proto, model_name=:model
+                    {rev_sql}, error_text=NULL
+                    WHERE task_id=:task"""
+            ),
+            update_params,
+        )
         conn.execute(text("UPDATE product_task SET state='modeling' WHERE id=:id"), {"id": stage["task_id"]})
 
-    client = client_factory(config) if client_factory else DeepSeekClient(config)
+    make_client = client_factory or DeepSeekClient
+    client = make_client(config)
     executor = cad_executor or _cad_runner_build
+    pipeline_mode = get_reading_pipeline_mode()
 
-    def on_step(steps, usage):
-        _persist_progress(stage, steps=steps, usage=usage)
+    reading_spec: dict[str, Any] | None = None
+    review_diff: dict[str, Any] | None = None
+    reading_sha_bytes: bytes | None = row["reading_sha"]
+    reading_version = int(row["reading_version"] or 0)
+    review_diff_sha_bytes: bytes | None = row["review_diff_sha"]
+    phase_steps: list[list[dict[str, Any]]] = []
+    phase_zooms: dict[str, bytes] = {}
+    phase_usage: dict[str, dict[str, int]] = {
+        "reading": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+        "review": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+        "modeling": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+    }
 
-    outcome = run_drawing_agent(
-        drawing=drawing,
-        client=client,
-        cad_executor=executor,
-        user_hint=row["user_hint"],
-        confirmation_answer=row["answer_text"],
-        max_steps=config.max_steps,
-        on_step=on_step,
-    )
+    def combined_usage() -> dict[str, Any]:
+        return {
+            "input_tokens": sum(p["input_tokens"] for p in phase_usage.values()),
+            "output_tokens": sum(p["output_tokens"] for p in phase_usage.values()),
+            "cache_read_input_tokens": sum(p["cache_read_input_tokens"] for p in phase_usage.values()),
+            "phases": {k: dict(v) for k, v in phase_usage.items()},
+        }
+
+    def on_step_for(phase_name: str):
+        def _cb(steps, u):
+            phase_usage[phase_name] = {
+                "input_tokens": int(u.get("input_tokens") or 0),
+                "output_tokens": int(u.get("output_tokens") or 0),
+                "cache_read_input_tokens": int(u.get("cache_read_input_tokens") or 0),
+            }
+            _persist_progress(stage, steps=_reindex_steps(phase_steps + [steps]), usage=combined_usage())
+        return _cb
+
+    def persist_reading_and_review(*, zoom_blobs: dict[str, bytes] | None = None):
+        with engine.begin() as conn:
+            if not live_stage(conn, stage):
+                return False
+            if zoom_blobs:
+                manifest["images"].update({k: put_bytes(conn, v).hex() for k, v in zoom_blobs.items()})
+            r_sha = put_bytes(conn, encode_json(reading_spec)) if reading_spec is not None else reading_sha_bytes
+            d_sha = put_bytes(conn, encode_json(review_diff)) if review_diff is not None else review_diff_sha_bytes
+            out_sha = put_bytes(conn, encode_json(manifest))
+            conn.execute(
+                text("""UPDATE dynamic_run SET
+                    reading_sha=:rsha, reading_version=:rver, review_diff_sha=:dsha
+                    WHERE task_id=:task"""),
+                {"rsha": r_sha, "rver": reading_version, "dsha": d_sha, "task": stage["task_id"]},
+            )
+            conn.execute(text("UPDATE task_stage SET output_sha=:out WHERE id=:id"), {"out": out_sha, "id": stage["id"]})
+            return r_sha, d_sha
+
+    outcome: dict[str, Any] | None = None
+    fallback_to_legacy = pipeline_mode == "legacy"
+
+    if not fallback_to_legacy:
+        if prev_reading_spec is not None and row["answer_text"]:
+            updates = parse_confirmation_updates(row["answer_text"], prev_reading_spec, review_diff=prev_review_diff)
+            reading_spec = apply_user_confirmation_to_reading_spec(
+                prev_reading_spec,
+                row["answer_text"],
+                updates,
+                drawing=drawing,
+            )
+            reading_version = int(reading_spec["version"])
+            review_diff = prev_review_diff
+            res_pair = persist_reading_and_review()
+            if res_pair is False:
+                return False
+            reading_sha_bytes, review_diff_sha_bytes = res_pair
+            phase_steps.append([
+                {
+                    "index": 1,
+                    "kind": "reading_revised",
+                    "summary": f"已采纳人工确认并升级读图规格至 v{reading_version}",
+                    "elapsed_ms": 0,
+                }
+            ])
+        else:
+            read_res = run_reading_phase(
+                drawing=drawing,
+                client=client,
+                user_hint=row["user_hint"],
+                confirmation_answer=row["answer_text"],
+                max_steps=min(config.max_steps, 6),
+                on_step=on_step_for("reading"),
+            )
+            phase_usage["reading"] = {k: int((read_res.get("usage") or {}).get(k) or 0) for k in phase_usage["reading"]}
+            phase_zooms.update(read_res.get("zooms") or {})
+            if read_res["status"] == "needs_confirmation":
+                outcome = {
+                    **read_res,
+                    "steps": _reindex_steps(phase_steps + [read_res.get("steps") or []]),
+                    "usage": combined_usage(),
+                }
+            elif read_res["status"] != "succeeded":
+                if pipeline_mode == "gate":
+                    return fail_dynamic_stage(
+                        stage,
+                        read_res.get("error") or "读图阶段未能产出合法 reading_spec",
+                        steps=_reindex_steps([read_res.get("steps") or []]),
+                        usage=combined_usage(),
+                    )
+                logger.warning("reading_failed in shadow mode for task=%s: %s", stage["task_id"], read_res.get("error"))
+                if read_res["status"] != "reading_skipped_legacy_tool":
+                    phase_steps.append(read_res.get("steps") or [])
+                fallback_to_legacy = True
+            else:
+                reading_spec = read_res["reading_spec"]
+                reading_version = int(reading_spec["version"])
+                phase_steps.append(read_res.get("steps") or [])
+                if reviewer_config is not None:
+                    rev_res = run_reviewer_crosscheck(
+                        reviewer_config,
+                        drawing,
+                        reading_spec,
+                        client_factory=make_client,
+                    )
+                    review_diff = rev_res["review_diff"]
+                    phase_usage["review"] = {k: int((rev_res.get("usage") or {}).get(k) or 0) for k in phase_usage["review"]}
+                    phase_zooms.update(rev_res.get("crop_images") or {})
+                    phase_steps.append([
+                        {
+                            "index": 1,
+                            "kind": "review_crosscheck",
+                            "summary": f"评审盲读完成（{reviewer_config.model_name}）：结论 {review_diff.get('status')}",
+                            "elapsed_ms": int((rev_res.get("usage") or {}).get("elapsed_ms") or 0),
+                        }
+                    ])
+                res_pair = persist_reading_and_review(zoom_blobs=phase_zooms)
+                if res_pair is False:
+                    return False
+                reading_sha_bytes, review_diff_sha_bytes = res_pair
+
+                if pipeline_mode == "gate" and outcome is None:
+                    all_conflicts = list((review_diff or {}).get("conflicts") or []) + list(reading_spec.get("conflicts") or [])
+                    rev_bad = bool(review_diff and review_diff.get("status") in ("disputed", "reviewer_error"))
+                    if all_conflicts or rev_bad:
+                        if not all_conflicts:
+                            all_conflicts = [{"id": "review", "desc": "评审模型返回异常", "detail": review_diff.get("status")}]
+                        first_crop = next((c.get("crop_image_key") for c in all_conflicts if c.get("crop_image_key")), None)
+                        if not first_crop or first_crop not in manifest["images"]:
+                            first_crop = next(iter(manifest["images"].keys()), "page-1")
+                        first_page = int((all_conflicts[0].get("page") if all_conflicts else 1) or 1)
+                        outcome = {
+                            "status": "needs_confirmation",
+                            "pending_question": {
+                                "kind": "reading_review_conflict",
+                                "question": f"读图自洽或评审交叉复核发现 {len(all_conflicts)} 项分歧，请核对图纸后输入确认值（例如 D1=848 或「确认按原图执行」）：",
+                                "page": first_page,
+                                "image_key": first_crop,
+                                "choices": ["确认按建模读数执行", "按评审读数修正"],
+                                "conflicts": all_conflicts,
+                            },
+                            "steps": _reindex_steps(phase_steps),
+                            "zooms": phase_zooms,
+                            "usage": combined_usage(),
+                            "actual_model": read_res.get("actual_model") or config.model_name,
+                            "job_code": None,
+                        }
+
+        if outcome is None and not fallback_to_legacy and reading_spec is not None:
+            mod_res = run_modeling_phase(
+                drawing=drawing,
+                reading_spec=reading_spec,
+                client=client,
+                cad_executor=executor,
+                user_hint=row["user_hint"],
+                confirmation_answer=row["answer_text"],
+                existing_zooms={k: v for k, v in phase_zooms.items() if k.startswith("zoom-")},
+                independent_verify_mode=pipeline_mode,
+                max_steps=config.max_steps,
+                on_step=on_step_for("modeling"),
+            )
+            phase_usage["modeling"] = {k: int((mod_res.get("usage") or {}).get(k) or 0) for k in phase_usage["modeling"]}
+            combined_zooms = {**phase_zooms, **(mod_res.get("zooms") or {})}
+            outcome = {
+                **mod_res,
+                "steps": _reindex_steps(phase_steps + [mod_res.get("steps") or []]),
+                "zooms": combined_zooms,
+                "usage": combined_usage(),
+            }
+
+    if outcome is None:
+        outcome = run_drawing_agent(
+            drawing=drawing,
+            client=client,
+            cad_executor=executor,
+            user_hint=row["user_hint"],
+            confirmation_answer=row["answer_text"],
+            max_steps=config.max_steps,
+            on_step=on_step_for("modeling"),
+        )
+        phase_usage["modeling"] = {k: int((outcome.get("usage") or {}).get(k) or 0) for k in phase_usage["modeling"]}
+        outcome = {
+            **outcome,
+            "steps": _reindex_steps(phase_steps + [outcome.get("steps") or []]),
+            "usage": combined_usage(),
+        }
 
     if outcome["status"] == "needs_confirmation":
         with engine.begin() as conn:
@@ -200,6 +488,9 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         html_sha256=html_sha_hex,
         job_sha256=job_sha_hex,
         usage=outcome["usage"],
+        reading_spec=reading_spec,
+        review_diff=review_diff,
+        reviewer_model_name=reviewer_config.model_name if reviewer_config else None,
     )
     report_sha_hex = hashlib.sha256(report_bytes).hexdigest()
 

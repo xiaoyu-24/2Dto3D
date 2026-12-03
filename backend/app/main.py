@@ -14,10 +14,11 @@ from app.auth import (
     logout_user,
     require_member_access,
     require_owner_if_own,
+    require_workspace_access,
 )
 from app.db import engine, one, rows
-from app.ingest import MAX_PDF_BYTES, accept_file, create_batch
 from app.dynamic_routes import router as dynamic_router
+from app.ingest import MAX_PDF_BYTES, accept_file, create_batch
 from app.m1_routes import router as m1_router
 from app.m2_routes import router as m2_router
 from app.m2_versions import router as version_router
@@ -56,6 +57,7 @@ class LoginInput(BaseModel):
 
 class BatchInput(BaseModel):
     request_key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,96}$")
+    is_eval: bool = False
 
 
 @app.get("/api/health")
@@ -80,110 +82,167 @@ def me(user: SessionUser):
     return user
 
 
-@app.get("/api/projects")
-def projects(user: User):
-    with engine.connect() as conn:
-        return rows(
-            conn,
-            """SELECT p.id,p.name,m.role,
-                      CASE WHEN m.role='admin' THEN 'all' ELSE m.view_scope END AS view_scope
-               FROM project p
-               JOIN project_member m ON m.project_id=p.id
-               WHERE m.user_id=:user ORDER BY p.id""",
-            user=user["id"],
-        )
-
-
-@app.post("/api/projects/{project_id}/batches")
-def new_batch(project_id: int, data: BatchInput, user: User):
-    return create_batch(project_id, user["id"], data.request_key)
-
-
 def _iso_utc(value):
     return value.isoformat(timespec="seconds") + "Z" if hasattr(value, "isoformat") else value
 
 
-@app.get("/api/projects/{project_id}/batches")
-def batches(project_id: int, user: User):
+def _list_batches(
+    user_id: int,
+    *,
+    project_id: int | None = None,
+    include_eval: bool = False,
+    eval_only: bool = False,
+):
     with engine.connect() as conn:
-        access = require_member_access(conn, project_id, user["id"])
+        if project_id is None:
+            access = require_workspace_access(conn, user_id)
+            ws_id = access["workspace_id"]
+        else:
+            access = require_member_access(conn, project_id, user_id)
+            ws_id = int(project_id)
         owner_clause = "AND upload_batch.user_id=:uid" if access["view_scope"] == "own" else ""
+        if eval_only:
+            eval_clause = "AND upload_batch.is_eval=TRUE"
+        elif include_eval:
+            eval_clause = ""
+        else:
+            eval_clause = "AND upload_batch.is_eval=FALSE"
         items = rows(
             conn,
-            f"""SELECT id,user_id,created_at FROM upload_batch
-                WHERE project_id=:project {owner_clause}
+            f"""SELECT id,user_id,is_eval,created_at FROM upload_batch
+                WHERE project_id=:project {owner_clause} {eval_clause}
                   AND EXISTS (
                     SELECT 1 FROM source_file f
                     JOIN product_task t ON t.source_id=f.id AND t.scope_key='file'
                     WHERE f.batch_id=upload_batch.id AND t.deleted_at IS NULL
                   )
                 ORDER BY id DESC LIMIT 100""",
-            project=project_id,
-            uid=user["id"],
+            project=ws_id,
+            uid=user_id,
         )
-    return [{"id": row["id"], "user_id": row["user_id"], "created_at": _iso_utc(row["created_at"])} for row in items]
+    return [
+        {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "is_eval": bool(row["is_eval"]),
+            "created_at": _iso_utc(row["created_at"]),
+        }
+        for row in items
+    ]
+
+
+@app.post("/api/batches")
+def new_global_batch(data: BatchInput, user: User):
+    return create_batch(None, user["id"], data.request_key, is_eval=data.is_eval)
+
+
+@app.get("/api/batches")
+def global_batches(user: User, include_eval: bool = False, eval_only: bool = False):
+    return _list_batches(user["id"], include_eval=include_eval, eval_only=eval_only)
+
+
+@app.post("/api/projects/{project_id}/batches")
+def new_batch(project_id: int, data: BatchInput, user: User):
+    return create_batch(project_id, user["id"], data.request_key, is_eval=data.is_eval)
+
+
+@app.get("/api/projects/{project_id}/batches")
+def batches(project_id: int, user: User, include_eval: bool = False, eval_only: bool = False):
+    return _list_batches(user["id"], project_id=project_id, include_eval=include_eval, eval_only=eval_only)
 
 
 @app.post("/api/batches/{batch_id}/files", status_code=202)
-def upload(batch_id: int, user: User,
-           client_file_key: Annotated[str, Form(pattern=r"^[A-Za-z0-9_-]{1,96}$")],
-           file: Annotated[UploadFile, File()],
-           workflow: Annotated[Literal["m1", "m2", "dynamic"], Form()] = "m1",
-           user_hint: Annotated[str | None, Form(max_length=1000)] = None,
-           profile_id: Annotated[int | None, Form(gt=0)] = None):
+def upload(
+    batch_id: int,
+    user: User,
+    client_file_key: Annotated[str, Form(pattern=r"^[A-Za-z0-9_-]{1,96}$")],
+    file: Annotated[UploadFile, File()],
+    workflow: Annotated[Literal["m1", "m2", "dynamic"], Form()] = "m1",
+    user_hint: Annotated[str | None, Form(max_length=1000)] = None,
+    profile_id: Annotated[int | None, Form(gt=0)] = None,
+    reviewer_profile_id: Annotated[int | None, Form(gt=0)] = None,
+    disable_reviewer: Annotated[bool, Form()] = False,
+):
     filename = (file.filename or "drawing.pdf").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255:
         raise HTTPException(422, "文件名长度须为 1–255 个字符")
-    return accept_file(batch_id, user["id"], client_file_key, filename,
-                       file.file.read(MAX_PDF_BYTES + 1), workflow, user_hint=user_hint, profile_id=profile_id)
+    return accept_file(
+        batch_id,
+        user["id"],
+        client_file_key,
+        filename,
+        file.file.read(MAX_PDF_BYTES + 1),
+        workflow,
+        user_hint=user_hint,
+        profile_id=profile_id,
+        reviewer_profile_id=reviewer_profile_id,
+        disable_reviewer=disable_reviewer,
+    )
 
 
 @app.get("/api/batches/{batch_id}")
 def batch_detail(batch_id: int, user: User):
     with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
-        batch = one(conn, "SELECT id,project_id,user_id,created_at FROM upload_batch WHERE id=:id", id=batch_id)
+        batch = one(
+            conn,
+            "SELECT id,project_id,user_id,is_eval,created_at FROM upload_batch WHERE id=:id",
+            id=batch_id,
+        )
         if not batch:
             raise HTTPException(404, "批次不存在")
-        access = require_member_access(conn, batch["project_id"], user["id"])
+        access = require_workspace_access(conn, user["id"])
         require_owner_if_own(access, batch["user_id"], user["id"], detail="批次不存在")
-        files = rows(conn, """SELECT f.id,f.filename,LOWER(HEX(f.sha)) AS sha256,f.state AS receipt,
-            JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.workflow')) AS workflow,
-            JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.source_kind')) AS source_kind,
-            t.id AS task_id,t.state,r.part_number,r.provider_name,r.model_name,s.state AS stage_state,s.attempts,s.error_text,
-            v.id AS version_id,v.version
-            FROM source_file f JOIN product_task t ON t.source_id=f.id AND t.scope_key='file'
-            JOIN task_stage s ON s.id=(SELECT MAX(id) FROM task_stage WHERE task_id=t.id)
-            LEFT JOIN dynamic_run r ON r.task_id=t.id
-            LEFT JOIN m2_version v ON v.task_id=t.id
-            WHERE f.batch_id=:id AND t.deleted_at IS NULL ORDER BY f.id""", id=batch_id)
-        products = rows(conn, """SELECT t.source_id,t.id AS task_id,p.part_number,t.state,q.state AS stage_state,q.error_text,
-            v.id AS version_id,v.version FROM m2_product p JOIN product_task t ON t.id=p.task_id
-            JOIN source_file f ON f.id=t.source_id LEFT JOIN m2_version v ON v.task_id=t.id
-            JOIN task_stage q ON q.id=(SELECT MAX(id) FROM task_stage WHERE task_id=t.id)
-            WHERE f.batch_id=:id AND t.deleted_at IS NULL ORDER BY t.id""", id=batch_id)
+        files = rows(
+            conn,
+            """SELECT f.id,f.filename,LOWER(HEX(f.sha)) AS sha256,f.state AS receipt,
+               JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.workflow')) AS workflow,
+               JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.source_kind')) AS source_kind,
+               t.id AS task_id,t.state,r.part_number,r.provider_name,r.model_name,s.state AS stage_state,s.attempts,s.error_text,
+               v.id AS version_id,v.version
+               FROM source_file f JOIN product_task t ON t.source_id=f.id AND t.scope_key='file'
+               JOIN task_stage s ON s.id=(SELECT MAX(id) FROM task_stage WHERE task_id=t.id)
+               LEFT JOIN dynamic_run r ON r.task_id=t.id
+               LEFT JOIN m2_version v ON v.task_id=t.id
+               WHERE f.batch_id=:id AND t.deleted_at IS NULL ORDER BY f.id""",
+            id=batch_id,
+        )
+        products = rows(
+            conn,
+            """SELECT t.source_id,t.id AS task_id,p.part_number,t.state,q.state AS stage_state,q.error_text,
+               v.id AS version_id,v.version FROM m2_product p JOIN product_task t ON t.id=p.task_id
+               JOIN source_file f ON f.id=t.source_id LEFT JOIN m2_version v ON v.task_id=t.id
+               JOIN task_stage q ON q.id=(SELECT MAX(id) FROM task_stage WHERE task_id=t.id)
+               WHERE f.batch_id=:id AND t.deleted_at IS NULL ORDER BY t.id""",
+            id=batch_id,
+        )
     grouped = {file["id"]: [] for file in files}
     for product in products:
         if product["source_id"] in grouped:
             grouped[product["source_id"]].append(product)
     batch_dict = dict(batch)
+    batch_dict["is_eval"] = bool(batch_dict.get("is_eval"))
     batch_dict["created_at"] = _iso_utc(batch_dict.get("created_at"))
     return {**batch_dict, "files": [{**file, "products": grouped[file["id"]]} for file in files]}
 
 
 def authorized_task(conn, task_id: int, user_id: int):
-    task = one(conn, """SELECT t.id,t.state,f.filename,b.project_id,b.user_id AS owner_user_id,s.id AS stage_id,s.state AS stage_state,
-        s.attempts,s.error_text,LOWER(HEX(s.input_sha)) AS sha256,s.output_sha,
-        JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.workflow')) AS workflow,
-        COALESCE(p.part_number, r.part_number) AS part_number
-        FROM product_task t JOIN source_file f ON f.id=t.source_id
-        JOIN upload_batch b ON b.id=f.batch_id LEFT JOIN m2_product p ON p.task_id=t.id
-        LEFT JOIN dynamic_run r ON r.task_id=t.id
-        JOIN product_task shared ON shared.source_id=f.id AND shared.scope_key='file'
-        JOIN task_stage s ON s.id=(SELECT MIN(id) FROM task_stage WHERE task_id=shared.id)
-        WHERE t.id=:id AND t.deleted_at IS NULL""", id=task_id)
+    task = one(
+        conn,
+        """SELECT t.id,t.state,f.filename,b.project_id,b.user_id AS owner_user_id,s.id AS stage_id,s.state AS stage_state,
+           s.attempts,s.error_text,LOWER(HEX(s.input_sha)) AS sha256,s.output_sha,
+           JSON_UNQUOTE(JSON_EXTRACT(f.selection_json,'$.workflow')) AS workflow,
+           COALESCE(p.part_number, r.part_number) AS part_number
+           FROM product_task t JOIN source_file f ON f.id=t.source_id
+           JOIN upload_batch b ON b.id=f.batch_id LEFT JOIN m2_product p ON p.task_id=t.id
+           LEFT JOIN dynamic_run r ON r.task_id=t.id
+           JOIN product_task shared ON shared.source_id=f.id AND shared.scope_key='file'
+           JOIN task_stage s ON s.id=(SELECT MIN(id) FROM task_stage WHERE task_id=shared.id)
+           WHERE t.id=:id AND t.deleted_at IS NULL""",
+        id=task_id,
+    )
     if not task:
         raise HTTPException(404, "任务不存在")
-    access = require_member_access(conn, task["project_id"], user_id)
+    access = require_workspace_access(conn, user_id)
     require_owner_if_own(access, task["owner_user_id"], user_id, detail="任务不存在")
     return dict(task)
 
@@ -204,9 +263,13 @@ def task_detail(task_id: int, user: User):
 def task_events(task_id: int, user: User, after: Annotated[int, Query(ge=0)] = 0):
     with engine.connect() as conn:
         authorized_task(conn, task_id, user["id"])
-        events = rows(conn, """SELECT e.id,e.kind,e.fence,e.detail,e.created_at,s.stage_name FROM stage_event e
-            JOIN task_stage s ON s.id=e.stage_id WHERE s.task_id=:task AND e.id>:after ORDER BY e.id LIMIT 100""",
-                      task=task_id, after=after)
+        events = rows(
+            conn,
+            """SELECT e.id,e.kind,e.fence,e.detail,e.created_at,s.stage_name FROM stage_event e
+               JOIN task_stage s ON s.id=e.stage_id WHERE s.task_id=:task AND e.id>:after ORDER BY e.id LIMIT 100""",
+            task=task_id,
+            after=after,
+        )
     return [{**row, "detail": json.loads(row["detail"])} for row in events]
 
 

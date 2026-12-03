@@ -4,35 +4,65 @@ import json
 from fastapi import HTTPException
 from sqlalchemy import text
 
-from app.auth import require_member_access, require_owner_if_own
+from app.auth import require_member_access, require_owner_if_own, require_workspace_access
 from app.db import engine, one
 from app.drawing_input import detect_source_kind
+from app.model_config import resolve_and_validate_reviewer_selection
 
 MAX_PDF_BYTES = 32 * 1024 * 1024
 
 
 def put_bytes(conn, body: bytes):
     sha = hashlib.sha256(body).digest()
-    conn.execute(text("""INSERT INTO file_bytes (sha,byte_count,body) VALUES (:sha,:size,:body)
-        ON DUPLICATE KEY UPDATE sha=file_bytes.sha"""), {"sha": sha, "size": len(body), "body": body})
+    conn.execute(
+        text(
+            """INSERT INTO file_bytes (sha,byte_count,body) VALUES (:sha,:size,:body)
+               ON DUPLICATE KEY UPDATE sha=file_bytes.sha"""
+        ),
+        {"sha": sha, "size": len(body), "body": body},
+    )
     return sha
 
 
-def create_batch(project_id: int, user_id: int, request_key: str):
+def create_batch(project_id: int | None, user_id: int, request_key: str, *, is_eval: bool = False):
     with engine.begin() as conn:
-        access = require_member_access(conn, project_id, user_id, write=True)
-        conn.execute(text("""INSERT INTO upload_batch (project_id,user_id,request_key)
-            VALUES (:project,:user,:key) ON DUPLICATE KEY UPDATE id=upload_batch.id"""),
-            {"project": project_id, "user": user_id, "key": request_key.encode()})
-        batch = one(conn, """SELECT id,project_id,user_id FROM upload_batch
-            WHERE project_id=:project AND request_key=:key""",
-            project=project_id, key=request_key.encode())
+        if project_id is None:
+            access = require_workspace_access(conn, user_id, write=True)
+            ws_id = access["workspace_id"]
+        else:
+            access = require_member_access(conn, project_id, user_id, write=True)
+            ws_id = int(project_id)
+        conn.execute(
+            text(
+                """INSERT INTO upload_batch (project_id,user_id,request_key,is_eval)
+                   VALUES (:project,:user,:key,:is_eval)
+                   ON DUPLICATE KEY UPDATE id=upload_batch.id"""
+            ),
+            {"project": ws_id, "user": user_id, "key": request_key.encode(), "is_eval": bool(is_eval)},
+        )
+        batch = one(
+            conn,
+            """SELECT id,project_id,user_id,is_eval FROM upload_batch
+               WHERE project_id=:project AND request_key=:key""",
+            project=ws_id,
+            key=request_key.encode(),
+        )
         require_owner_if_own(access, batch["user_id"], user_id, detail="批次不存在")
-    return {"id": batch["id"], "project_id": batch["project_id"]}
+    return {"id": batch["id"], "project_id": batch["project_id"], "is_eval": bool(batch["is_eval"])}
 
 
-def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str, body: bytes,
-                workflow="m1", user_hint: str | None = None, profile_id: int | None = None):
+def accept_file(
+    batch_id: int,
+    user_id: int,
+    client_file_key: str,
+    filename: str,
+    body: bytes,
+    workflow="m1",
+    user_hint: str | None = None,
+    profile_id: int | None = None,
+    reviewer_profile_id: int | None = None,
+    disable_reviewer: bool = False,
+):
     if len(body) > MAX_PDF_BYTES:
         raise HTTPException(413, "上传文件不能超过 32 MiB")
     if workflow == "dynamic":
@@ -52,23 +82,36 @@ def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str
         batch = one(conn, "SELECT project_id, user_id FROM upload_batch WHERE id=:id", id=batch_id)
         if not batch:
             raise HTTPException(404, "批次不存在")
-        access = require_member_access(conn, batch["project_id"], user_id, write=True)
+        access = require_workspace_access(conn, user_id, write=True)
         require_owner_if_own(access, batch["user_id"], user_id, detail="批次不存在")
         provider_name = None
-        if workflow == "dynamic" and profile_id is not None:
-            prof = one(
+        reviewer_cfg = None
+        if workflow == "dynamic":
+            if profile_id is not None:
+                prof = one(
+                    conn,
+                    "SELECT id,name FROM project_model_profile WHERE id=:id AND project_id=:p AND enabled=TRUE",
+                    id=profile_id,
+                    p=batch["project_id"],
+                )
+                if not prof:
+                    raise HTTPException(422, "所选模型供应商不存在或未启用")
+                provider_name = prof["name"]
+            reviewer_cfg = resolve_and_validate_reviewer_selection(
                 conn,
-                "SELECT id,name FROM project_model_profile WHERE id=:id AND project_id=:p AND enabled=TRUE",
-                id=profile_id,
-                p=batch["project_id"],
+                batch["project_id"],
+                modeling_profile_id=profile_id,
+                reviewer_profile_id=reviewer_profile_id,
+                disable_reviewer=disable_reviewer,
             )
-            if not prof:
-                raise HTTPException(422, "所选模型供应商不存在或未启用")
-            provider_name = prof["name"]
         # Serialize only this batch. No source or queue row can escape this transaction.
         one(conn, "SELECT id FROM upload_batch WHERE id=:id FOR UPDATE", id=batch_id)
-        source = one(conn, """SELECT id,sha FROM source_file
-            WHERE batch_id=:batch AND client_file_key=:key""", batch=batch_id, key=client_file_key.encode())
+        source = one(
+            conn,
+            "SELECT id,sha FROM source_file WHERE batch_id=:batch AND client_file_key=:key",
+            batch=batch_id,
+            key=client_file_key.encode(),
+        )
         reused = source is not None
         if source:
             if source["sha"] != sha:
@@ -79,32 +122,82 @@ def accept_file(batch_id: int, user_id: int, client_file_key: str, filename: str
             selection = {"workflow": workflow} if workflow in ("m2", "dynamic") else {}
             if workflow == "dynamic":
                 selection["source_kind"] = source_kind
-            source_id = conn.execute(text("""INSERT INTO source_file
-                (batch_id,client_file_key,filename,sha,selection_json,state)
-                VALUES (:batch,:key,:filename,:sha,:selection,'accepted')"""),
-                {"batch": batch_id, "key": client_file_key.encode(), "filename": filename, "sha": sha,
-                 "selection": json.dumps(selection, ensure_ascii=False)}).lastrowid
-            task_id = conn.execute(text("""INSERT INTO product_task (source_id,scope_key,state,budget_cny)
-                SELECT :source,'file','queued',p.version_budget_cny FROM project p WHERE p.id=:project"""),
-                {"source": source_id, "project": batch["project_id"]}).lastrowid
+            source_id = conn.execute(
+                text(
+                    """INSERT INTO source_file
+                       (batch_id,client_file_key,filename,sha,selection_json,state)
+                       VALUES (:batch,:key,:filename,:sha,:selection,'accepted')"""
+                ),
+                {
+                    "batch": batch_id,
+                    "key": client_file_key.encode(),
+                    "filename": filename,
+                    "sha": sha,
+                    "selection": json.dumps(selection, ensure_ascii=False),
+                },
+            ).lastrowid
+            task_id = conn.execute(
+                text(
+                    """INSERT INTO product_task (source_id,scope_key,state,budget_cny)
+                       SELECT :source,'file','queued',p.version_budget_cny FROM project p WHERE p.id=:project"""
+                ),
+                {"source": source_id, "project": batch["project_id"]},
+            ).lastrowid
             if workflow == "dynamic":
-                conn.execute(text("""INSERT INTO dynamic_run
-                    (task_id,project_id,profile_id,provider_name,source_kind,user_hint,steps_json)
-                    VALUES (:task,:project,:profile_id,:provider_name,:kind,:hint,'[]')"""),
-                    {"task": task_id, "project": batch["project_id"], "profile_id": profile_id,
-                     "provider_name": provider_name, "kind": source_kind, "hint": hint})
+                conn.execute(
+                    text(
+                        """INSERT INTO dynamic_run
+                           (task_id,project_id,profile_id,provider_name,
+                            reviewer_profile_id,reviewer_provider_name,reviewer_model_protocol,reviewer_model_name,
+                            source_kind,user_hint,steps_json)
+                           VALUES (:task,:project,:profile_id,:provider_name,
+                                   :r_profile_id,:r_provider_name,:r_protocol,:r_model_name,
+                                   :kind,:hint,'[]')"""
+                    ),
+                    {
+                        "task": task_id,
+                        "project": batch["project_id"],
+                        "profile_id": profile_id,
+                        "provider_name": provider_name,
+                        "r_profile_id": reviewer_cfg.profile_id if reviewer_cfg else None,
+                        "r_provider_name": (reviewer_cfg.provider_name or reviewer_cfg.model_name) if reviewer_cfg else None,
+                        "r_protocol": reviewer_cfg.protocol if reviewer_cfg else None,
+                        "r_model_name": reviewer_cfg.model_name if reviewer_cfg else None,
+                        "kind": source_kind,
+                        "hint": hint,
+                    },
+                )
             gen = "dynamic-v1" if workflow == "dynamic" else "pypdf-v1"
             idem = hashlib.sha256(f"{task_id}:{initial_stage}:{sha.hex()}:{gen}".encode()).digest()
-            stage_id = conn.execute(text("""INSERT INTO task_stage
-                (task_id,stage_name,idem_key,input_sha,state)
-                VALUES (:task,:stage_name,:idem,:sha,'ready')"""),
-                {"task": task_id, "stage_name": initial_stage, "idem": idem, "sha": sha}).lastrowid
-            conn.execute(text("""INSERT INTO stage_event (stage_id,fence,kind,detail)
-                VALUES (:stage,0,'accepted',JSON_OBJECT('source_id',:source,'workflow',:workflow))"""),
-                {"stage": stage_id, "source": source_id, "workflow": workflow})
-        task = one(conn, """SELECT t.id AS task_id,s.id AS stage_id FROM product_task t
-            JOIN task_stage s ON s.id=(SELECT MIN(id) FROM task_stage WHERE task_id=t.id)
-            WHERE t.source_id=:source AND t.scope_key='file'""", source=source_id)
+            stage_id = conn.execute(
+                text(
+                    """INSERT INTO task_stage
+                       (task_id,stage_name,idem_key,input_sha,state)
+                       VALUES (:task,:stage_name,:idem,:sha,'ready')"""
+                ),
+                {"task": task_id, "stage_name": initial_stage, "idem": idem, "sha": sha},
+            ).lastrowid
+            conn.execute(
+                text(
+                    """INSERT INTO stage_event (stage_id,fence,kind,detail)
+                       VALUES (:stage,0,'accepted',JSON_OBJECT('source_id',:source,'workflow',:workflow))"""
+                ),
+                {"stage": stage_id, "source": source_id, "workflow": workflow},
+            )
+        task = one(
+            conn,
+            """SELECT t.id AS task_id,s.id AS stage_id FROM product_task t
+               JOIN task_stage s ON s.id=(SELECT MIN(id) FROM task_stage WHERE task_id=t.id)
+               WHERE t.source_id=:source AND t.scope_key='file'""",
+            source=source_id,
+        )
     # Leaving engine.begin() has committed; a failed commit never creates a receipt.
-    return {"status": "accepted", "message": "已接收", "batch_id": batch_id,
-            "source_id": source_id, **dict(task), "sha256": sha.hex(), "reused": reused}
+    return {
+        "status": "accepted",
+        "message": "已接收",
+        "batch_id": batch_id,
+        "source_id": source_id,
+        **dict(task),
+        "sha256": sha.hex(),
+        "reused": reused,
+    }

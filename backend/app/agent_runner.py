@@ -1,13 +1,21 @@
 import base64
+import inspect
 import json
+import os
 import re
 import time
 from typing import Any, Callable
 
 from app.deepseek_client import DeepSeekAPIError
 from app.drawing_input import PreparedDrawing, encode_vision_image
+from app.reading_spec import format_reading_spec_for_modeling, normalize_and_validate_reading_spec
 
 MAX_ZOOMS = 4
+
+
+def get_reading_pipeline_mode() -> str:
+    mode = os.environ.get("READING_PIPELINE_MODE", "shadow").strip().lower()
+    return mode if mode in ("shadow", "gate", "legacy") else "shadow"
 
 SYSTEM_PROMPT = """你是一位资深的机械 CAD 建模工程师，负责执行 `drawing-to-html` 技能：把带尺寸的机械零件图、产品图、剖面图或三视图重建为可继续在 CAD 中编辑的封闭实体 STEP 与离线交互式单文件 3D HTML。
 
@@ -24,7 +32,15 @@ SYSTEM_PROMPT = """你是一位资深的机械 CAD 建模工程师，负责执�
      - `TITLE`: 中文零件/产品名称。
      - `SOURCE`: 图纸来源与单位说明（例如 `"安装板图 · 第 1 页 · mm"`）。
      - `EXPECTED_SOLIDS`: 整数，预期封闭实体总数。
-     - `LABELS`: 字典，将装配中每个 ASCII 部件路径映射为中文名称（如 `{"Plate": "安装板"}`）。
+     - `PART_MANIFEST`（**必需**）: 字典，声明装配中的**全部零件身份**，键为 `part_id`（必须匹配 `^[a-z][a-z0-9_]{1,47}$` 全小写 ASCII 蛇形标识，如 `"housing"`、`"coupling_nut"`、`"pins"`；**严禁大写字母、连字符 `-`、空格或中文**），值为 `{"label": "中文名称", "role": "<规范角色>", "expected_solids": <正整数>}`：
+       - **13 个允许 `role` 值**：`outer_shell`（塑胶胶壳/外模/本体）、`metal_shell`（金属壳/锁紧螺母/尾螺母/屏蔽壳）、`insulator`（PE 内模/绝缘针座）、`pin`（插针/插孔/端子/簧片）、`conductor`（铜导体/内转弯引线）、`cable_jacket`（线缆外被/护套）、`cable_core`（带绝缘层的分色芯线）、`shield`（编织屏蔽网/铝箔/排流线）、`seal`（O 形圈/线缆密封塞）、`sleeve`（热缩套管/防折护套）、`fastener`（卡箍/螺钉/焊脚固定片/压线扣）、`plate`（法兰板/安装板/中板隔片）、`other`（其他辅件）。
+       - 若有 NC 空针需要显式排除接通检查，仅可为 `role="pin"` 部件可选追加 `"expected_wired_solids": <整数>`。
+       - **常用标准推荐 `part_id` 词表**（同类常见件优先采用以下规范 ID，非常见特有部件再按小写蛇形自定义）：
+         - 主体与外壳：`housing`、`plug_body`、`overmold`、`inner_mold`、`insulator`、`metal_shell`、`cap`、`cover`、`flange_plate`、`midplate`
+         - 螺母与紧固/压接件：`coupling_nut`、`rear_nut`、`gland_nut`、`clamp`、`solder_tabs`、`splices`
+         - 触点与导体：`pins`、`contacts`、`terminals`、`sockets`、`center_pin`、`pin_l`、`pin_n`、`pin_e`、`conductors`、`plug_wires`、`socket_wires`
+         - 线缆与防护件：`cable_jacket`、`cable_shield`、`drain_wire`、`heat_shrinks`、`strain_relief`、`o_ring`、`cable_seal`、`core_<color>`（如 `core_red`、`core_black`、`core_blue`、`core_green`）
+     - `LABELS`（可选）: 与 `PART_MANIFEST` 保持一致，或省略由系统自动从 `PART_MANIFEST` 提取显示名。
      - `MATERIALS`（可选）: 字典，为关键部件显式指定 PBR 材质预设（可选值：`metal_nickel` 镀镍银灰金属、`metal_gold` 镀金/黄铜、`metal_copper` 铜导体、`metal_tin` 镀锡焊脚、`metal_dark` 深色阳极金属、`plastic_dark` 深色哑光塑胶、`plastic_color` 彩色/浅色塑胶、`cable_jacket` 线缆外被、`rubber` 橡胶密封圈/热缩管）；未指定时系统也会按部件名与 RGB 自动推断。
      - `HARNESS`（可选，长线束必需）: 声明均匀直线缆省略区间 `omit`、穿过截面的 `cable_parts`、`length_check`、`length_label`、`drawing_tolerance`、`diameter_check`、`break_style`（默认 `"continuous"` 连续省略不断开；**仅当 2D 图纸本身明确画了断线/折断波浪符号时才设为 `"broken"`**）与端部特写 `views`，以保留 1:1 真实全长连续 STEP 与完整显示网格，同时在 HTML 界面提供工具栏「省略」按钮一键切换省略总览与 1:1 真实全长。
      - `NOTES`（可选）: 字符串列表，说明试建尺寸、简化牙型或展示约定。
@@ -42,13 +58,13 @@ SYSTEM_PROMPT = """你是一位资深的机械 CAD 建模工程师，负责执�
 ## 3D 观看体验与工程建模规范（验收强门禁）
 1. **重复零件必须合并为功能部件组（严禁每根引脚拆成独立部件）**：
    - 同类型重复零件（例如排针/排母的 32 针/60 针插针、内簧片、焊脚、阵列定位柱、M12 的 8 根公针、同规格螺钉等）**严禁逐个循环 `assembly.add()` 拆成 10~65 个零散部件**！
-   - 必须使用 `cq.Compound.makeCompound(solids_list)` 将同类重复实体合并为 **1 个命名部件** 加入装配，例如：
-     - `assembly.add(cq.Compound.makeCompound(pin_solids), name="Pins", color=cq.Color(0.84, 0.68, 0.32))`
-     - `LABELS = {"Housing": "塑胶本体", "Pins": "镀金插针组 (32针)", "Contacts": "内簧片组 (32位)"}`
-   - 合并后每个实体依然是独立封闭实体，`EXPECTED_SOLIDS` 仍严格按**全部独立封闭实体总数**填写（如 1 + 32 = 33），同时 3D 查看器部件开关保持在 **2–12 个清晰易用的功能部件**（超过 16 个部件或同类编号部件超过 5 个会被系统自动拦截打回）。
+   - 必须使用 `cq.Compound.makeCompound(solids_list)` 将同类重复实体合并为 **1 个复数集合 `part_id` 部件**加入装配，并在 `PART_MANIFEST` 中写清总 `expected_solids`（仅当针数 ≤ 4 且各针功能语义不同，如国标三插 `pin_l`、`pin_n`、`pin_e` 时才允许拆成独立 ID）：
+     - `assembly.add(cq.Compound.makeCompound(pin_solids), name="pins", color=cq.Color(0.84, 0.68, 0.32))`
+     - `PART_MANIFEST = {"housing": {"label": "塑胶本体", "role": "outer_shell", "expected_solids": 1}, "pins": {"label": "镀金插针组 (32针)", "role": "pin", "expected_solids": 32}, "contacts": {"label": "内簧片组 (32位)", "role": "pin", "expected_solids": 32}}`
+   - 合并后每个实体依然是独立封闭实体，`EXPECTED_SOLIDS` 仍严格按**全部独立封闭实体总数**填写（如 1 + 32 + 32 = 65），同时 3D 查看器部件开关保持在 **2–12 个清晰易用的功能部件**（超过 16 个部件或同类编号部件超过 5 个会被系统自动拦截打回）。
 2. **长线束 / 线缆 / 网线类产品必须 1:1 真实全长建模并配置 `HARNESS`（全长同轴贯通 + HTML「省略」开关）**：
    - 若图纸标称总长 > 350 mm 且整体长宽比 > 12:1（例如 1000 mm、5000 mm、12100 mm 的线束或屏蔽网线），**严禁在建模时直接截短或断开线缆**，也**严禁输出无 `HARNESS` 的超长细线**（系统会自动拦截长宽比 > 12:1 且未配置 `HARNESS` 的模型）。
-   - **线缆全长同轴贯通（严禁端头假贴片，验收一票否决）**：如果线缆带有屏蔽层、填充物、多色绝缘芯线或铜导体，这些内部结构**必须从接头出线根部一直贯通延伸到线缆末端全长**，且**必须全部列入 `HARNESS['cable_parts']`**；同时外被和屏蔽层必须用 `.cut()` 掏空成环形管（或以减孔实体建填充层），绝不可做成实心绿棒并在 P2 末端只粘 1 mm 假贴片！请注意：**`HARNESS` 模式允许最多 48 个部件、允许 8 芯分色各自独立命名（如 `Core1`..`Core8`）**，不要误以为会超部件数量上限而偷懒删减贯通芯线或仅做单端贴片。
+   - **线缆全长同轴贯通（严禁端头假贴片，验收一票否决）**：如果线缆带有屏蔽层、填充物、多色绝缘芯线或铜导体，这些内部结构**必须沿线缆全长同轴贯通，并在每个接头端继续伸入接头内部、接到对应插脚或端子**，且**必须全部列入 `HARNESS['cable_parts']`**；同时外被和屏蔽层必须用 `.cut()` 掏空成环形管（或以减孔实体建填充层），绝不可做成实心绿棒并在 P2 末端只粘 1 mm 假贴片！请注意：**`HARNESS` 模式允许最多 48 个部件、允许 8 芯分色各自独立命名（如 `core_orange`、`core_blue`、`core_green`、`core_brown` 等全小写蛇形 ID）**，不要误以为会超部件数量上限而偷懒删减贯通芯线或仅做单端贴片。
    - **唯一规范做法（1:1 真实全长连续建模 + `HARNESS` 省略配置）**：始终按图纸 1:1 真实全长连续建模（STEP 与完整网格均不断开），并在顶层声明 `HARNESS = {"omit": [(x1,y1,z1), (x2,y2,z2)], "break_style": "continuous", "cable_parts": [...], "length_check": "...", "length_label": "含头总长", "drawing_tolerance": "± 100", "diameter_check": "...", "views": [{"id": "mating", "label": "P1 对插端", "target": [...], "direction": [...], "span": 23, "badge": True}, ...]}`。`omit` 两点须位于同一均匀直线缆段上，系统将校验全长均匀性与贯通一致性。**关于 `break_style` 的硬性规则**：仔细核对 2D 图纸主视图——**只有当图纸本身明确画了断线/双波浪/折断符号时**，才将 `"break_style"` 设为 `"broken"`（省略时中间断开并显示双波浪与同轴截面）；**只要图纸上画的是完整连续线缆（未画断线），一律使用默认 `"break_style": "continuous"`**（省略时左右两段无缝连续衔接、中间不断开、不显示双波浪），同时 HTML 底部工具栏提供「省略」开关按钮，支持随时一键切回 1:1 真实全长与端部特写。
 3. **工业级材质色板、多层色阶与几何质感细节**：
    - **禁止纯黑死黑 `(0,0,0)` 或全机使用同一个单调灰色**，同色系相邻零件应拉出明确明度差：
@@ -59,6 +75,13 @@ SYSTEM_PROMPT = """你是一位资深的机械 CAD 建模工程师，负责执�
 4. **工程物理合理性与图纸矛盾自审（禁止机械照抄不合理图面）**：
    - **三维空间与物理关系自洽**：动手建模前先确认三维结构真实合理——壳体/绝缘座/胶芯内只要装有插针、簧片或内芯，**必须真实 `.cut()` 掏空安装孔洞或内腔**；所有零件（焊脚、螺母、胶圈、屏蔽片）必须正确装配贴合，**严禁零件悬空漂浮或实心实体大面积互相穿插**（系统会在校验阶段自动拦截严重实体互穿和悬空部件）。
    - **主动审查图纸是否合理与自洽**：2D 工程图常存在省略表达（如只在一处画了剖面或接头内部仅示一侧）、笔误或版本差异。请像资深结构工程师一样独立判断：若发现**明显有违物理常识或图面自相矛盾**（例如分段尺寸相加不等于标称总长、线缆外径小于内部芯线束直径、对插头针数与接线表芯数冲突、关键尺寸前后不一致），次要标注不一致应写入 `NOTES` 明确提醒，导致三维物理结构无法自洽的关键冲突须调用 `request_user_confirmation` 主动向工程师提出质疑确认，绝不糊弄拼凑无效模型。
+   - **图纸未示的内部结构按行业常识补全（内部自查与导电连通门禁）**：包胶插头、包胶连接器和线束接头的 2D 图通常只画外形、不画内部接线，建模时必须按常识补全：
+     - 每根芯线从电缆伸入包胶或胶壳，末段剥去绝缘层，铜导体与对应插脚或端子的尾部贴合接触（间距 ≤ 0.05 mm）或少量嵌入（≤ 0.5 mm³）；包胶须用 `.cut()` 为插脚、芯线和导体切出通道，不能是实心整块。导体件在 `MATERIALS` 中设为 `metal_copper`、在 `PART_MANIFEST` 中设 `role="conductor"`。
+     - 常见类别：国标三插电源线的 L、N、E 插脚尾部分别接火线（棕）、零线（蓝）、地线（黄绿）导体；M12 包胶接头的公针或母针尾部接对应芯线；RJ45 水晶头的金属簧片压入对应芯线导体；D-SUB 焊杯接芯线导体。接线表标为空置（NC）的针位不接线。
+     - 器具端或母座画了插合孔时，孔内要建对应的金属接触簧片，同样接到导体。
+     - 配置了 `HARNESS` 时，`cable_parts` 中的各层只沿线缆轴线笔直伸入接头；接头内需要转弯或偏离轴线去接插脚的导线段建成独立部件（如 `plug_wires`、`socket_wires`、`p1_leads`），不要列入 `cable_parts`。
+     - 系统会在 `/build` 阶段自动执行通用几何内部自查：检查实体级悬空（阈值 0.10 mm）、虚拟剥离外包覆件后的插脚—导体接通状态（阈值 0.05 mm）及严重实体穿插（普通异部件 > 0.25 mm³ 且 > 25%，线芯间 > 0.05 mm³ 且 > 5%），任一项不通过即打回。
+     - 补全的结构必须写进 `NOTES`，格式为「图纸未示，按常识补全：…」。
 
 参考示例：
 ```python
@@ -69,18 +92,20 @@ PRODUCT = "Plate-40x24"
 TITLE = "单孔安装板"
 SOURCE = "安装板图 · 第 1 页 · mm"
 EXPECTED_SOLIDS = 1
-LABELS = {"Plate": "安装板"}
+PART_MANIFEST = {
+    "flange_plate": {"label": "安装板", "role": "plate", "expected_solids": 1},
+}
 NOTES = []
 
 def build():
     plate = (cq.Workplane("XY").box(40, 24, 6, centered=(True, True, False))
              .faces(">Z").workplane().hole(8))
     assembly = cq.Assembly(name=PRODUCT)
-    assembly.add(plate, name="Plate", color=cq.Color(0.52, 0.61, 0.62))
+    assembly.add(plate, name="flange_plate", color=cq.Color(0.52, 0.61, 0.62))
     return assembly
 
 def checks(parts):
-    plate = parts["Plate"]
+    plate = parts["flange_plate"]
     box = plate.BoundingBox()
     yield "长度 (mm)", 40, box.xlen, 0.001
     yield "宽度 (mm)", 24, box.ylen, 0.001
@@ -159,6 +184,88 @@ TOOLS = [
 ]
 
 
+SUBMIT_READING_SPEC_TOOL = {
+    "name": "submit_reading_spec",
+    "description": "完成结构化读图并冻结版本化工程规格 `reading-spec-v1`。提交前请核实所有 part_id（蛇形小写）、role、expected_solids、dimensions（含 bbox 归一化框）与技术要求。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "part_number": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string"},
+                    "source": {"type": "string", "enum": ["drawing", "user_confirmed", "inferred"]},
+                    "page": {"type": "integer", "minimum": 1},
+                    "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+                },
+                "required": ["value"],
+            },
+            "title": {"type": "string"},
+            "unit": {"type": "string"},
+            "views": {"type": "array", "items": {"type": "object"}},
+            "parts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "part_id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "role": {"type": "string"},
+                        "expected_solids": {"type": "integer", "minimum": 1},
+                        "source": {"type": "string", "enum": ["drawing", "user_confirmed", "inferred"]},
+                        "page": {"type": "integer", "minimum": 1},
+                        "bbox": {"type": "array", "items": {"type": "number"}},
+                    },
+                    "required": ["part_id", "label", "role", "expected_solids"],
+                },
+            },
+            "dimensions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "desc": {"type": "string"},
+                        "value": {"type": ["number", "null"]},
+                        "tol": {},
+                        "unit": {"type": "string"},
+                        "measure": {"type": "string", "enum": ["extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"]},
+                        "rank": {"type": ["string", "null"], "enum": ["min", "mid", "max", None]},
+                        "of": {},
+                        "to": {},
+                        "source": {"type": "string", "enum": ["drawing", "user_confirmed", "inferred"]},
+                        "page": {"type": "integer", "minimum": 1},
+                        "bbox": {"type": ["array", "null"]},
+                        "segment_ids": {"type": "array", "items": {"type": "string"}},
+                        "critical": {"type": "boolean"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["id", "desc", "measure"],
+                },
+            },
+            "technical_notes": {"type": "array", "items": {"type": "object"}},
+        },
+        "required": ["parts", "dimensions"],
+    },
+}
+
+READING_TOOLS = [TOOLS[0], TOOLS[1], SUBMIT_READING_SPEC_TOOL, TOOLS[3]]
+MODELING_TOOLS = TOOLS
+
+READING_SYSTEM_PROMPT = """你是一位严谨的机械图纸读图与尺寸结构化提取专家（仅负责精准读图，不编写 CAD 代码）。
+请根据提供的机械图纸整页图、PDF 矢量文字提取工具 `get_drawing_text` 与局部放大工具 `zoom_region`：
+1. 读取图号/料号、产品名称、单位，以及全部可见部件清单 `parts`：
+   - 每个 `part_id` 必须使用 `^[a-z][a-z0-9_]{1,47}$` 全小写蛇形标识（如 `plug_body`、`pins`、`conductors`）；
+   - `role` 仅允许从 13 个规范角色选用：`outer_shell`、`metal_shell`、`insulator`、`pin`、`conductor`、`cable_jacket`、`cable_core`、`shield`、`seal`、`sleeve`、`fastener`、`plate`、`other`；
+   - 原图直接示出的部件填 `source="drawing"`，未在原图直接画出、依常识推导的内部件填 `source="inferred"`。
+2. 提取关键几何与技术要求 `dimensions`（并尽量标出原图归一化 `[left, top, right, bottom]` 坐标框 `bbox`）：
+   - 只有可通过整体/部件包围盒、实体数、最小中心距、存在性、接触可靠测量的关键尺寸才设 `measure` 为 `extent`/`count`/`pitch`/`exists`/`touch`；
+   - 复杂倒角/圆角/配合/孔径局部特征请设为 `manual`；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
+   - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
+3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因）。
+4. 准备好后立即调用 `submit_reading_spec` 提交结构化规格；仅当遇到致命缺失尺寸或多规格无法裁决时才调用 `request_user_confirmation`。"""
+
+
 def _extract_python_code(text: str) -> str | None:
     match = re.search(r"```(?:python|py)\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
     return match.group(1).strip() if match else None
@@ -181,7 +288,10 @@ def render_acceptance_report(
     step_sha256: str,
     html_sha256: str,
     job_sha256: str,
-    usage: dict[str, int],
+    usage: dict[str, Any],
+    reading_spec: dict[str, Any] | None = None,
+    review_diff: dict[str, Any] | None = None,
+    reviewer_model_name: str | None = None,
 ) -> bytes:
     lines = [
         f"# 3D 转化验收报告 · {part_number}",
@@ -195,23 +305,134 @@ def render_acceptance_report(
         f"- 建模脚本 SHA-256：`{job_sha256}`",
         f"- 模型 Token 用量：输入 {usage.get('input_tokens', 0)} / 输出 {usage.get('output_tokens', 0)}",
     ]
+    if reading_spec:
+        cal = reading_spec.get("calibration_summary") or {}
+        src_counts: dict[str, int] = {}
+        for item in reading_spec.get("dimensions") or []:
+            s = str(item.get("source") or "drawing")
+            src_counts[s] = src_counts.get(s, 0) + 1
+        src_txt = " / ".join(f"{k}:{v}" for k, v in sorted(src_counts.items())) or "无"
+        lines.append(
+            f"- 读图规格：读图 v{reading_spec.get('version', 1)}（修订原因：`{reading_spec.get('revision_reason', 'initial_read')}`；"
+            f"矢量坐标校准 {cal.get('vector_calibrated', 0)}/{cal.get('total', 0)}；尺寸出处 {src_txt}）"
+        )
     if validation.get("engineering_checks"):
         lines.append("- 物理合理性校验：通过（无悬空部件、无严重实体互穿）")
-    lines += [
-        "",
-        "## 部件清单",
-        "",
-        "| STEP 部件名 | 显示名称 | 显示三角面数 |",
-        "|---|---|---:|",
-    ]
+    ia = validation.get("internal_audit") or {}
+    if ia:
+        elapsed_ms = int(ia.get("elapsed_ms") or 0)
+        skipped_pairs = int(ia.get("skipped_pairs") or 0)
+        budget_exceeded = bool(ia.get("contact_budget_exceeded"))
+        partial_notes: list[str] = []
+        if budget_exceeded:
+            partial_notes.append("接触图达到时间预算上限，存在未验证实体对")
+        if skipped_pairs > 0:
+            partial_notes.append(f"跳过 {skipped_pairs} 对")
+        if partial_notes:
+            lines.append(
+                f"- 几何内部自查：部分通过（{'；'.join(partial_notes)}；耗时 {elapsed_ms} ms）"
+            )
+        else:
+            lines.append(
+                f"- 几何内部自查：通过（无实体级悬空、无严重穿插；耗时 {elapsed_ms} ms）"
+            )
+        pcs = ia.get("pin_conductor_summary") or {}
+        total_pins = int(pcs.get("total_pins") or 0)
+        connected_pins = int(pcs.get("connected_pins") or 0)
+        if total_pins > 0 and connected_pins > 0:
+            lines.append(f"- 导电连通校验：通过（已确认 {connected_pins}/{total_pins} 个插脚实体接到导体）")
+        warnings = ia.get("interference_warnings") or []
+        if warnings:
+            warn_desc = "；".join(
+                f"{w['a']} 与 {w['b']} 重叠 {float(w['volume_mm3']):.3f} mm³（{float(w['ratio']) * 100:.1f}%）"
+                for w in warnings[:5]
+            )
+            lines.append(f"- 几何重叠预警（未阻断）：{warn_desc}")
+
+    iv = validation.get("independent_verification")
+    if reading_spec is not None or review_diff is not None or iv is not None:
+        lines += ["", "## 评审模型盲读结果", ""]
+        if review_diff:
+            lines.append(
+                f"- 评审模型：`{review_diff.get('reviewer_model') or reviewer_model_name or '未知'}`"
+                f"（家族：`{review_diff.get('reviewer_family') or 'unknown'}`） | 总结论：`{review_diff.get('status')}`"
+            )
+            pn_diff = review_diff.get("part_number_diff")
+            if pn_diff:
+                lines.append(
+                    f"- 料号双读：建模 `{pn_diff.get('modeling_value')}` vs 评审 `{pn_diff.get('reviewer_value')}` → `{pn_diff.get('status')}`"
+                )
+            item_diffs = review_diff.get("item_diffs") or []
+            if item_diffs:
+                lines += [
+                    "",
+                    "| 检查项 | 建模读数 | 评审读数 | 结论 |",
+                    "|---|---:|---:|---|",
+                ]
+                for it in item_diffs:
+                    lines.append(
+                        f"| `{it['id']}` {it['desc']} | {it.get('modeling_value')} | {it.get('reviewer_value')} | `{it.get('status')}` |"
+                    )
+        else:
+            lines.append("- 未绑定异家族评审模型，本次未执行二次盲读（仅单模型读图/建模）。")
+
+    if isinstance(iv, dict):
+        cnts = iv.get("counts") or {}
+        apr = iv.get("auto_pass_rate")
+        apr_txt = f"{apr * 100:.1f}%" if apr is not None else "N/A（无自动可测项）"
+        acr = float(iv.get("auto_checked_rate") or 0.0)
+        lines += [
+            "",
+            "## 平台独立 STEP 校验",
+            "",
+            f"- 校验模式：`{iv.get('mode', 'shadow')}`（读图规格 v{iv.get('reading_version', 1)}）",
+            f"- 自动可测覆盖率：{acr * 100:.1f}% | 自动项通过率：{apr_txt}",
+            f"- 5 态计数：通过 {cnts.get('verified_pass', 0)} / 未通过 {cnts.get('verified_fail', 0)} / 人工确认 {cnts.get('manual_required', 0)} / 未匹配零件 {cnts.get('unmatched', 0)} / 不适用 {cnts.get('not_applicable', 0)}",
+            f"- 声明：{iv.get('disclaimer') or '覆盖率基于已识别标注清单，不代表原图全部标注均已检出。'}",
+            "",
+            "| 检查项 | 出处 | 页码 / 坐标置信度 | 关联零件 | 期望 | 实测 | 结论 |",
+            "|---|---|---|---|---:|---:|---|",
+        ]
+        for row in iv.get("items") or []:
+            loc = f"P{row.get('page', 1)} · {row.get('bbox_confidence', 'low_confidence_vision')}"
+            lines.append(
+                f"| `{row.get('id')}` {row.get('desc')} | `{row.get('source', 'drawing')}` | `{loc}` | `{row.get('of') or '—'}` | "
+                f"{row.get('expected') if row.get('expected') is not None else '—'} | "
+                f"{row.get('measured') if row.get('measured') is not None else '—'} | `{row.get('status')}` |"
+            )
+
     labels = validation.get("part_labels") or {}
     triangles = validation.get("triangles_by_part") or {}
-    for key, label in labels.items():
-        lines.append(f"| `{key}` | {label} | {triangles.get(key, '—')} |")
+    part_manifest = validation.get("part_manifest")
+    if isinstance(part_manifest, dict) and part_manifest:
+        lines += [
+            "",
+            "## 部件清单",
+            "",
+            "| STEP 部件 ID | 显示名称 | 部件角色 | 实体数 | 显示三角面数 |",
+            "|---|---|---|---:|---:|",
+        ]
+        for key, spec in part_manifest.items():
+            spec_dict = spec if isinstance(spec, dict) else {}
+            label = labels.get(key) or spec_dict.get("label") or key
+            role = spec_dict.get("role") or "other"
+            solids_cnt = spec_dict.get("expected_solids", "—")
+            lines.append(f"| `{key}` | {label} | `{role}` | {solids_cnt} | {triangles.get(key, '—')} |")
+    else:
+        lines += [
+            "",
+            "## 部件清单",
+            "",
+            "| STEP 部件名 | 显示名称 | 显示三角面数 |",
+            "|---|---|---:|",
+        ]
+        for key, label in labels.items():
+            lines.append(f"| `{key}` | {label} | {triangles.get(key, '—')} |")
 
+    checks_heading = "## 建模脚本补充校验（model_extra）" if isinstance(iv, dict) else "## STEP 独立回读尺寸校验"
     lines += [
         "",
-        "## STEP 独立回读尺寸校验",
+        checks_heading,
         "",
         "| 校验项目 | 目标值 | 回读实测值 | 允许误差 | 结论 |",
         "|---|---:|---:|---:|---|",
@@ -231,15 +452,313 @@ def render_acceptance_report(
     return "\n".join(lines).encode("utf-8")
 
 
-def run_drawing_agent(
+def invoke_cad_executor(
+    cad_executor: Callable[..., dict[str, Any]],
+    code: str,
+    *,
+    reading_spec: dict[str, Any] | None = None,
+    independent_verify_mode: str = "shadow",
+) -> dict[str, Any]:
+    """Call `cad_executor` while staying compatible with legacy 1-arg test mocks."""
+    if reading_spec is None:
+        return cad_executor(code)
+    try:
+        sig = inspect.signature(cad_executor)
+        params = sig.parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if accepts_kw or "reading_spec" in params:
+            kwargs["reading_spec"] = reading_spec
+        if accepts_kw or "independent_verify_mode" in params:
+            kwargs["independent_verify_mode"] = independent_verify_mode
+        if kwargs:
+            return cad_executor(code, **kwargs)
+    except (TypeError, ValueError):
+        pass
+    return cad_executor(code)
+
+
+def _build_initial_content(
+    drawing: PreparedDrawing,
+    intro_lines: list[str],
+    *,
+    existing_zooms: dict[str, bytes] | None = None,
+) -> list[dict[str, Any]]:
+    content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(intro_lines)}]
+    for page in drawing.pages:
+        key = page["image_key"]
+        mime, b64 = encode_vision_image(drawing.page_images[key], max_edge=1600)
+        content.append({
+            "type": "text",
+            "text": f"【第 {page['number']} 页整图 · {page['width']}×{page['height']} · 旋转 {page['rotation']}°】",
+        })
+        content.append({"type": "image", "mime_type": mime, "data_b64": b64})
+    if existing_zooms:
+        for zk, zbytes in list(existing_zooms.items())[:2]:
+            mime, b64 = encode_vision_image(zbytes, max_edge=1400)
+            content.append({"type": "text", "text": f"【读图期已提取局部放大图 {zk}】"})
+            content.append({"type": "image", "mime_type": mime, "data_b64": b64})
+    return content
+
+
+def _handle_common_drawing_tool(
+    drawing: PreparedDrawing,
+    call: Any,
+    zooms: dict[str, bytes],
+    record: Callable[..., None],
+    *,
+    cap_next_tool_hint: str,
+) -> dict[str, Any] | None:
+    if call.name == "get_drawing_text":
+        page_num = int(call.arguments.get("page") or 1)
+        try:
+            extracted = drawing.get_page_text(page_num)
+            record("tool_text", f"读取第 {page_num} 页矢量文本（{len(extracted)} 字）", page=page_num)
+            return {"type": "tool_result", "tool_call_id": call.id, "content": extracted, "is_error": False}
+        except ValueError as error:
+            return {"type": "tool_result", "tool_call_id": call.id, "content": str(error), "is_error": True}
+
+    if call.name == "zoom_region":
+        if len(zooms) >= MAX_ZOOMS:
+            record("tool_zoom_capped", f"已达 {MAX_ZOOMS} 次局部放大上限，引导继续下一步")
+            return {"type": "tool_result", "tool_call_id": call.id, "content": cap_next_tool_hint, "is_error": False}
+        page_num = int(call.arguments.get("page") or 1)
+        label = str(call.arguments.get("label") or f"局部-{len(zooms) + 1}")[:80]
+        try:
+            crop = drawing.zoom_region(
+                page=page_num,
+                left=float(call.arguments["left"]),
+                top=float(call.arguments["top"]),
+                right=float(call.arguments["right"]),
+                bottom=float(call.arguments["bottom"]),
+            )
+            zoom_key = f"zoom-{len(zooms) + 1}"
+            zooms[zoom_key] = crop
+            mime, b64 = encode_vision_image(crop, max_edge=1400)
+            record("tool_zoom", f"放大第 {page_num} 页「{label}」", page=page_num, image_key=zoom_key, label=label)
+            return {
+                "type": "tool_result",
+                "tool_call_id": call.id,
+                "is_error": False,
+                "content": [
+                    {"type": "text", "text": f"已放大第 {page_num} 页「{label}」局部图（剩余可用放大次数：{MAX_ZOOMS - len(zooms)}）："},
+                    {"type": "image", "mime_type": mime, "data_b64": b64},
+                ],
+            }
+        except (KeyError, TypeError, ValueError) as error:
+            record("tool_zoom_error", f"放大参数无效：{error}")
+            return {"type": "tool_result", "tool_call_id": call.id, "content": f"zoom_region 失败：{error}", "is_error": True}
+    return None
+
+
+def _build_confirmation_result(
+    drawing: PreparedDrawing,
+    call: Any,
+    zooms: dict[str, bytes],
+    record: Callable[..., None],
+    *,
+    step_idx: int,
+    steps: list[dict[str, Any]],
+    usage: dict[str, int],
+    actual_model: str | None,
+    last_job_code: str | None,
+) -> dict[str, Any]:
+    question = str(call.arguments.get("question") or "请补充图纸缺失的关键信息").strip()
+    page_num = int(call.arguments.get("page") or 1)
+    choices = [str(item) for item in (call.arguments.get("choices") or []) if str(item).strip()][:8]
+    rect = call.arguments.get("rect")
+    image_key = f"page-{min(max(1, page_num), len(drawing.pages))}"
+    if isinstance(rect, list) and len(rect) == 4:
+        try:
+            crop = drawing.zoom_region(
+                page=page_num,
+                left=float(rect[0]),
+                top=float(rect[1]),
+                right=float(rect[2]),
+                bottom=float(rect[3]),
+            )
+            image_key = f"confirm-{len(zooms) + 1}"
+            zooms[image_key] = crop
+        except (TypeError, ValueError):
+            pass
+    pending = {
+        "question": question,
+        "page": page_num,
+        "rect": rect if isinstance(rect, list) and len(rect) == 4 else None,
+        "choices": choices,
+        "image_key": image_key,
+    }
+    record("needs_confirmation", f"需人工确认：{question}", step=step_idx, image_key=image_key)
+    return {
+        "status": "needs_confirmation",
+        "pending_question": pending,
+        "steps": steps,
+        "zooms": zooms,
+        "usage": usage,
+        "actual_model": actual_model,
+        "job_code": last_job_code,
+    }
+
+
+def run_reading_phase(
     *,
     drawing: PreparedDrawing,
     client: Any,
-    cad_executor: Callable[[str], dict[str, Any]],
     user_hint: str | None = None,
     confirmation_answer: str | None = None,
-    max_steps: int = 8,
+    max_steps: int = 5,
     on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None = None,
+) -> dict[str, Any]:
+    """Phase 1: Read drawing specs and freeze ReadingSpec v1 before modeling."""
+    started = time.monotonic()
+    steps: list[dict[str, Any]] = []
+    zooms: dict[str, bytes] = {}
+    usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
+    actual_model: str | None = None
+    capped_steps = max(2, min(int(max_steps), 6))
+
+    intro = [
+        f"请阅读以下机械图纸并提交结构化读图规格（`submit_reading_spec`）。文件名：{drawing.filename}，共 {len(drawing.pages)} 页（格式：{drawing.source_kind}）。",
+        "请优先调用 `get_drawing_text` 或 `zoom_region` 确认关键标注与料号，然后调用 `submit_reading_spec` 冻结规格。",
+    ]
+    if user_hint and user_hint.strip():
+        intro.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
+    if confirmation_answer and confirmation_answer.strip():
+        intro.append(f"用户最新确认答复：{confirmation_answer.strip()}")
+
+    messages: list[dict[str, Any]] = [{"role": "user", "content": _build_initial_content(drawing, intro)}]
+
+    def record(kind: str, summary: str, **extra: Any):
+        steps.append({
+            "index": len(steps) + 1,
+            "kind": kind,
+            "summary": summary,
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+            **extra,
+        })
+        if on_step:
+            on_step(steps, usage)
+
+    record("reading_started", f"进入阶段 1 结构化读图（{len(drawing.pages)} 页，{drawing.source_kind.upper()}）")
+
+    for step_idx in range(1, capped_steps + 1):
+        try:
+            turn = client.create_turn(system=READING_SYSTEM_PROMPT, messages=messages, tools=READING_TOOLS, max_tokens=16384)
+        except DeepSeekAPIError as error:
+            record("model_error", f"读图阶段接口错误：{error}", step=step_idx)
+            return {"status": "failed", "error": str(error), "steps": steps, "zooms": zooms, "usage": usage, "actual_model": actual_model}
+
+        actual_model = turn.actual_model or actual_model
+        for key in usage:
+            usage[key] += int(turn.usage.get(key) or 0)
+
+        record(
+            "model_turn",
+            f"读图第 {step_idx} 轮完成（{turn.stop_reason}，输出 {turn.usage.get('output_tokens', 0)} token）",
+            step=step_idx,
+            model=actual_model,
+            request_id=turn.request_id,
+            turn_ms=turn.elapsed_ms,
+            stop_reason=turn.stop_reason,
+            output_tokens=turn.usage.get("output_tokens", 0),
+            tools=[tc.name for tc in turn.tool_calls],
+        )
+
+        if not turn.tool_calls:
+            if turn.raw_assistant.get("content"):
+                messages.append(turn.raw_assistant)
+            if step_idx < capped_steps:
+                messages.append({"role": "user", "content": "请调用 `submit_reading_spec` 工具提交结构化 JSON 读图规格。"})
+                continue
+            break
+
+        if turn.raw_assistant.get("content"):
+            messages.append(turn.raw_assistant)
+
+        tool_results: list[dict[str, Any]] = []
+        for call in turn.tool_calls:
+            if call.name == "build_and_verify_cad":
+                return {
+                    "status": "reading_skipped_legacy_tool",
+                    "error": "读图阶段收到了未授权的 build_and_verify_cad 调用",
+                    "steps": steps,
+                    "zooms": zooms,
+                    "usage": usage,
+                    "actual_model": actual_model,
+                }
+            common = _handle_common_drawing_tool(
+                drawing,
+                call,
+                zooms,
+                record,
+                cap_next_tool_hint=f"已完成 {MAX_ZOOMS} 次局部放大，请立即调用 `submit_reading_spec` 提交冻结读图规格。",
+            )
+            if common is not None:
+                tool_results.append(common)
+            elif call.name == "submit_reading_spec":
+                try:
+                    spec = normalize_and_validate_reading_spec(call.arguments, drawing)
+                    cal = spec["calibration_summary"]
+                    record(
+                        "reading_frozen",
+                        f"已冻结读图规格 v1：{len(spec['parts'])} 个部件，{len(spec['dimensions'])} 项标注（矢量校准 {cal['vector_calibrated']}/{cal['total']}）",
+                        step=step_idx,
+                    )
+                    return {
+                        "status": "succeeded",
+                        "reading_spec": spec,
+                        "steps": steps,
+                        "zooms": zooms,
+                        "usage": usage,
+                        "actual_model": actual_model,
+                    }
+                except ValueError as err:
+                    record("reading_validation_error", f"读图规格校验未通过：{err}", step=step_idx)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_call_id": call.id,
+                        "content": f"submit_reading_spec 参数校验失败：{err}。请修正后重新调用 `submit_reading_spec`。",
+                        "is_error": True,
+                    })
+            elif call.name == "request_user_confirmation":
+                return _build_confirmation_result(
+                    drawing,
+                    call,
+                    zooms,
+                    record,
+                    step_idx=step_idx,
+                    steps=steps,
+                    usage=usage,
+                    actual_model=actual_model,
+                    last_job_code=None,
+                )
+            else:
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_call_id": call.id,
+                    "content": f"读图阶段不支持工具：{call.name}",
+                    "is_error": True,
+                })
+        messages.append({"role": "user", "content": tool_results})
+
+    err_msg = f"在最大 {capped_steps} 轮读图推理内未能产出合法 reading_spec"
+    record("failed", err_msg)
+    return {"status": "failed", "error": err_msg, "steps": steps, "zooms": zooms, "usage": usage, "actual_model": actual_model}
+
+
+def _run_modeling_loop(
+    *,
+    drawing: PreparedDrawing,
+    client: Any,
+    cad_executor: Callable[..., dict[str, Any]],
+    system_prompt: str,
+    tools: list[dict[str, Any]],
+    intro_lines: list[str],
+    max_steps: int,
+    on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None,
+    existing_zooms: dict[str, bytes] | None = None,
+    reading_spec: dict[str, Any] | None = None,
+    independent_verify_mode: str = "shadow",
 ) -> dict[str, Any]:
     started = time.monotonic()
     steps: list[dict[str, Any]] = []
@@ -247,32 +766,10 @@ def run_drawing_agent(
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
     actual_model: str | None = None
     last_job_code: str | None = None
-    last_part_number: str | None = None
-    last_title: str | None = None
+    last_part_number: str | None = (reading_spec.get("part_number") or {}).get("value") if reading_spec else None
+    last_title: str | None = reading_spec.get("title") if reading_spec else None
 
-    intro_lines = [
-        f"请根据以下机械图纸生成封闭实体 STEP 和离线交互式 3D HTML。文件名：{drawing.filename}，共 {len(drawing.pages)} 页（格式：{drawing.source_kind}）。",
-        "每页整图已按原页旋转校正后附在下方。需要核对标题栏文字或细小尺寸时，请使用工具 `get_drawing_text` 或 `zoom_region`；准备好后调用 `build_and_verify_cad` 执行建模与独立回读校验。",
-    ]
-    if user_hint and user_hint.strip():
-        intro_lines.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
-    if confirmation_answer and confirmation_answer.strip():
-        intro_lines.append(f"用户针对此前待确认问题的最新答复：{confirmation_answer.strip()}（请直接采纳该答复完成建模，不要重复追问同一问题）。")
-
-    initial_content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(intro_lines)}]
-    for page in drawing.pages:
-        key = page["image_key"]
-        mime, b64 = encode_vision_image(drawing.page_images[key], max_edge=1600)
-        initial_content.append({
-            "type": "text",
-            "text": f"【第 {page['number']} 页整图 · {page['width']}×{page['height']} · 旋转 {page['rotation']}°】",
-        })
-        initial_content.append({
-            "type": "image",
-            "mime_type": mime,
-            "data_b64": b64,
-        })
-
+    initial_content = _build_initial_content(drawing, intro_lines, existing_zooms=existing_zooms)
     messages: list[dict[str, Any]] = [{"role": "user", "content": initial_content}]
 
     def record(kind: str, summary: str, **extra: Any):
@@ -290,7 +787,7 @@ def run_drawing_agent(
 
     for step_idx in range(1, max(1, int(max_steps)) + 1):
         try:
-            turn = client.create_turn(system=SYSTEM_PROMPT, messages=messages, tools=TOOLS, max_tokens=32768)
+            turn = client.create_turn(system=system_prompt, messages=messages, tools=tools, max_tokens=32768)
         except DeepSeekAPIError as error:
             record("model_error", str(error), step=step_idx)
             return {
@@ -357,52 +854,15 @@ def run_drawing_agent(
 
         tool_results: list[dict[str, Any]] = []
         for call in turn.tool_calls:
-            if call.name == "get_drawing_text":
-                page_num = int(call.arguments.get("page") or 1)
-                try:
-                    extracted = drawing.get_page_text(page_num)
-                    record("tool_text", f"读取第 {page_num} 页矢量文本（{len(extracted)} 字）", page=page_num)
-                    tool_results.append({"type": "tool_result", "tool_call_id": call.id, "content": extracted, "is_error": False})
-                except ValueError as error:
-                    tool_results.append({"type": "tool_result", "tool_call_id": call.id, "content": str(error), "is_error": True})
-
-            elif call.name == "zoom_region":
-                if len(zooms) >= MAX_ZOOMS:
-                    record("tool_zoom_capped", f"已达 {MAX_ZOOMS} 次局部放大上限，引导进入建模")
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_call_id": call.id,
-                        "content": f"已完成 {MAX_ZOOMS} 次局部放大，请勿继续放大。请立即综合已获取的视图与矢量文字，调用 `build_and_verify_cad` 提交第一版 CadQuery 建模脚本并验证。",
-                        "is_error": False,
-                    })
-                    continue
-                page_num = int(call.arguments.get("page") or 1)
-                label = str(call.arguments.get("label") or f"局部-{len(zooms) + 1}")[:80]
-                try:
-                    crop = drawing.zoom_region(
-                        page=page_num,
-                        left=float(call.arguments["left"]),
-                        top=float(call.arguments["top"]),
-                        right=float(call.arguments["right"]),
-                        bottom=float(call.arguments["bottom"]),
-                    )
-                    zoom_key = f"zoom-{len(zooms) + 1}"
-                    zooms[zoom_key] = crop
-                    mime, b64 = encode_vision_image(crop, max_edge=1400)
-                    record("tool_zoom", f"放大第 {page_num} 页「{label}」", page=page_num, image_key=zoom_key, label=label)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_call_id": call.id,
-                        "is_error": False,
-                        "content": [
-                            {"type": "text", "text": f"已放大第 {page_num} 页「{label}」局部图（剩余可用放大次数：{MAX_ZOOMS - len(zooms)}）："},
-                            {"type": "image", "mime_type": mime, "data_b64": b64},
-                        ],
-                    })
-                except (KeyError, TypeError, ValueError) as error:
-                    record("tool_zoom_error", f"放大参数无效：{error}")
-                    tool_results.append({"type": "tool_result", "tool_call_id": call.id, "content": f"zoom_region 失败：{error}", "is_error": True})
-
+            common = _handle_common_drawing_tool(
+                drawing,
+                call,
+                zooms,
+                record,
+                cap_next_tool_hint=f"已完成 {MAX_ZOOMS} 次局部放大，请勿继续放大。请立即综合已获取的视图与矢量文字，调用 `build_and_verify_cad` 提交第一版 CadQuery 建模脚本并验证。",
+            )
+            if common is not None:
+                tool_results.append(common)
             elif call.name == "build_and_verify_cad":
                 code = str(call.arguments.get("code") or "")
                 last_job_code = code
@@ -411,7 +871,12 @@ def run_drawing_agent(
                 summary = str(call.arguments.get("summary") or "执行 CadQuery 建模并回读验证")[:200]
                 record("cad_running", summary, step=step_idx)
 
-                cad_result = cad_executor(code)
+                cad_result = invoke_cad_executor(
+                    cad_executor,
+                    code,
+                    reading_spec=reading_spec,
+                    independent_verify_mode=independent_verify_mode,
+                )
                 if cad_result.get("ok"):
                     product = str(cad_result["product"])
                     part_number = _clean_part_number(last_part_number, product)
@@ -451,41 +916,17 @@ def run_drawing_agent(
                 tool_results.append({"type": "tool_result", "tool_call_id": call.id, "content": feedback, "is_error": True})
 
             elif call.name == "request_user_confirmation":
-                question = str(call.arguments.get("question") or "请补充图纸缺失的关键信息").strip()
-                page_num = int(call.arguments.get("page") or 1)
-                choices = [str(item) for item in (call.arguments.get("choices") or []) if str(item).strip()][:8]
-                rect = call.arguments.get("rect")
-                image_key = f"page-{min(max(1, page_num), len(drawing.pages))}"
-                if isinstance(rect, list) and len(rect) == 4:
-                    try:
-                        crop = drawing.zoom_region(
-                            page=page_num,
-                            left=float(rect[0]),
-                            top=float(rect[1]),
-                            right=float(rect[2]),
-                            bottom=float(rect[3]),
-                        )
-                        image_key = f"confirm-{len(zooms) + 1}"
-                        zooms[image_key] = crop
-                    except (TypeError, ValueError):
-                        pass
-                pending = {
-                    "question": question,
-                    "page": page_num,
-                    "rect": rect if isinstance(rect, list) and len(rect) == 4 else None,
-                    "choices": choices,
-                    "image_key": image_key,
-                }
-                record("needs_confirmation", f"需人工确认：{question}", step=step_idx, image_key=image_key)
-                return {
-                    "status": "needs_confirmation",
-                    "pending_question": pending,
-                    "steps": steps,
-                    "zooms": zooms,
-                    "usage": usage,
-                    "actual_model": actual_model,
-                    "job_code": last_job_code,
-                }
+                return _build_confirmation_result(
+                    drawing,
+                    call,
+                    zooms,
+                    record,
+                    step_idx=step_idx,
+                    steps=steps,
+                    usage=usage,
+                    actual_model=actual_model,
+                    last_job_code=last_job_code,
+                )
 
             else:
                 tool_results.append({
@@ -508,3 +949,71 @@ def run_drawing_agent(
         "actual_model": actual_model,
         "job_code": last_job_code,
     }
+
+
+def run_modeling_phase(
+    *,
+    drawing: PreparedDrawing,
+    reading_spec: dict[str, Any],
+    client: Any,
+    cad_executor: Callable[..., dict[str, Any]],
+    user_hint: str | None = None,
+    confirmation_answer: str | None = None,
+    existing_zooms: dict[str, bytes] | None = None,
+    independent_verify_mode: str = "shadow",
+    max_steps: int = 8,
+    on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None = None,
+) -> dict[str, Any]:
+    """Phase 3: Execute CadQuery modeling strictly conditioned on frozen ReadingSpec."""
+    intro_lines = [
+        f"请严格基于以下【已冻结读图规格 v{reading_spec.get('version', 1)}】和图纸生成封闭实体 STEP 与离线 3D HTML。文件名：{drawing.filename}，共 {len(drawing.pages)} 页。",
+        "你的 `PART_MANIFEST` 必须完整包含读图规格中所有 `source=drawing/user_confirmed` 的 `part_id` 与对应 `expected_solids`，并按常识补全内部导线/绝缘体；准备好后调用 `build_and_verify_cad` 执行建模与独立回读验证。",
+        format_reading_spec_for_modeling(reading_spec),
+    ]
+    if user_hint and user_hint.strip():
+        intro_lines.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
+    if confirmation_answer and confirmation_answer.strip():
+        intro_lines.append(f"用户最新确认裁决：{confirmation_answer.strip()}（已同步入读图规格 v{reading_spec.get('version', 1)}，请直接建模）。")
+    return _run_modeling_loop(
+        drawing=drawing,
+        client=client,
+        cad_executor=cad_executor,
+        system_prompt=SYSTEM_PROMPT,
+        tools=MODELING_TOOLS,
+        intro_lines=intro_lines,
+        max_steps=max_steps,
+        on_step=on_step,
+        existing_zooms=existing_zooms,
+        reading_spec=reading_spec,
+        independent_verify_mode=independent_verify_mode,
+    )
+
+
+def run_drawing_agent(
+    *,
+    drawing: PreparedDrawing,
+    client: Any,
+    cad_executor: Callable[..., dict[str, Any]],
+    user_hint: str | None = None,
+    confirmation_answer: str | None = None,
+    max_steps: int = 8,
+    on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None = None,
+) -> dict[str, Any]:
+    intro_lines = [
+        f"请根据以下机械图纸生成封闭实体 STEP 和离线交互式 3D HTML。文件名：{drawing.filename}，共 {len(drawing.pages)} 页（格式：{drawing.source_kind}）。",
+        "每页整图已按原页旋转校正后附在下方。需要核对标题栏文字或细小尺寸时，请使用工具 `get_drawing_text` 或 `zoom_region`；准备好后调用 `build_and_verify_cad` 执行建模与独立回读校验。",
+    ]
+    if user_hint and user_hint.strip():
+        intro_lines.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
+    if confirmation_answer and confirmation_answer.strip():
+        intro_lines.append(f"用户针对此前待确认问题的最新答复：{confirmation_answer.strip()}（请直接采纳该答复完成建模，不要重复追问同一问题）。")
+    return _run_modeling_loop(
+        drawing=drawing,
+        client=client,
+        cad_executor=cad_executor,
+        system_prompt=SYSTEM_PROMPT,
+        tools=TOOLS,
+        intro_lines=intro_lines,
+        max_steps=max_steps,
+        on_step=on_step,
+    )

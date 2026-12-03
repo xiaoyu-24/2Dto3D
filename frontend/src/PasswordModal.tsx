@@ -6,6 +6,8 @@ export type AuthUser = {
   login: string;
   display_name?: string;
   is_admin?: boolean;
+  role?: 'admin' | 'operator' | 'reader';
+  view_scope?: 'all' | 'own';
   must_change_password?: boolean;
 };
 
