@@ -45,7 +45,8 @@ def _login(login: str, password: str):
     return c
 
 
-def test_multi_provider_crud_switch_rbac_and_rerun(account, client):
+def test_multi_provider_crud_switch_rbac_and_rerun(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "shadow")
     suffix = uuid.uuid4().hex[:6]
     admin = _create_member("admin")
     reader = _create_member("reader")
@@ -207,7 +208,8 @@ def test_multi_provider_crud_switch_rbac_and_rerun(account, client):
     assert d2["state"] == "published"
 
 
-def test_reviewer_profile_activation_cross_family_and_worker_guard(account, client):
+def test_reviewer_profile_activation_cross_family_and_worker_guard(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "shadow")
     suffix = uuid.uuid4().hex[:6]
     admin = _create_member("admin")
     reader = _create_member("reader")

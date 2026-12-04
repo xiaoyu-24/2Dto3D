@@ -131,7 +131,8 @@ def test_model_config_admin_only_and_masked(account, client, monkeypatch):
         assert tested.json()["ok"] is True
 
 
-def test_dynamic_image_upload_convert_confirm_and_preview(account, client):
+def test_dynamic_image_upload_convert_confirm_and_preview(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "shadow")
     project_id = account["project"]
     admin_user = _create_user_with_role(project_id, "admin")
     with _login_client(admin_user["login"], admin_user["password"]) as ac:
@@ -578,4 +579,105 @@ def test_gate_mode_suspends_on_conflict_resumes_v2_and_honest_unreviewed_report(
     rep3 = client.get(f"/api/artifacts/{det3['version']['id']}-report/download").content.decode("utf-8")
     assert "未执行二次盲读" in rep3
     assert "双读一致" not in rep3
+
+
+def test_gate_mode_adopt_reviewer_reading_updates_v2_and_publishes(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"g3cv2-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "g3cv2-1", "workflow": "dynamic"},
+        files={"file": ("g3cv2.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    phase_calls = []
+
+    class _AdoptRevFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        phase_calls.append("review")
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-REV-99", "page": 1, "note": "clear title block"},
+                                "items": [
+                                    {"id": "D_BODY", "status": "ok", "value": 52.0, "present": None, "page": 1, "note": "52"},
+                                    {"id": "D_PINS", "status": "ok", "value": 6, "present": None, "page": 1, "note": "6 pins"},
+                                ],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-a", response_id="rev-a", usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                            elapsed_ms=10, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    if "submit_reading_spec" in tool_names:
+                        phase_calls.append("reading")
+                        args = {
+                            "part_number": {"value": "PN-OLD-01", "source": "drawing", "page": 1, "bbox": [0.5, 0.8, 0.7, 0.85]},
+                            "title": "3C-v2 连接器",
+                            "unit": "mm",
+                            "parts": [
+                                {"part_id": "housing", "label": "胶壳主体", "role": "outer_shell", "expected_solids": 1, "source": "drawing", "page": 1, "bbox": [0.2, 0.2, 0.5, 0.4]},
+                                {"part_id": "pins", "label": "插针组", "role": "pin", "expected_solids": 4, "source": "drawing", "page": 1, "bbox": [0.2, 0.2, 0.3, 0.3]},
+                            ],
+                            "dimensions": [
+                                {"id": "D_BODY", "desc": "主体总长", "value": 48.0, "tol": [-0.5, 0.5], "measure": "extent", "rank": "max", "of": "housing", "source": "drawing", "page": 1, "bbox": [0.2, 0.1, 0.4, 0.16], "critical": True},
+                                {"id": "D_PINS", "desc": "插针数量", "value": 4, "tol": 0, "measure": "count", "of": "pins", "source": "drawing", "page": 1, "bbox": [0.2, 0.2, 0.3, 0.3]},
+                            ],
+                            "technical_notes": [],
+                        }
+                        return ModelTurn(
+                            text="spec", thinking="",
+                            tool_calls=[ToolCall(id="rsv2", name="submit_reading_spec", arguments=args)],
+                            stop_reason="tool_use", actual_model=cfg.model_name, request_id="r2", response_id="r2",
+                            usage={"input_tokens": 80, "output_tokens": 30, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                            raw_assistant={"role": "assistant", "content": []},
+                        )
+                    phase_calls.append("modeling")
+                    return ModelTurn(
+                        text="build", thinking="",
+                        tool_calls=[ToolCall(id="mv2", name="build_and_verify_cad", arguments={"code": "PRODUCT='PN-REV-99'\nEXPECTED_SOLIDS=7\ndef build(): pass\ndef checks(p): pass", "part_number": "PN-REV-99", "title": "3C-v2 连接器"})],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="m2", response_id="m2",
+                        usage={"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    st1 = claim("w-gate-rev-1", stage_id=stage_id)
+    assert run_dynamic_stage(st1, client_factory=_AdoptRevFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-REV-99", "gate")) is True
+    assert phase_calls == ["reading", "review"]
+
+    wait_det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert wait_det["state"] == "needs_confirmation"
+
+    assert client.post(f"/api/tasks/{task_id}/dynamic/confirm", json={"answer": "按评审读数修正"}).status_code == 200
+    phase_calls.clear()
+    st2 = claim("w-gate-rev-2", stage_id=stage_id)
+    assert run_dynamic_stage(st2, client_factory=_AdoptRevFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-REV-99", "gate")) is True
+    assert phase_calls == ["modeling"]
+
+    pub_det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert pub_det["state"] == "published"
+    assert pub_det["reading_version"] == 2
+    spec_v2 = pub_det["reading_spec"]
+    assert spec_v2["part_number"]["value"] == "PN-REV-99"
+    assert spec_v2["part_number"]["source"] == "user_confirmed"
+    dims = {d["id"]: d for d in spec_v2["dimensions"]}
+    parts = {p["part_id"]: p for p in spec_v2["parts"]}
+    assert dims["D_BODY"]["value"] == 52.0
+    assert dims["D_BODY"]["source"] == "user_confirmed"
+    assert dims["D_PINS"]["value"] == 6.0
+    assert dims["D_PINS"]["source"] == "user_confirmed"
+    assert parts["pins"]["expected_solids"] == 6
+    assert parts["pins"]["source"] == "user_confirmed"
+    assert spec_v2["conflicts"] == []
+
 

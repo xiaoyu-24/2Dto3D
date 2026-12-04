@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import io
+import os
+from unittest import mock
 import uuid
 
 from fastapi.testclient import TestClient
@@ -112,7 +114,8 @@ def _upload_and_publish_dynamic(client: TestClient, part_number: str, filename: 
 
     stage = claim("perm-worker", stage_id=stage_id)
     assert stage is not None
-    assert run_dynamic_stage(stage, client_factory=lambda cfg: FakeClient(), cad_executor=fake_cad) is True
+    with mock.patch.dict(os.environ, {"READING_PIPELINE_MODE": "shadow"}):
+        assert run_dynamic_stage(stage, client_factory=lambda cfg: FakeClient(), cad_executor=fake_cad) is True
     detail = client.get(f"/api/tasks/{task_id}/dynamic").json()
     return {"batch_id": batch_id, "task_id": task_id, "version_id": detail["version"]["id"]}
 

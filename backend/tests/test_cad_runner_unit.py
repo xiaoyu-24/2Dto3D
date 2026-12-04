@@ -932,5 +932,197 @@ print("HTTP_BUILD_OK")
     assert "HTTP_BUILD_OK" in proc.stdout
 
 
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_harness_allows_shield_sleeve_role_with_through_shield():
+    from cad_runner.sandbox import run_cad_job
+
+    sleeve_job = """
+import cadquery as cq
+
+PRODUCT = "Shield-Sleeve-Harness"
+TITLE = "含屏蔽热缩套管的贯通线束"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 6
+PART_MANIFEST = {
+    "housing": {"label": "P1 塑胶壳", "role": "outer_shell", "expected_solids": 1},
+    "pins": {"label": "P1 插针", "role": "pin", "expected_solids": 1},
+    "cable_jacket": {"label": "线缆外被", "role": "cable_jacket", "expected_solids": 1},
+    "cable_shield": {"label": "贯通屏蔽层", "role": "shield", "expected_solids": 1},
+    "conductors": {"label": "铜芯导体", "role": "conductor", "expected_solids": 1},
+    "shield_sleeve": {"label": "P1 屏蔽热缩套管", "role": "sleeve", "expected_solids": 1},
+}
+HARNESS = {
+    "omit": [(0, 0, 60), (0, 0, 540)],
+    "cable_parts": ["cable_jacket", "cable_shield", "conductors"],
+    "length_check": "含头总长 (mm)",
+    "length_label": "含头总长",
+    "diameter_check": "线缆外径 (mm)",
+    "views": [
+        {"id": "p1", "label": "P1 端", "target": [0, 0, 20], "direction": [1, -1, 0.5], "span": 45, "badge": True},
+    ],
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = (
+        cq.Workplane("XY", origin=(0, 0, 0)).circle(7.0).extrude(25)
+        .cut(cq.Workplane("XY", origin=(0, 0, -1)).circle(0.81).extrude(27))
+    )
+    pins = cq.Workplane("XY", origin=(0, 0, -5)).circle(0.8).extrude(20.01)
+    conductors = cq.Workplane("XY", origin=(0, 0, 15)).circle(0.8).extrude(585)
+    cable_shield = cq.Workplane("XY", origin=(0, 0, 25)).circle(2.55).circle(1.6).extrude(575)
+    jacket_main = cq.Workplane("XY", origin=(0, 0, 38)).circle(4.0).circle(2.6).extrude(562).val()
+    jacket_step = cq.Workplane("XY", origin=(0, 0, 25)).circle(3.2).circle(2.6).extrude(13).val()
+    cable_jacket = jacket_main.fuse(jacket_step)
+    shield_sleeve = cq.Workplane("XY", origin=(0, 0, 25)).circle(3.95).circle(3.22).extrude(12.9)
+    a.add(housing, name="housing", color=cq.Color(0.16, 0.18, 0.20))
+    a.add(pins, name="pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(conductors, name="conductors", color=cq.Color(0.75, 0.45, 0.25))
+    a.add(cable_shield, name="cable_shield", color=cq.Color(0.64, 0.68, 0.72))
+    a.add(cable_jacket, name="cable_jacket", color=cq.Color(0.09, 0.26, 0.20))
+    a.add(shield_sleeve, name="shield_sleeve", color=cq.Color(0.10, 0.11, 0.12))
+    return a
+
+def checks(parts):
+    zmax = max(s.BoundingBox().zmax for s in parts.values())
+    zmin = min(s.BoundingBox().zmin for s in parts.values())
+    yield "含头总长 (mm)", 605.0, zmax - zmin, 0.2
+    yield "线缆外径 (mm)", 8.0, parts["cable_jacket"].BoundingBox().xlen, 0.1
+"""
+    res = run_cad_job(sleeve_job, python_executable=str(CAD_PYTHON), timeout_seconds=90, require_part_manifest=True)
+    assert res["ok"] is True, res.get("error")
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_harness_allows_y_branch_harness_with_bent_jacket_outside_omit():
+    from cad_runner.sandbox import run_cad_job
+
+    y_branch_job = """
+import cadquery as cq
+
+PRODUCT = "Y-Branch-Harness"
+TITLE = "Y型分支线束"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 7
+PART_MANIFEST = {
+    "housing": {"label": "P1 接头", "role": "outer_shell", "expected_solids": 1},
+    "pins": {"label": "P1 插针", "role": "pin", "expected_solids": 1},
+    "cable_jacket": {"label": "Y型主缆外被", "role": "cable_jacket", "expected_solids": 1},
+    "conductors": {"label": "主缆铜导体", "role": "conductor", "expected_solids": 1},
+    "splices": {"label": "分支压线扣", "role": "fastener", "expected_solids": 1},
+    "cloth_tape": {"label": "分支布基胶带", "role": "sleeve", "expected_solids": 1},
+    "p_four": {"label": "分支胶壳", "role": "outer_shell", "expected_solids": 1},
+}
+HARNESS = {
+    "omit": [(0, 0, 60), (0, 0, 540)],
+    "cable_parts": ["cable_jacket", "conductors"],
+    "length_check": "含头总长 (mm)",
+    "length_label": "含头总长",
+    "diameter_check": "主缆外径 (mm)",
+    "views": [
+        {"id": "branch", "label": "Y型分支端", "target": [12, 0, 580], "direction": [0, -1, 0.2], "span": 60, "badge": True},
+    ],
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = (
+        cq.Workplane("XY", origin=(0, 0, 0)).circle(7.0).extrude(25)
+        .cut(cq.Workplane("XY", origin=(0, 0, -1)).circle(0.81).extrude(27))
+    )
+    pins = cq.Workplane("XY", origin=(0, 0, -5)).circle(0.8).extrude(20.01)
+    conductors = cq.Workplane("XY", origin=(0, 0, 15)).circle(0.8).extrude(595)
+    main_jacket = cq.Workplane("XY", origin=(0, 0, 25)).circle(3.2).circle(1.6).extrude(585).val()
+    # Branch arm outside omit span (z=560..595) shifts outer_box.xmax out to ~27 mm
+    branch_arm = (
+        cq.Workplane("YZ", origin=(2.0, 0, 575)).circle(2.0).extrude(25.0).val()
+    )
+    cable_jacket = main_jacket.fuse(branch_arm)
+    splices = cq.Workplane("XY", origin=(13.0, 0, 570)).box(5.0, 4.5, 3.0, centered=(True, True, False))
+    cloth_tape = cq.Workplane("XY", origin=(19.0, 0, 570)).box(4.0, 4.5, 3.0, centered=(True, True, False))
+    p_four = cq.Workplane("XY", origin=(26.0, 0, 570)).box(6.0, 6.0, 12.0, centered=(True, True, False))
+    a.add(housing, name="housing", color=cq.Color(0.16, 0.18, 0.20))
+    a.add(pins, name="pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(conductors, name="conductors", color=cq.Color(0.75, 0.45, 0.25))
+    a.add(cable_jacket, name="cable_jacket", color=cq.Color(0.12, 0.14, 0.16))
+    a.add(splices, name="splices", color=cq.Color(0.70, 0.73, 0.75))
+    a.add(cloth_tape, name="cloth_tape", color=cq.Color(0.14, 0.15, 0.16))
+    a.add(p_four, name="p_four", color=cq.Color(0.20, 0.22, 0.25))
+    return a
+
+def checks(parts):
+    zmax = max(s.BoundingBox().zmax for s in parts.values())
+    zmin = min(s.BoundingBox().zmin for s in parts.values())
+    yield "含头总长 (mm)", 615.0, zmax - zmin, 0.5
+    yield "主缆外径 (mm)", 6.4, parts["cable_jacket"].BoundingBox().ylen, 0.2
+"""
+    res = run_cad_job(y_branch_job, python_executable=str(CAD_PYTHON), timeout_seconds=90, require_part_manifest=True)
+    assert res["ok"] is True, res.get("error")
+
+    # Also verify legacy mode (without PART_MANIFEST) passes thanks to span_box cable_r calculation
+    legacy_y_job = y_branch_job.replace("PART_MANIFEST = {", "LEGACY_UNUSED = {").replace(
+        '"p_four": {"label": "分支胶壳", "role": "outer_shell", "expected_solids": 1},\n}',
+        '"p_four": {"label": "分支胶壳", "role": "outer_shell", "expected_solids": 1},\n}\nLABELS = {"housing": "P1 接头", "pins": "P1 插针", "cable_jacket": "Y型主缆外被", "conductors": "主缆铜导体", "splices": "分支压线扣", "cloth_tape": "分支布基胶带", "p_four": "分支胶壳"}',
+    )
+    res_legacy = run_cad_job(legacy_y_job, python_executable=str(CAD_PYTHON), timeout_seconds=90, require_part_manifest=False)
+    assert res_legacy["ok"] is True, res_legacy.get("error")
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_harness_still_rejects_p2_endcap_fake_patch_with_part_manifest():
+    from cad_runner.sandbox import run_cad_job
+
+    fake_patch_job = """
+import cadquery as cq
+
+PRODUCT = "Fake-Patch-Manifest"
+TITLE = "带清单的端头1mm假贴片线束"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 4
+PART_MANIFEST = {
+    "housing": {"label": "P1 接头", "role": "outer_shell", "expected_solids": 1},
+    "cable_jacket": {"label": "实心外被", "role": "cable_jacket", "expected_solids": 1},
+    "cable_shield": {"label": "P2 端假屏蔽片", "role": "shield", "expected_solids": 1},
+    "core_orange": {"label": "P2 端假芯线片", "role": "cable_core", "expected_solids": 1},
+}
+HARNESS = {
+    "omit": [(0, 0, 60), (0, 0, 540)],
+    "cable_parts": ["cable_jacket"],
+    "length_check": "含头总长 (mm)",
+    "length_label": "含头总长",
+    "diameter_check": "线缆外径 (mm)",
+    "views": [
+        {"id": "cut", "label": "P2 截面", "target": [0, 0, 600], "direction": [0, 0, 1], "span": 12, "badge": True},
+    ],
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = cq.Workplane("XY", origin=(0, 0, 0)).circle(7.0).extrude(30)
+    jacket = (
+        cq.Workplane("XY", origin=(0, 0, 30)).circle(3.25).extrude(570)
+        .cut(cq.Workplane("XY", origin=(0, 0, 599)).circle(2.7).extrude(2))
+    )
+    fake_shield = cq.Workplane("XY", origin=(0, 0, 599)).circle(2.7).circle(2.5).extrude(1)
+    fake_core = cq.Workplane("XY", origin=(0, 0, 599)).center(1.0, 0).circle(0.55).extrude(1)
+    a.add(housing, name="housing", color=cq.Color(0.62, 0.66, 0.70))
+    a.add(jacket, name="cable_jacket", color=cq.Color(0.09, 0.26, 0.20))
+    a.add(fake_shield, name="cable_shield", color=cq.Color(0.64, 0.68, 0.72))
+    a.add(fake_core, name="core_orange", color=cq.Color(0.94, 0.40, 0.13))
+    return a
+
+def checks(parts):
+    zmax = max(s.BoundingBox().zmax for s in parts.values())
+    zmin = min(s.BoundingBox().zmin for s in parts.values())
+    yield "含头总长 (mm)", 600.0, zmax - zmin, 0.1
+    yield "线缆外径 (mm)", 6.5, parts["cable_jacket"].BoundingBox().xlen, 0.05
+"""
+    res = run_cad_job(fake_patch_job, python_executable=str(CAD_PYTHON), timeout_seconds=90, require_part_manifest=True)
+    assert res["ok"] is False
+    err = res.get("error") or ""
+    assert "贯通" in err or "cable_parts" in err
+
+
+
 
 

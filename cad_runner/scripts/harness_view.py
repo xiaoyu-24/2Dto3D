@@ -11,6 +11,22 @@ _CABLE_INTERIOR_RE = re.compile(
     r"线芯|芯线|铜|导体|屏蔽|填充|铝箔)",
     re.I,
 )
+_NON_CABLE_LEGACY_RE = re.compile(
+    r"(sleeve|shrink|套管|热缩|tape|胶带|label|标签|clip|splice|压线)",
+    re.I,
+)
+_NON_CABLE_INTERIOR_ROLES = frozenset({
+    "outer_shell",
+    "metal_shell",
+    "insulator",
+    "pin",
+    "seal",
+    "sleeve",
+    "fastener",
+    "plate",
+    "other",
+})
+_CABLE_INTERIOR_ROLES = frozenset({"cable_core", "shield", "cable_jacket"})
 
 
 def _merge_continuous(left, right_shifted):
@@ -30,7 +46,7 @@ def _merge_continuous(left, right_shifted):
     return cq.Compound.makeCompound([left, right_shifted])
 
 
-def prepare_harness(spec, parts, checks, web_part, labels=None):
+def prepare_harness(spec, parts, checks, web_part, labels=None, part_manifest=None):
     dimensions = {row["label"]: row for row in checks}
     diameter = dimensions[spec["diameter_check"]]["measured"]
     start, end = (cq.Vector(*point) for point in spec["omit"])
@@ -57,18 +73,39 @@ def prepare_harness(spec, parts, checks, web_part, labels=None):
         local_shapes[name] = local
         local_boxes[name] = local.BoundingBox()
 
-    outer_name = max(wires, key=lambda n: max(local_boxes[n].xlen, local_boxes[n].ylen))
+    def _span_bbox(name):
+        local = local_shapes[name]
+        box = local_boxes[name]
+        try:
+            tool = cq.Solid.makeBox(box.xlen + 2, box.ylen + 2, span, (box.xmin - 1, box.ymin - 1, 0))
+            piece = local.intersect(tool)
+            if piece.Solids():
+                return piece.BoundingBox()
+        except Exception:
+            pass
+        return box
+
+    span_boxes = {n: _span_bbox(n) for n in wires}
+    outer_name = max(wires, key=lambda n: max(span_boxes[n].xlen, span_boxes[n].ylen))
     outer_box = local_boxes[outer_name]
-    cx = (outer_box.xmin + outer_box.xmax) / 2.0
-    cy = (outer_box.ymin + outer_box.ymax) / 2.0
-    cable_r = max(diameter / 2.0, outer_box.xlen / 2.0, outer_box.ylen / 2.0)
+    span_box = span_boxes[outer_name]
+    cx = (span_box.xmin + span_box.xmax) / 2.0
+    cy = (span_box.ymin + span_box.ymax) / 2.0
+    cable_r = max(diameter / 2.0, span_box.xlen / 2.0, span_box.ylen / 2.0)
 
     epsilon = 1e-5
+    manifest_map = part_manifest if isinstance(part_manifest, dict) else {}
+
+    def _part_role(part_name):
+        entry = manifest_map.get(part_name)
+        return str(entry.get("role") or "").strip().lower() if isinstance(entry, dict) else ""
+
     # 检查是否有未列入 cable_parts 的端头“假贴片”内部层（如只建在P2末端1mm的屏蔽/芯线/铜丝）
     non_wire_enclosures = [
         (name, local_boxes[name])
         for name in parts
         if name not in wires
+        and _part_role(name) not in _CABLE_INTERIOR_ROLES
         and max(
             abs(local_boxes[name].xmin - cx),
             abs(local_boxes[name].xmax - cx),
@@ -81,6 +118,9 @@ def prepare_harness(spec, parts, checks, web_part, labels=None):
     for name in parts:
         if name in wires:
             continue
+        role = _part_role(name)
+        if role in _NON_CABLE_INTERIOR_ROLES:
+            continue
         box = local_boxes[name]
         in_axial_cable = box.zmin >= outer_box.zmin - 0.25 and box.zmax <= outer_box.zmax + 0.25
         in_radial_cable = (
@@ -89,13 +129,22 @@ def prepare_harness(spec, parts, checks, web_part, labels=None):
         )
         one_side_only = box.zmin >= span - epsilon or box.zmax <= epsilon
         if in_axial_cable and in_radial_cable and one_side_only:
-            display_label = str(label_map.get(name, ""))
             covered_by_connector = any(
                 eb.zmin <= box.zmax + 2.0 and eb.zmax >= box.zmin - 2.0
                 for _, eb in non_wire_enclosures
             )
-            if _CABLE_INTERIOR_RE.search(f"{name} {display_label}") or not covered_by_connector:
+            if role in _CABLE_INTERIOR_ROLES:
                 non_through.append(name)
+            elif role == "conductor":
+                if not covered_by_connector:
+                    non_through.append(name)
+            else:
+                display_label = str(label_map.get(name, ""))
+                combined = f"{name} {display_label}"
+                if not _NON_CABLE_LEGACY_RE.search(combined) and (
+                    _CABLE_INTERIOR_RE.search(combined) or not covered_by_connector
+                ):
+                    non_through.append(name)
     if non_through:
         raise ValueError(
             f"检测到未贯通整段线缆、仅建在端头局部的内部层部件（{', '.join(non_through)}）！"
@@ -104,7 +153,7 @@ def prepare_harness(spec, parts, checks, web_part, labels=None):
         )
 
     has_inner_wire_part = len(wires) >= 2 and any(
-        max(local_boxes[w].xlen / 2.0, local_boxes[w].ylen / 2.0) < cable_r - 0.05
+        max(span_boxes[w].xlen / 2.0, span_boxes[w].ylen / 2.0) < cable_r - 0.05
         for w in wires
         if w != outer_name
     )

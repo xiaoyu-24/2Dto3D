@@ -37,7 +37,8 @@ def select_key_review_items(reading_spec: dict[str, Any], *, max_items: int = 8)
     eligible = [
         d
         for d in (reading_spec.get("dimensions") or [])
-        if d.get("source") == "drawing" and d.get("measure") in ("extent", "count", "pitch", "exists", "touch")
+        if d.get("source") == "drawing"
+        and d.get("measure") in ("extent", "single_solid_extent", "count", "pitch", "exists", "touch")
     ]
     b1: list[dict[str, Any]] = []
     b2: list[dict[str, Any]] = []
@@ -236,6 +237,45 @@ def _norm_pn(val: Any) -> str:
     return re.sub(r"[\s]+", "", str(val or "")).upper()
 
 
+_PN_WILDCARD_TOKEN_RE = re.compile(r"\*+|X{2,}|(?<=[0-9\-])X(?=[0-9\-])")
+
+
+def _matches_pn_template(concrete: str, template: str) -> str | None:
+    """Return `template` if `concrete` matches a bounded single-spec wildcard series template."""
+    if not concrete or not template or len(concrete) != len(template):
+        return None
+    if "*" in concrete or re.search(r"X{2,}", concrete):
+        return None
+    matches = list(_PN_WILDCARD_TOKEN_RE.finditer(template))
+    if not matches:
+        return None
+    regex_parts: list[str] = ["^"]
+    literal_chars: list[str] = []
+    pos = 0
+    for m in matches:
+        lit = template[pos : m.start()]
+        if lit:
+            literal_chars.extend(lit)
+            regex_parts.append(re.escape(lit))
+        regex_parts.append(f"[A-Z0-9]{{{m.end() - m.start()}}}")
+        pos = m.end()
+    tail = template[pos:]
+    if tail:
+        literal_chars.extend(tail)
+        regex_parts.append(re.escape(tail))
+    regex_parts.append("$")
+    literal_str = "".join(literal_chars)
+    if len(literal_str) < 4 or sum(1 for ch in literal_str if ch.isalnum()) < 2:
+        return None
+    return template if re.fullmatch("".join(regex_parts), concrete) else None
+
+
+def _is_template_part_number_match(a: str, b: str) -> str | None:
+    """Return matched template string if one PN instantiates the other's series wildcard template."""
+    na, nb = _norm_pn(a), _norm_pn(b)
+    return _matches_pn_template(na, nb) or _matches_pn_template(nb, na)
+
+
 def _as_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
@@ -244,6 +284,53 @@ def _as_float(val: Any) -> float | None:
         return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
+
+
+def _norm_item_id(raw_id: Any) -> str:
+    return str(raw_id or "").strip().strip("`").strip().lower()
+
+
+def _extract_review_items_map(review_json: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Index review JSON items case-insensitively, supporting both list and dict shapes."""
+    raw_items = (review_json or {}).get("items")
+    rev_by_id: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if isinstance(entry, dict) and entry.get("id") is not None:
+                key = _norm_item_id(entry["id"])
+                if key and key not in rev_by_id:
+                    rev_by_id[key] = entry
+    elif isinstance(raw_items, dict):
+        for raw_key, entry in raw_items.items():
+            if isinstance(entry, dict):
+                key = _norm_item_id(entry.get("id") or raw_key)
+                if key and key not in rev_by_id:
+                    rev_by_id[key] = entry
+    return rev_by_id
+
+
+def _merge_review_json(first_parsed: dict[str, Any], second_parsed: dict[str, Any]) -> dict[str, Any]:
+    """Merge missing part_number/items from completion retry without overwriting first-round entries."""
+    merged: dict[str, Any] = dict(first_parsed)
+    if not isinstance(merged.get("part_number"), dict) and isinstance(second_parsed.get("part_number"), dict):
+        merged["part_number"] = second_parsed["part_number"]
+
+    first_map = _extract_review_items_map(first_parsed)
+    second_map = _extract_review_items_map(second_parsed)
+    merged_items: list[dict[str, Any]] = []
+    for norm_key, entry in first_map.items():
+        item_copy = dict(entry)
+        if not item_copy.get("id"):
+            item_copy["id"] = norm_key
+        merged_items.append(item_copy)
+    for norm_key, entry in second_map.items():
+        if norm_key not in first_map:
+            item_copy = dict(entry)
+            if not item_copy.get("id"):
+                item_copy["id"] = norm_key
+            merged_items.append(item_copy)
+    merged["items"] = merged_items
+    return merged
 
 
 def compare_reading_and_review(
@@ -264,7 +351,9 @@ def compare_reading_and_review(
 
     pn_diff: dict[str, Any] | None = None
     if key_items.get("include_part_number"):
-        r_pn = (review_json or {}).get("part_number") if isinstance((review_json or {}).get("part_number"), dict) else {}
+        r_pn_raw = (review_json or {}).get("part_number")
+        has_r_pn = isinstance(r_pn_raw, dict)
+        r_pn = r_pn_raw if has_r_pn else {}
         r_status = str(r_pn.get("status") or "").strip().lower()
         r_val = str(r_pn.get("value") or "").strip() or None
         r_note = str(reviewer_error or r_pn.get("note") or "").strip()
@@ -273,7 +362,19 @@ def compare_reading_and_review(
         elif _norm_pn(r_val) == _norm_pn(pn_expected):
             pn_status = "consistent"
         else:
-            pn_status = "disputed"
+            matched_tpl = _is_template_part_number_match(pn_expected, r_val)
+            if matched_tpl:
+                pn_status = "consistent"
+                tpl_note = f"具体型号匹配图面通配模板 {matched_tpl}"
+                r_note = f"{r_note}；{tpl_note}" if r_note else tpl_note
+            else:
+                pn_status = "disputed"
+        if reviewer_error:
+            pn_note = r_note or "评审响应解析失败"
+        elif not has_r_pn:
+            pn_note = r_note or "评审未返回该检查项"
+        else:
+            pn_note = r_note
         pn_diff = {
             "modeling_value": pn_expected,
             "reviewer_value": r_val,
@@ -281,7 +382,7 @@ def compare_reading_and_review(
             "page": int(pn_entry.get("page") or 1),
             "bbox": pn_entry.get("bbox"),
             "crop_image_key": ckeys.get("__part_number__"),
-            "note": r_note or ("评审响应解析失败" if reviewer_error else ""),
+            "note": pn_note,
         }
         if pn_status == "disputed":
             conflicts.append(
@@ -296,10 +397,7 @@ def compare_reading_and_review(
                 }
             )
 
-    rev_by_id: dict[str, dict[str, Any]] = {}
-    for entry in (review_json or {}).get("items") or []:
-        if isinstance(entry, dict) and entry.get("id"):
-            rev_by_id[str(entry["id"])] = entry
+    rev_by_id = _extract_review_items_map(review_json)
 
     item_diffs: list[dict[str, Any]] = []
     for item in key_items.get("items") or []:
@@ -307,7 +405,9 @@ def compare_reading_and_review(
         measure = item["measure"]
         mod_val = item.get("value")
         tol = item.get("tol") or [0.0, 0.0]
-        rev = rev_by_id.get(did) or {}
+        rev_entry = rev_by_id.get(_norm_item_id(did))
+        rev_missing = rev_entry is None
+        rev = rev_entry or {}
         r_status = str(rev.get("status") or "").strip().lower()
         r_val = _as_float(rev.get("value"))
         r_present = rev.get("present")
@@ -315,7 +415,7 @@ def compare_reading_and_review(
 
         status = "disputed"
         if not reviewer_error and review_json is not None and r_status == "ok":
-            if measure in ("extent", "pitch"):
+            if measure in ("extent", "single_solid_extent", "pitch"):
                 if r_val is not None and mod_val is not None:
                     lo, hi = float(tol[0]), float(tol[1])
                     if lo == 0.0 and hi == 0.0:
@@ -330,6 +430,13 @@ def compare_reading_and_review(
                 if r_present is True:
                     status = "consistent"
 
+        if reviewer_error:
+            item_note = note or "评审响应解析失败"
+        elif rev_missing:
+            item_note = note or "评审未返回该检查项"
+        else:
+            item_note = note
+
         rev_display = r_present if measure in ("exists", "touch") else r_val
         diff_row = {
             "id": did,
@@ -343,7 +450,7 @@ def compare_reading_and_review(
             "page": int(item.get("page") or 1),
             "bbox": item.get("bbox"),
             "crop_image_key": ckeys.get(did),
-            "note": note or ("评审响应解析失败" if reviewer_error else ""),
+            "note": item_note,
         }
         item_diffs.append(diff_row)
         if status == "disputed":
@@ -393,7 +500,7 @@ def run_reviewer_crosscheck(
     client_factory=DeepSeekClient,
     max_items: int = 8,
 ) -> dict[str, Any]:
-    """Invoke cross-family reviewer in single-turn JSON mode (with 1 JSON repair retry)."""
+    """Invoke cross-family reviewer in single-turn JSON mode (with 1 JSON/missing-item retry)."""
     rev_family = detect_model_family(
         reviewer_cfg.model_name,
         reviewer_cfg.provider_type,
@@ -417,6 +524,7 @@ def run_reviewer_crosscheck(
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "elapsed_ms": 0}
     fast_cfg = replace(reviewer_cfg, enable_thinking=False) if isinstance(reviewer_cfg, RuntimeModelConfig) else reviewer_cfg
     client = client_factory(fast_cfg)
+    first_parsed: dict[str, Any] | None = None
     parsed: dict[str, Any] | None = None
     err_msg: str | None = None
 
@@ -426,24 +534,65 @@ def run_reviewer_crosscheck(
                 system=payload["system_prompt"],
                 messages=messages,
                 tools=[],
-                max_tokens=4096,
+                max_tokens=8192,
             )
             _append_usage(usage, getattr(turn, "usage", None), getattr(turn, "elapsed_ms", 0))
-            parsed = _parse_review_json(getattr(turn, "text", ""))
-            if parsed is not None:
-                break
-            err_msg = "评审响应解析失败"
-            if attempt == 0:
-                messages.append(turn.raw_assistant or {"role": "assistant", "content": getattr(turn, "text", "")})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "你的上一次回复不是合法 JSON 对象。请仅输出一个合法 JSON 对象，不要附加解释文字或 Markdown。",
-                    }
-                )
+            current_parsed = _parse_review_json(getattr(turn, "text", ""))
         except (DeepSeekAPIError, ValueError, RuntimeError) as exc:
-            err_msg = f"评审模型调用失败：{exc}"
+            if first_parsed is not None:
+                parsed = first_parsed
+            else:
+                err_msg = f"评审模型调用失败：{exc}"
             break
+
+        if current_parsed is not None:
+            if first_parsed is not None:
+                parsed = _merge_review_json(first_parsed, current_parsed)
+                break
+            if attempt == 0:
+                missing_pn = bool(
+                    key_items.get("include_part_number")
+                    and not isinstance(current_parsed.get("part_number"), dict)
+                )
+                rev_map = _extract_review_items_map(current_parsed)
+                missing_ids = [
+                    str(it["id"])
+                    for it in (key_items.get("items") or [])
+                    if _norm_item_id(it.get("id")) not in rev_map
+                ]
+                if missing_pn or missing_ids:
+                    first_parsed = current_parsed
+                    missing_parts: list[str] = []
+                    if missing_ids:
+                        missing_parts.append(f"缺失 items id = {json.dumps(missing_ids, ensure_ascii=False)}")
+                    if missing_pn:
+                        missing_parts.append("缺少 part_number")
+                    followup_text = (
+                        "你上一次返回的 JSON 缺少以下检查项，请严格沿用原样 id 字符串补齐并仅输出合法 JSON："
+                        + "；".join(missing_parts)
+                        + "。"
+                    )
+                    leaks = find_leaked_tokens(followup_text, payload["forbidden_tokens"])
+                    if leaks:
+                        raise ValueError(f"盲读补全提示脱敏自检失败，检测到泄露数值/料号：{leaks}")
+                    messages.append(turn.raw_assistant or {"role": "assistant", "content": getattr(turn, "text", "")})
+                    messages.append({"role": "user", "content": followup_text})
+                    continue
+            parsed = current_parsed
+            break
+
+        if first_parsed is not None:
+            parsed = first_parsed
+            break
+        err_msg = "评审响应解析失败"
+        if attempt == 0:
+            messages.append(turn.raw_assistant or {"role": "assistant", "content": getattr(turn, "text", "")})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "你的上一次回复不是合法 JSON 对象。请仅输出一个合法 JSON 对象，不要附加解释文字或 Markdown。",
+                }
+            )
 
     review_diff = compare_reading_and_review(
         reading_spec,

@@ -252,6 +252,36 @@ def verify_against_reading_spec(
                     blocking_details.append(
                         f"{did} (`{of_ref}` {rank or 'max'}): 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]，实测 {measured}"
                     )
+        elif measure == "single_solid_extent":
+            solids = [s for sh in of_shapes for s in _get_solids(sh)] if of_ok else []
+            if not of_ok or not solids or expected is None:
+                base_entry["status"] = "unmatched"
+                base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}` 或实体为空"
+                if source in ("drawing", "user_confirmed"):
+                    blocking_details.append(f"{did} (`{of_ref}` single_solid_extent): 未匹配到零件 `{of_ref}`")
+            else:
+                idx = 0 if rank == "min" else (1 if rank == "mid" else 2)
+                vals = [_combined_sorted_extents([s])[idx] for s in solids]
+                exp_f = float(expected)
+                lo = exp_f + tol[0] - 1e-6
+                hi = exp_f + tol[1] + 1e-6
+                if all(lo <= v <= hi for v in vals):
+                    measured = round(sum(vals) / len(vals), 3)
+                    base_entry["measured"] = measured
+                    base_entry["status"] = "verified_pass"
+                    base_entry["detail"] = (
+                        f"逐实体单件包围盒 {len(vals)} 个实体全部命中：{min(vals):.3f}~{max(vals):.3f}mm"
+                    )
+                else:
+                    worst = max(vals, key=lambda v: 0.0 if lo <= v <= hi else (lo - v if v < lo else v - hi))
+                    measured = round(worst, 3)
+                    base_entry["measured"] = measured
+                    base_entry["status"] = "verified_fail"
+                    base_entry["detail"] = (
+                        f"逐实体单件包围盒 {len(vals)} 个实体越界：范围 {min(vals):.3f}~{max(vals):.3f}mm，"
+                        f"最偏 {measured}mm 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]"
+                    )
+                    blocking_details.append(f"{did} (`{of_ref}` {rank or 'max'}): {base_entry['detail']}")
         elif measure == "pitch":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"

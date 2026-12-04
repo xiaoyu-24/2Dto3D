@@ -12,7 +12,7 @@ x-backend: &backend
     DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/anthropic}
     DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
     DEEPSEEK_PROTOCOL: ${DEEPSEEK_PROTOCOL:-anthropic}
-    READING_PIPELINE_MODE: ${READING_PIPELINE_MODE:-shadow}
+    READING_PIPELINE_MODE: ${READING_PIPELINE_MODE:-gate}
   init: true
 services:
   mysql:

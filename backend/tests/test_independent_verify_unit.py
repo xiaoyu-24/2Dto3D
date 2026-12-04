@@ -330,3 +330,122 @@ print("HTTP400_OK")
 """ % str(ROOT / "cad_runner").replace("\\", "\\\\")
         proc = subprocess.run([str(CAD_PYTHON), "-c", probe], capture_output=True, text=True, check=True, timeout=30)
         assert "HTTP400_OK" in proc.stdout
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_single_solid_extent_passes_multi_solid_array_and_blocks_short_pin():
+    from cad_runner.sandbox import run_cad_job
+
+    def _pin_array_job(*, short_last_pin: bool = False):
+        pin_exprs = []
+        for i in range(5):
+            if short_last_pin and i == 4:
+                length, x0 = 10.0, 0.0
+            else:
+                length, x0 = 14.0, -4.0
+            pin_exprs.append(
+                f'cq.Solid.makeCylinder(0.4, {length}, cq.Vector({x0}, {(i - 2) * 4.245:.3f}, 0), cq.Vector(1, 0, 0))'
+            )
+        return f"""
+import cadquery as cq
+
+PRODUCT = "IV-SSE-01"
+TITLE = "单实体多针阵列测试"
+SOURCE = "test"
+EXPECTED_SOLIDS = 11
+PART_MANIFEST = {{
+    "plug_body": {{"label": "插头主体", "role": "outer_shell", "expected_solids": 1}},
+    "pins": {{"label": "插针组", "role": "pin", "expected_solids": 5}},
+    "conductors": {{"label": "铜芯导体", "role": "conductor", "expected_solids": 5}},
+}}
+
+def build():
+    assy = cq.Assembly(name=PRODUCT)
+    pins = cq.Compound.makeCompound([
+        {", ".join(pin_exprs)}
+    ])
+    conds = cq.Compound.makeCompound([
+        cq.Solid.makeCylinder(0.35, 6.0, cq.Vector(10.0, (i - 2) * 4.245, 0), cq.Vector(1, 0, 0))
+        for i in range(5)
+    ])
+    body = cq.Workplane("XY").box(10.0, 26.0, 8.0).translate((7.0, 0, 0))
+    body = body.cut(cq.Shape.cast(pins.wrapped)).cut(cq.Shape.cast(conds.wrapped))
+    assy.add(body.solids().first(), name="plug_body", color=cq.Color(0.2, 0.2, 0.2))
+    assy.add(pins, name="pins", color=cq.Color(0.85, 0.7, 0.2))
+    assy.add(conds, name="conductors", color=cq.Color(0.75, 0.4, 0.2))
+    return assy
+
+def checks(parts):
+    bb = parts["plug_body"].BoundingBox()
+    yield "本体长", bb.xlen, bb.xlen, 0.1
+"""
+
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "revision_reason": "initial_read",
+        "part_number": {"value": "IV-SSE-01", "source": "drawing", "page": 1, "bbox": None, "bbox_confidence": "low_confidence_vision"},
+        "parts": [
+            {"part_id": "plug_body", "label": "插头主体", "role": "outer_shell", "expected_solids": 1, "source": "drawing", "page": 1, "bbox": [0.1, 0.1, 0.3, 0.3], "bbox_confidence": "vector_calibrated"},
+            {"part_id": "pins", "label": "插针组", "role": "pin", "expected_solids": 5, "source": "drawing", "page": 1, "bbox": [0.1, 0.2, 0.3, 0.4], "bbox_confidence": "vector_calibrated"},
+            {"part_id": "conductors", "label": "铜芯导体", "role": "conductor", "expected_solids": 5, "source": "drawing", "page": 1, "bbox": [0.3, 0.2, 0.5, 0.4], "bbox_confidence": "vector_calibrated"},
+        ],
+        "dimensions": [
+            {
+                "id": "D_PIN_LEN",
+                "desc": "单根插针长度",
+                "value": 14.0,
+                "tol": [-0.2, 0.2],
+                "measure": "single_solid_extent",
+                "rank": "max",
+                "of": "pins",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.2, 0.2, 0.3, 0.3],
+                "bbox_confidence": "vector_calibrated",
+                "critical": True,
+            }
+        ],
+        "technical_notes": [],
+    }
+
+    ok_res = run_cad_job(
+        _pin_array_job(short_last_pin=False),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="shadow",
+    )
+    assert ok_res["ok"] is True, ok_res
+    ok_iv = ok_res["validation"]["independent_verification"]
+    assert ok_iv["counts"]["verified_pass"] == 1
+    assert ok_iv["counts"]["verified_fail"] == 0
+    assert ok_iv["items"][0]["status"] == "verified_pass"
+    assert abs(ok_iv["items"][0]["measured"] - 14.0) < 0.01
+
+    short_shadow = run_cad_job(
+        _pin_array_job(short_last_pin=True),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="shadow",
+    )
+    assert short_shadow["ok"] is True
+    short_iv = short_shadow["validation"]["independent_verification"]
+    assert short_iv["counts"]["verified_fail"] == 1
+    assert short_iv["items"][0]["status"] == "verified_fail"
+    assert abs(short_iv["items"][0]["measured"] - 10.0) < 0.01
+
+    short_gate = run_cad_job(
+        _pin_array_job(short_last_pin=True),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="gate",
+    )
+    assert short_gate["ok"] is False
+    assert "D_PIN_LEN" in (short_gate["error"] + short_gate.get("stderr", ""))
+

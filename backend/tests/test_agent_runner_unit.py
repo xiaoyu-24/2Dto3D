@@ -473,5 +473,23 @@ def test_acceptance_report_3c_sections_and_honest_unreviewed_label():
     assert "model_extra" in rep_unrev
 
 
+def test_prompt_part_id_vocabulary_shared_and_single_solid_extent_schema():
+    from app.agent_runner import (
+        READING_SYSTEM_PROMPT,
+        STANDARD_PART_ID_VOCABULARY,
+        SUBMIT_READING_SPEC_TOOL,
+        SYSTEM_PROMPT,
+    )
+
+    assert STANDARD_PART_ID_VOCABULARY.strip()
+    assert STANDARD_PART_ID_VOCABULARY in SYSTEM_PROMPT
+    assert STANDARD_PART_ID_VOCABULARY in READING_SYSTEM_PROMPT
+    measure_enum = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["dimensions"]["items"]["properties"]["measure"]["enum"]
+    assert "single_solid_extent" in measure_enum
+    assert "single_solid_extent" in READING_SYSTEM_PROMPT
+    assert "manual" in READING_SYSTEM_PROMPT
+
+
+
 
 

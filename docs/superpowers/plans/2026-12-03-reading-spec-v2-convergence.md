@@ -1,7 +1,7 @@
 # 提案与实施方案：阶段 3C-v2 —— 3C-Shadow 审查缺陷修复与 3C-Gate 准入收敛
 
 - **日期**：2026-12-03
-- **状态**：待审批开工（执行前须先对已完成阶段 **0 + 1 + 2A + 3A + 3B + 3C-Shadow** 执行一笔**本地 `git commit` 保底**，严禁 `git push`）
+- **状态**：已完成本地保底提交（`f61914b`）、5 项收敛实现、全量测试与 20 图实测（2026-12-03）；3C-Gate 启用收口见 [2026-12-04-stage-3c-gate-readiness.md](2026-12-04-stage-3c-gate-readiness.md)
 - **变更类型**：针对 3C-Shadow 20 图实测与代码审查暴露的 5 项精准问题做最小化修复与回归验证，不改数据库结构（仍保持 `014_reading_spec_verify`）、不改外部 API 路径、暂保持 `READING_PIPELINE_MODE=shadow`；待 20 图复跑达到准入门槛后再审批切入 `3C-Gate`
 - **前置基础**：阶段 3C-Shadow 实测报告 [shadow_3c_report.md](../../../output/eval/20261203-001914-convert/shadow_3c_report.md)（`19/20` 发布、`reading_spec` 20/20、盲读 20/20、独立校验 353 项）
 - **关联文档**：[2d-to-3d-accuracy-roadmap.md](../../2d-to-3d-accuracy-roadmap.md)、[2026-12-02-reading-spec-and-independent-verify.md](2026-12-02-reading-spec-and-independent-verify.md)

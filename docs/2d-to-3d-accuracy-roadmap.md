@@ -1,6 +1,6 @@
 # 2D 图纸转 3D：准确性改进六步方案
 
-**进度快照：2026-12-03。前置阶段 0（单工作区合并）、第 1 步（`20261202-122412-convert` 基线）、第 2 步 2A 通用几何内部自查及 `/build` 阻塞门禁（`20261202-165144-convert`）、第 3 步 **3A 零件身份约定（`20261202-190339-convert`：`20/20` 发布、`part_manifest` `20/20`）**、**3B 产品内评审模型配置与逐次不同源校验（`013_reviewer_model`）** 以及 **3C-Shadow（矢量坐标校准、读写分离、`deepseek-flash` 零泄漏盲读、平台独立 STEP 5 态校验、迁移 `014_reading_spec_verify`、默认 `READING_PIPELINE_MODE=shadow` 与 `20261203-001914-convert` 20 图实测）**均已完成本地实现与全量验证；当前暂维持 `shadow` 旁路观测模式（`gate` 阻断门禁仅于单测/集成测试覆盖，待审阅 Shadow 数据与修复 3 项误报收敛点后再另行审批开启）；第 2B 步投影比对及第 4～6 步未开工。当前所有改动保留在工作区分支 `feat/eval-testset`，尚未提交、推送或部署线上。** 本文保存整体方案和恢复工作的入口，不代表后续功能已获实施审批。本文只描述方案，执行由实施方按各步验收条件进行；详细架构、数据结构、文件改动清单与验收门禁见[总体实施方案](superpowers/plans/2026-12-02-accuracy-roadmap-implementation.md)。
+**进度快照：2026-12-04。前置阶段 0（单工作区合并）、第 1 步（`20261202-122412-convert` 基线）、第 2 步 2A 通用几何内部自查及 `/build` 阻塞门禁（`20261202-165144-convert`）、第 3 步全部子阶段——**3A 零件身份约定（`20261202-190339-convert`）**、**3B 产品内评审模型配置与逐次不同源校验（`013_reviewer_model`）**、**3C-Shadow（`014_reading_spec_verify`）**、**3C-v2 收敛** 及 **3C-Gate 收口与默认门禁切换（`20261204-220351-convert`：正式默认启用 `READING_PIPELINE_MODE=gate`，盲审用例一致 `19/20=95.0%`、关键尺寸项盲审 `71/71=100%`、缺项假争议清零 `0/20`、`e200916071b` 恢复发布、已发布 17 件 `part_manifest` / 2A 自查 / 独立 STEP 校验全部 100% 通过）**——均已完成实施与全量验证。阶段 0–3C-Shadow 位于本地保底提交 `f61914b`，其上的 3C-v2 与 3C-Gate 改动留在分支 `feat/eval-testset` 工作区（未提交、未推送、未部署线上），待用户审阅 `3C-Gate` 实测结果；第 2B 步投影比对及第 4～6 步未开工。** 本文保存整体方案和恢复工作的入口，不代表后续功能已获实施审批。本文只描述方案，执行由实施方按各步验收条件进行；详细架构、数据结构、文件改动清单与验收门禁见[总体实施方案](superpowers/plans/2026-12-02-accuracy-roadmap-implementation.md)。
 
 ## 方案评审决定（2026-12-02）
 
@@ -78,13 +78,13 @@ flowchart LR
 
 | 步骤 | 交付目标 | 当前状态 |
 |---|---|---|
-| 0. 取消多项目、合并为单一全局工作区（前置） | 合并现有项目与模型供应商、统一全局三角色、评测批次 `is_eval` 默认隐藏 | 已完成本地实现、迁移与验证（`012_single_workspace`、全局三角色与路由、`410 Gone` 下线多项目、前端开关与徽标、`eval/run.py`、`msedge` E2E 全部通过；未提交） |
-| 1. 测试集和准确率指标 | 评审模型交叉核对的答案、可重复评分、含负例的可比较基线 | 已完成（11 项单测 + 5 类负例回归 + 20 份答案 `deepseek-flash` 盲读冻结 + `20261202-existing-crosschecked` 重算 + `20261202-122412-convert` 全流程 20/20 `gpt-6.2-astra` 基线） |
-| 2. 内部自查和投影比对 | 几何检查发现悬空、漏件和穿插；投影辅助发现缺特征和方向错误 | **2A 通用内部自查 + `/build` 阻塞门禁已完成**（[internal_audit.py](../cad_runner/scripts/internal_audit.py)、[build_cad.py](../cad_runner/scripts/build_cad.py)、[agent_runner.py](../backend/app/agent_runner.py)、[audit_internal.py](../eval/audit_internal.py)；宿主机 37 项单测与容器 90 项回归全通过；两套历史基线旁路均耗时 < 2.5 s 且 0 误报；接入 `/build` 后 `20261202-165144-convert` 实测 `20/20` 通过、图纸未示项 `2/8 (25%) → 8/10 (80%)`；未提交）；2B 暂未开工 |
-| 3. 零件身份约定、带出处读图、自动校验和覆盖检查 | 零件 ID 贯穿读图到交付；关键尺寸和结构从原图到验收可追溯 | **3A、3B 与 3C-Shadow 均已完成（默认旁路模式，`gate` 待审阅数据后另批）**（3A：`20261202-190339-convert` `20/20` 发布、`part_manifest` 20/20、未匹配 `0`；3B：`013_reviewer_model` 三级不同源拦截；3C-Shadow：[3C 提案](superpowers/plans/2026-12-02-reading-spec-and-independent-verify.md)、[014_reading_spec_and_independent_checks.py](../backend/migrations/versions/014_reading_spec_and_independent_checks.py) (`014_reading_spec_verify`)、[drawing_input.py](../backend/app/drawing_input.py)、[reading_spec.py](../backend/app/reading_spec.py)、[reading_review.py](../backend/app/reading_review.py)、[independent_verify.py](../cad_runner/scripts/independent_verify.py)、[agent_runner.py](../backend/app/agent_runner.py)、[dynamic_work.py](../backend/app/dynamic_work.py) 及前端展示；容器 `109 passed, 10 skipped`、宿主机 `48 passed`、Edge 5 场景通过；20 图 Shadow 实测 [shadow_3c_report.md](../output/eval/20261203-001914-convert/shadow_3c_report.md) 已交付，未提交） |
+| 0. 取消多项目、合并为单一全局工作区（前置） | 合并现有项目与模型供应商、统一全局三角色、评测批次 `is_eval` 默认隐藏 | 已完成并本地提交 `f61914b`（`012_single_workspace`、全局三角色与路由、`410 Gone` 下线多项目、前端开关与徽标、`eval/run.py`、`msedge` E2E 全部通过；未推送） |
+| 1. 测试集和准确率指标 | 评审模型交叉核对的答案、可重复评分、含负例的可比较基线 | 已完成并本地提交 `f61914b`（11 项单测 + 5 类负例回归 + 20 份答案 `deepseek-flash` 盲读冻结 + `20261202-existing-crosschecked` 重算 + `20261202-122412-convert` 全流程 20/20 `gpt-6.2-astra` 基线） |
+| 2. 内部自查和投影比对 | 几何检查发现悬空、漏件和穿插；投影辅助发现缺特征和方向错误 | **2A 通用内部自查 + `/build` 阻塞门禁已完成并本地提交 `f61914b`**（[internal_audit.py](../cad_runner/scripts/internal_audit.py)、[build_cad.py](../cad_runner/scripts/build_cad.py)、[agent_runner.py](../backend/app/agent_runner.py)、[audit_internal.py](../eval/audit_internal.py)；宿主机 37 项单测与容器 90 项回归全通过；接入 `/build` 后 `20261202-165144-convert` 实测 `20/20` 通过、图纸未示项 `2/8 (25%) → 8/10 (80%)`；未推送）；2B 暂未开工 |
+| 3. 零件身份约定、带出处读图、自动校验和覆盖检查 | 零件 ID 贯穿读图到交付；关键尺寸和结构从原图到验收可追溯 | **全部子阶段（3A、3B、3C-Shadow、3C-v2、3C-Gate）已完成并默认启用 `READING_PIPELINE_MODE=gate`**（[3C-Gate 提案](superpowers/plans/2026-12-04-stage-3c-gate-readiness.md)；容器 `118 passed, 10 skipped`、宿主机 `63 passed`、`npm run build` 0、Edge E2E 全通过；20 图实测 [gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)：`17 published / 2 nc / 1 fail`、盲审 `19/20` 一致、尺寸项 `71/71=100%`、缺项假分歧 `0/20`、独立 STEP 校验 `66/66=100%` (`verified_fail=0`, `unmatched=0`)；保留 `.env` 一键回退 `shadow`；3C-v2+3C-Gate 改动在 `feat/eval-testset` 待审阅授权提交） |
 | 4. 规则库和修正闭环 | 经审核的纠正可复用，冲突可追踪 | 推迟，样本量足够后再启动 |
 | 5. 常见系列参数化生成器 | 同系列不同合法型号稳定生成，未知系列仍动态建模 | 未开工 |
-| 6. 审核页面尺寸与 3D 联动 | 在原图、实测值和对应零件之间定位 | 未开工 |
+| 6. 审核页面尺寸与 3D 联动 | 在原图、实测值和对应零件之间定位 | 专项提案已就绪，待审批开工（见[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)；含前置本地提交封存阶段 3C-v2/3C-Gate，零数据库迁移） |
 
 ### 1. 测试集和准确率指标
 
@@ -92,16 +92,16 @@ flowchart LR
 
 [参考报告](../output/eval/20261201-155117-existing/report.md)和[结构化结果](../output/eval/20261201-155117-existing/results.json)是本机运行产物；原图、答案和运行结果均不随 Git 检出。为避免本地报告丢失后无法恢复上下文，关键结果记录如下：
 
-| 指标 | 现有 STEP（草稿口径 `20261201-155117`） | 现有 STEP（AI 交叉核对基线 `20261202-existing-crosschecked`） | `gpt-6.2-astra` 阶段 1 基线（`20261202-122412-convert`） | 接入 2A 门禁 + 内部接线提示词（`20261202-165144-convert`） | 阶段 3A 零件身份约定（`20261202-190339-convert`） | 阶段 3C-Shadow（`20261203-001914-convert`） |
-|---|---:|---:|---:|---:|---:|---:|
-| 纳入/转换成功数 | 20/20（样本来自已发布任务，不是全流程成功率） | 20/20 | 20/20（停在待确认 `0`） | **20/20**（停在待确认 `0`） | **20/20**（停在待确认 `0`；`part_manifest` 合规 **20/20**） | **19/20**（停在待确认 `0`；`part_manifest` 合规 **19/19**；`wl-b03-y50` 支路端子被 `HARNESS` 阻塞） |
-| 料号正确 | 18/20 | 10/10（另有 10 份料号存疑不计分母） | 10/10（另有 10 份料号存疑不计分母） | **10/10**（另有 10 份料号存疑不计分母） | **10/10**（另有 10 份料号存疑不计分母） | **10/10**（另有 10 份料号存疑不计分母） |
-| 图纸标注项通过 | 110/115（96%） | 97/101（96%） | 93/102（91%） | **95/101（94%）** | **103/104（99%）**（`--strict-part-ids`：`95/95 = 100%`） | **92/102（90%）**（缺 `wl-b03-y50` 占 5 项；M8 关键词未命中 4 项/未匹配 2 项） |
-| 图纸未示项通过 | 5/11（45%） | 5/10（50%） | 2/8（25%） | **8/10（80%）** | **8/10（80%）**（`--strict-part-ids`：`7/9 = 78%`） | **7/10（70%）** |
-| 图纸有误项通过 | 2/3（67%） | 1/2（50%） | 0/1（0%） | **1/2（50%）** | **1/2（50%）** | **1/2（50%）** |
-| 人工核对 / 未匹配 / 存疑 | 106 / 4 / – | 106 / 3 / 17（存疑与未匹配不计入通过率） | 106 / 5 / 17（存疑与未匹配不计入通过率） | 106 / 3 / 17（存疑与未匹配不计入通过率） | 106 / **0** / 17（ID 精确命中 `80` / 回退 `10`；`--strict-part-ids` 未匹配 `10`） | 106 / 2 / 17（ID 精确命中 `44` / 回退 `33`） |
-| 有效核对占比 / 自动可测占比 | – | 116/133（87.2%） / 113/239（47.3%） | 116/133（87.2%） / 111/239（46.4%） | 116/133（87.2%） / 113/239（47.3%） | 116/133（87.2%） / **116/239（48.5%）** | 116/133（87.2%） / 114/239（47.7%） |
-| 平均输入 / 输出 token 与耗时 | – | – | 61,484 / 2,130 token · 60 秒/图（平均建模失败 `0.7` 次） | 66,090 / 2,112 token · 70 秒/图（平均建模失败 **`0.6` 次**） | 65,174 / 2,205 token · **62 秒/图**（平均建模失败 `0.6` 次） | **98,114 / 6,589 token · 147.4 秒/图**（含读图 65.3s + 盲读 13.2s + 建模 60.9s，建模失败 `0.5` 次） |
+| 指标 | 现有 STEP（草稿口径 `20261201-155117`） | 现有 STEP（AI 交叉核对基线 `20261202-existing-crosschecked`） | `gpt-6.2-astra` 阶段 1 基线（`20261202-122412-convert`） | 接入 2A 门禁 + 内部接线提示词（`20261202-165144-convert`） | 阶段 3A 零件身份约定（`20261202-190339-convert`） | 阶段 3C-Shadow（`20261203-001914-convert`） | 阶段 3C-v2 Shadow（`20261203-092902-convert`） | 阶段 3C-Gate 默认门禁（`20261204-220351-convert`） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 纳入/转换成功数 | 20/20（样本来自已发布任务，不是全流程成功率） | 20/20 | 20/20（停在待确认 `0`） | **20/20**（停在待确认 `0`） | **20/20**（停在待确认 `0`；`part_manifest` 合规 **20/20**） | **19/20**（停在待确认 `0`；`part_manifest` 合规 **19/19**；`wl-b03-y50` 支路端子被 `HARNESS` 阻塞） | **16/20**（`part_manifest` 合规 **16/16**；2 件 `needs_confirmation` 为真实图面矛盾；`e200916071b` / `wl-b03-y50` 遭 `harness_view` 误杀） | **17/20**（`part_manifest` & 2A 自查 **17/17**；`e200916071b` 恢复发布；2 件 `needs_confirmation` 为真实图面错标/料号位数分歧；`wl-b03-y50` 消除假贴片误杀并在 `gate` 独立校验自修复后因跨省略区复合件止步） |
+| 料号正确 | 18/20 | 10/10（另有 10 份料号存疑不计分母） | 10/10（另有 10 份料号存疑不计分母） | **10/10**（另有 10 份料号存疑不计分母） | **10/10**（另有 10 份料号存疑不计分母） | **10/10**（另有 10 份料号存疑不计分母） | **7/10**（已发布集 **7/7**，3 缺均因未发布；跨家族盲审 **20/20 = 100%**） | **9/10**（已发布集 **9/9**；盲审用例 **19/20 = 95%**、关键尺寸 **71/71 = 100%**、缺项假分歧 **0/20**） |
+| 图纸标注项通过 | 110/115（96%） | 97/101（96%） | 93/102（91%） | **95/101（94%）** | **103/104（99%）**（`--strict-part-ids`：`95/95 = 100%`） | **92/102（90%）**（缺 `wl-b03-y50` 占 5 项；M8 关键词未命中 4 项/未匹配 2 项） | **77/102（75%）**（已发布 16 件 **`77/83 = 92.8%`**；独立 STEP 校验 **`63/63 = 100%`**、`verified_fail = 0`、`unmatched = 0`） | **84/102（82%）**（已发布 17 件 **`84/89 = 94.4%`**；独立 STEP 校验 **`66/66 = 100%`**、`verified_fail = 0`、`unmatched = 0`） |
+| 图纸未示项通过 | 5/11（45%） | 5/10（50%） | 2/8（25%） | **8/10（80%）** | **8/10（80%）**（`--strict-part-ids`：`7/9 = 78%`） | **7/10（70%）** | **5/10（50%）**（4 件未发布占缺） | **6/10（60%）**（已发布集 `6/9 = 66.7%`） |
+| 图纸有误项通过 | 2/3（67%） | 1/2（50%） | 0/1（0%） | **1/2（50%）** | **1/2（50%）** | **1/2（50%）** | **1/2（50%）** | **1/2（50%）** |
+| 人工核对 / 未匹配 / 存疑 | 106 / 4 / – | 106 / 3 / 17（存疑与未匹配不计入通过率） | 106 / 5 / 17（存疑与未匹配不计入通过率） | 106 / 3 / 17（存疑与未匹配不计入通过率） | 106 / **0** / 17（ID 精确命中 `80` / 回退 `10`；`--strict-part-ids` 未匹配 `10`） | 106 / 2 / 17（ID 精确命中 `44` / 回退 `33`） | 106 / 2 / 17（ID 精确命中 `51` / 回退 `10`；独立验证 `unmatched = 0`） | 106 / 2 / 17（ID 精确命中 **`61`** / 回退 `10`；独立验证 `unmatched = 0`） |
+| 有效核对占比 / 自动可测占比 | – | 116/133（87.2%） / 113/239（47.3%） | 116/133（87.2%） / 111/239（46.4%） | 116/133（87.2%） / 113/239（47.3%） | 116/133（87.2%） / **116/239（48.5%）** | 116/133（87.2%） / 114/239（47.7%） | 116/133（87.2%） / 114/239（47.7%） | 116/133（87.2%） / 114/239（47.7%） |
+| 平均输入 / 输出 token 与耗时 | – | – | 61,484 / 2,130 token · 60 秒/图（平均建模失败 `0.7` 次） | 66,090 / 2,112 token · 70 秒/图（平均建模失败 **`0.6` 次**） | 65,174 / 2,205 token · **62 秒/图**（平均建模失败 `0.6` 次） | **98,114 / 6,589 token · 147.4 秒/图**（含读图 65.3s + 盲读 13.2s + 建模 60.9s，建模失败 `0.5` 次） | **99,155 / 6,659 token · 133.1 秒/图**（总耗时 2662.8s，较初版 3C 提速 ~9.7%，建模失败 `0.5` 次） | **87,145 / 6,301 token · 155.0 秒/图**（总耗时 3100.9s；总输入 Token 较 3C-v2 **-12.1%**，建模失败 `0.5` 次） |
 
 - `WL-B21-672`（任务 13）的 STEP 最长边为 144 mm，图纸所标插头和露出线缆长度合计约 848 mm（注：该项因评审模型未加分段 48 mm 读为 800 mm 而标为存疑）；试跑也未测到插针组与导芯接触。`WL-B21-417-12100`（任务 18）的总长通过，但也未测到插针组与铜芯接触。国标电源线（任务 36）的 7 项双读一致自动检查全部通过（`cable_length` 标为存疑），可作为正例。组级几何接触不是逐针接线正确或电气连通的证明；复核失败项时要排除零件命名和分组误差。
 - **阶段 1 本次执行与验证记录（2026-12-02）：**
@@ -218,6 +218,44 @@ flowchart LR
 
 - **验收条件：** 零件 ID 缺失或多余、漏掉关键标注、建错有证据的尺寸、交换视图或试图删除独立检查项，都有可复现的负向用例；评审模型二次读图的分歧能进入人工确认；报告能追溯到原图页和区域、对应零件、公差、实测值及结果。不可自动测量的项不计为通过。
 
+- **阶段 3C-v2 收敛与 Shadow 复跑验证（2026-12-03）：**
+  - 先完成阶段 0–3C-Shadow 纯本地保底提交（`feat/eval-testset` `f61914b`，未推送），随后按 [阶段 3C-v2 收敛提案](superpowers/plans/2026-12-03-reading-spec-v2-convergence.md) 完成 5 项修复：
+    - [reading_spec.py](../backend/app/reading_spec.py)：`parse_confirmation_updates` 对齐「按评审读数修正」/「确认按建模读数执行」按钮语义并自动联动 `count` 对应 `parts[].expected_solids`；将数字型 `count` / `manual` 纳入矢量坐标校准；新增 `_OF_WHOLE_ALIASES`（`assembly`/`all`/`overall`/`whole`/`entire_assembly`/`product` → `*`）、拒绝 `of` 传对象字典、强制 `extent`/`single_solid_extent` 携带 `rank`、限制 `pitch` 仅用于 `expected_solids >= 2`；
+    - [agent_runner.py](../backend/app/agent_runner.py)：抽取共用常量 `STANDARD_PART_ID_VOCABULARY` 同时注入 `SYSTEM_PROMPT` 与 `READING_SYSTEM_PROMPT`，在 `SUBMIT_READING_SPEC_TOOL` 与读图提示词加入 `single_solid_extent`；
+    - [independent_verify.py](../cad_runner/scripts/independent_verify.py)：新增 `single_solid_extent` 逐实体包围盒测量与 `gate` 阻断；
+    - [reading_review.py](../backend/app/reading_review.py)：支持 `single_solid_extent` 抽检与比对、单次 `max_tokens=8192`、双向受控系列料号通配模板匹配 `_matches_pn_template` / `_is_template_part_number_match`。
+  - **全量测试验证（2026-12-03，均在最终编辑后运行）**：
+    - 宿主机单测：`$env:PYTHONPATH="backend"; python -m pytest --noconftest --basetemp=output/tmp-pytest backend/tests/test_cad_runner_unit.py backend/tests/test_internal_audit_unit.py backend/tests/test_independent_verify_unit.py backend/tests/test_agent_runner_unit.py backend/tests/test_eval_score_unit.py backend/tests/test_reading_spec_and_review_unit.py -v` → **`55 passed, 5 warnings`**（退出码 `0`，`332.77 s`）；
+    - 前端构建：`npm --prefix frontend run build` → 退出码 `0`（`860 ms`）；
+    - 容器后端全量集成测试：`docker compose -f compose.yaml -f compose.test.yaml run --rm tests python -m pytest -v -p no:cacheprovider --ignore=tests/test_cad_runner_unit.py --ignore=tests/test_eval_score_unit.py --ignore=tests/test_internal_audit_unit.py --ignore=tests/test_independent_verify_unit.py` → **`113 passed, 10 skipped`**（退出码 `0`，`92.10 s`；跳过项为 `test_m3.py` 9 项 + `test_m5_repair.py` 1 项外部仿真/冷却用例，含 `test_dynamic_pipeline.py` 新增 `按评审读数修正` 端到端测试）。
+  - **20 张 3C-v2 Shadow 基线实测与对比（保持默认 `READING_PIPELINE_MODE=shadow`）**：
+    - 执行 `python -u eval/run.py convert --profile 5 --reviewer-profile 3 --compare output/eval/20261202-190339-convert/results.json --strict-cross-family`（退出码 `0`，总耗时 `2662.77 s`，输入 `1,983,092` / 输出 `133,189` token），生成 [report.md](../output/eval/20261203-092902-convert/report.md) 与三轮对比报告 [shadow_3c_report.md](../output/eval/20261203-092902-convert/shadow_3c_report.md)：
+      - `part_manifest` 合规 `16/16 (100.0%)`（`missing_drawing_parts=0`、`solid_count_mismatches=0`）；
+      - 独立 STEP 验证 **`verified_fail` `2 → 0`、`unmatched` `14 → 0`**（已发布集 `63/63` 100% 通过，`single_solid_extent` 在已发布集 `3/3` 通过）；
+      - 料号跨家族盲审 `9/20 → 20/20 (100.0%)`、`reviewer_error` `1/20 → 0/20`、用例级盲审一致 `8/20 (40%) → 15/20 (75%)`；
+      - 7 份矢量 PDF 校准率 `17/160 (10.6%) → 47/172 (27.3%)`（全集 `17/495 → 47/505`）；
+      - 转换结果：`16 published`、`2 needs_confirmation`（`e200916077b` 套厚度口径矛盾、`wldbf0-1561g1208` 图面笔误 `1.25 mm` 物理孔干涉被诚实挂起）、`2 failed`（`e200916071b`、`wl-b03-y50` 建模未收敛）；`disputed` 剩余 `5/20`（4 例含 `deepseek-flash` 漏回部分 `items` 导致 `reviewer_value=None`）。
+    - **Gate 准入建议**：独立 STEP 子门禁已零失配零误报；因存在 `4/20` 盲审漏回缺项引发的非真实分歧及复杂线束三阶段建模收敛问题，建议暂保持默认 `shadow`（等待用户审阅后再决策是否开启 `gate`）。
+
+- **阶段 3C-Gate 收口修复、默认启用 `gate` 与 20 图实测验收（2026-12-04）：**
+  - 按获批提案[阶段 3C-Gate 提案](superpowers/plans/2026-12-04-stage-3c-gate-readiness.md)以 TDD 方式完成 3 项最小化改动（不改数据库迁移，保持 `014_reading_spec_verify`，保留 `.env` 中 `READING_PIPELINE_MODE=shadow` 一键回退）：
+    - [harness_view.py](../cad_runner/scripts/harness_view.py) 与 [build_cad.py](../cad_runner/scripts/build_cad.py)：`write_html()` 向 `prepare_harness()` 透传 `part_manifest=manifest`；改为以省略直线段 `z ∈ [0, span]` 截段包围盒 `span_box` 计算主缆轴心 `(cx, cy)` 与半径 `cable_r`；优先按 `part_manifest` 语义角色精确区分非缆层角色（放行 `sleeve`/`outer_shell`/`fastener`/`pin` 等）、内部缆层角色（`cable_core`/`shield`/`cable_jacket` 严格检查贯通）与 `conductor`（仅拦无壳包裹端头假片），无清单旧脚本排除 `sleeve|shrink|套管|热缩|tape|胶带|label|标签|clip|splice|压线`；
+    - [reading_review.py](../backend/app/reading_review.py)：新增 `_extract_review_items_map()` 支持列表/字典型 `items` 及 `id` 大小写不敏感索引；`run_reviewer_crosscheck()` 首轮解析合法 JSON 后若遗漏 `part_number` 或任意 `key_items["items"]` ID 则自动触发 1 次经 `find_leaked_tokens()` 校验的零泄漏补全重试并合并首轮结果；重试后仍缺失项严格判 `disputed` 且写入 `note="评审未返回该检查项"`；
+    - [compose.yaml](../compose.yaml) 与 [agent_runner.py](../backend/app/agent_runner.py)：将默认运行模式由 `shadow` 切换为 `gate`，并将 4 个单阶段集成测试（`test_dynamic_pipeline.py`、`test_multi_provider.py`、`test_permissions.py`、`test_task_deletion.py`）中隐式依赖 `shadow` 回退的用例显式声明 `READING_PIPELINE_MODE=shadow`。
+  - **全量验证结果（2026-12-04，均在最终代码变更后执行）**：
+    - 宿主机 CAD 与评测单测：`$env:PYTHONPATH='backend'; python -m pytest --noconftest --basetemp=output/tmp-pytest backend/tests/test_cad_runner_unit.py backend/tests/test_internal_audit_unit.py backend/tests/test_independent_verify_unit.py backend/tests/test_agent_runner_unit.py backend/tests/test_eval_score_unit.py backend/tests/test_reading_spec_and_review_unit.py -v` → **`63 passed, 5 warnings`**（退出码 `0`，`320.38 s`；含新增 3 项真实 CadQuery `harness_view` 正反例、4 项 `reading_review` 大小写/补全重试/零泄漏/缺项判分歧单测及默认 `gate` 模式单测）；
+    - 容器后端全量集成测试：`$env:M12_PDF_PATH='D:/desktop/测试文件.pdf'; docker compose -f compose.yaml -f compose.test.yaml run --rm tests python -m pytest -v -p no:cacheprovider --ignore=tests/test_cad_runner_unit.py --ignore=tests/test_eval_score_unit.py --ignore=tests/test_internal_audit_unit.py --ignore=tests/test_independent_verify_unit.py` → **`118 passed, 10 skipped`**（退出码 `0`，`103.66 s`；跳过项为既有 M3/M5 外部仿真桩用例）；
+    - 前端构建：`npm --prefix frontend run build` → 退出码 `0`（`476 ms`）；
+    - 本地重建与默认 `gate` 校验：`docker compose up -d --build` → 退出码 `0`，确认 `api` 与 `worker` 内均为 `READING_PIPELINE_MODE=gate`、`/api/health` 返回 `{"ok":true}`、`alembic_version = 014_reading_spec_verify`；
+    - Microsoft Edge 端到端（Playwright 显式指定 `channel="msedge"`）：全部 4 项场景通过（退出码 `0`：`EDGE_CHECK_1_CONFLICT_TABLE_OK`、`EDGE_CHECK_2_CONFIRM_SUBMIT_OK`、`EDGE_CHECK_3_UPGRADED_V2_OK`、`EDGE_CHECK_4_NON_ADMIN_REDLINE_OK`、`EDGE_E2E_3C_GATE_ALL_PASSED`、`CLEANUP_OK`、`WORKER_RESTARTED_OK`），验证了 `gate` 冲突对照表、点击「按评审读数修正」提交续跑升版 `读图 v2` 与非管理员隐藏红线，临时数据已清理完毕。
+  - **20 张冻结测试集 `3C-Gate` 全流程实测（`READING_PIPELINE_MODE=gate`）**：
+    - 执行 `python -u eval/run.py convert --profile 5 --reviewer-profile 3 --compare output/eval/20261202-190339-convert/results.json --strict-cross-family` → 退出码 `0`（总耗时 `3100.92 s`，总输入 `1,742,903` / 输出 `126,016` token，较 3C-v2 输入 Token **降低 12.1%**），生成 [report.md](../output/eval/20261204-220351-convert/report.md) 与四轮对比报告 [gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)：
+      - **转换状态**：**`17 published` / `2 needs_confirmation` / `1 failed`**；已发布 17 件实现 **`part_manifest` 17/17 (100%)**、**2A 内部自查 17/17 (100%)**、**独立 STEP 校验 `66/66 (100%)`（`verified_fail=0`、`unmatched=0`、`single_solid_extent` 3/3）**；
+      - **复杂线束恢复与 `gate` 自修复实证**：`e200916071b` 恢复 `published`（图纸标注 `6/6` 全通过）；`wl-b03-y50` 彻底消除假贴片误杀，并在 Step 10 被 `gate` 独立校验精准拦截斜放 USB 热缩管单件包围盒偏差（`18.28 mm` vs `20 mm`）后于 Step 11–12 自修复通过全部 STEP 独立校验（最终因 P1/P3 跨省略区复合件 `speaker_sockets` 触发省略区保护及去省略后 26 部件超 16 上限而主动止步）；`gb-power-cord` `c13_length` 恢复全项满分通过；
+      - **盲审缺项彻底清零**：用例级盲审一致 **`19/20 (95.0%)`**、关键尺寸项 **`71/71 (100.0%)`**、缺项型假争议由 `4/20 (14 项)` 降至 **`0/20 (0 项)`**、`reviewer_error = 0/20`；7 份矢量 PDF 校准率 **`46/165 (27.9%)`**（全集 `46/511 = 9.0%`）；
+      - **2 例 `needs_confirmation` 全部为高价值真实分歧（零工具假阳性）**：`wldbf0-1561g1208`（图面错标 `1.25 mm` 装不下 `7.90 mm` 凸壳与 `Ø3.05` 孔）与 `wlu3f0-181xxx190`（`gate` 盲审拦截料号少读 1 位 `X`：`WLU3F0-1811G1190` vs `WLU3F0-181XX190`）；
+      - **`score.py` 指标回升**：全集图纸标注 `77/102 (75%) → 84/102 (82%)`，已发布 17 件 **`84/89 (94.4%)`**，`part_id` 精确命中 `51 → 61`。
+
 ### 4. 规则库和修正闭环
 
 **推迟启动：** 目前只有 29 个任务、20 张去重图纸，积累不出经多次验证的规则。待第 3 步上线并积累足够纠正记录后再启动，安排在第 5 步之后。
@@ -242,5 +280,5 @@ flowchart LR
 
 - **顺序：** 先完成前置 0 步（取消多项目并合并为单一全局工作区），随即将第 1 步剩余的 `convert` 对照基线跑完；第 2 步先做几何自查旁路试验；第 3 步先提零件身份约定，再把评审模型与证据、独立校验接入流程；之后第 5、6 步，第 4 步待样本足够后再做。不用看到的少数样本直接定全局规则。
 - **风险与成本：** 投影比对能定位疑点，不能证明尺寸；目前包围盒、计数和组级接触也不能替代所有特征或接线检查。token 不设上限，但仍须记录每步的耗时、token、漏报、误报和人工复核量，作为是否启用到产品的依据。保留已知负例回归，避免靠缩小分母（包括把项标为存疑或未匹配）提高通过率。
-- **待确认事项：** 审批并执行 [阶段 3C-v2 收敛提案](superpowers/plans/2026-12-03-reading-spec-v2-convergence.md)（先对阶段 0–3C-Shadow 做本地 `git commit` 保底，再收敛 `parse_confirmation_updates` 快捷按钮 Bug、3A 标准 `part_id` 词表与矢量校准范围、`of`/`extent.rank`/`pitch` 强校验、`single_solid_extent` 及通配料号比对口径，复跑 20 图确认达标后再审批开启 `3C-Gate`）；阶段 2B 投影定性比对试验（可选）。取消多项目合并、评审模型按次从已配置全局供应商中选择及产品内逐次不同源校验（阶段 3B，`013`）、通用几何内部自查接入 `/build` 阻塞门禁、阶段 3A 零件身份约定与 3C-Shadow（`014`）均已落定实施。修改流程、API、数据模型、权限或发布条件前另提阶段方案；提交、推送和部署另行授权。
-- **进度维护：** 每阶段完成或中断时更新本文的日期、状态表、验证命令与退出结果、未验证范围及可复跑产物位置。下一步待执行本地保底提交与 [阶段 3C-v2 收敛提案](superpowers/plans/2026-12-03-reading-spec-v2-convergence.md) 复跑验证。
+- **待确认事项：** 阶段 3C-Gate 已全部通过审查（[gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)）；已起草[阶段 6 审核页面尺寸与 3D 联动提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)（前置先对 3C-v2 + 3C-Gate 做本地保底提交，随后实施离线 3D 联动桥、原图跨页 `bbox` 高亮、外观/内部视图一键切换、四类出处徽章与 Microsoft Edge 6 场景 E2E 验收），待用户发出开工指令执行。阶段 5 参数化生成器（待选定高频系列并补充完整选型表图纸）、阶段 2B 投影定性比对试验（可选）与线上 GCP 部署待后续另行授权。
+- **进度维护：** 每阶段完成或中断时更新本文的日期、状态表、验证命令与退出结果、未验证范围及可复跑产物位置。当前阶段 3 已全部收口，下一步按[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)先做本地保底提交再推进审核联动开发。

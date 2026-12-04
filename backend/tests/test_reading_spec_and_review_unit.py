@@ -210,7 +210,7 @@ def test_reading_spec_schema_calibration_and_consistency_rules():
     mismatch["dimensions"][1]["value"] = 10.0  # 10 + 800 = 810 != 848±20 -> segment sum fail
     mismatch["dimensions"][3]["value"] = 6  # count 6 != pins expected_solids 4
     mismatch["dimensions"].append(
-        {"id": "D7", "desc": "未知零件", "value": 10.0, "tol": 0.2, "measure": "extent", "of": "ghost_part", "source": "drawing", "page": 1}
+        {"id": "D7", "desc": "未知零件", "value": 10.0, "tol": 0.2, "measure": "extent", "rank": "max", "of": "ghost_part", "source": "drawing", "page": 1}
     )
     mismatch["dimensions"].append(
         {"id": "D8", "desc": "矛盾胶壳长", "value": 55.0, "tol": 0.2, "measure": "extent", "rank": "max", "of": "plug_body", "source": "drawing", "page": 1}
@@ -372,3 +372,446 @@ def test_blind_review_zero_leak_selection_retry_and_comparison():
     assert out["review_diff"]["status"] == "reviewer_error"
     assert all(it["status"] == "disputed" for it in out["review_diff"]["item_diffs"])
     assert len(out["review_diff"]["conflicts"]) >= 1
+
+
+def test_3c_v2_reading_spec_normalization_calibration_and_confirmation():
+    from app.drawing_input import PreparedDrawing
+    from app.reading_spec import (
+        apply_user_confirmation_to_reading_spec,
+        normalize_and_validate_reading_spec,
+        parse_confirmation_updates,
+    )
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    # Add vector boxes for numeric count (4) and numeric manual (2.5)
+    drawing.pages[0]["text_boxes"].extend(
+        [
+            {"t": "4", "b": [0.21, 0.21, 0.24, 0.24]},
+            {"t": "2.5", "b": [0.61, 0.30, 0.65, 0.33]},
+        ]
+    )
+
+    # 1. Alias normalization ("assembly", "all") -> "*" + critical default True; numeric count/manual calibrated
+    raw_alias = _valid_raw_spec()
+    raw_alias["dimensions"][0]["of"] = "assembly"
+    raw_alias["dimensions"][0].pop("critical", None)
+    raw_alias["dimensions"].append(
+        {
+            "id": "D_HOLE",
+            "desc": "安装孔径 Ø2.5mm",
+            "value": 2.5,
+            "tol": 0.1,
+            "measure": "manual",
+            "of": "all",
+            "source": "drawing",
+            "page": 1,
+            "bbox": [0.60, 0.29, 0.66, 0.34],
+        }
+    )
+    spec_alias = normalize_and_validate_reading_spec(raw_alias, drawing)
+    dims_map = {d["id"]: d for d in spec_alias["dimensions"]}
+    assert dims_map["D1"]["of"] == "*"
+    assert dims_map["D1"]["critical"] is True
+    assert dims_map["D_HOLE"]["of"] == "*"
+    assert dims_map["D4"]["bbox_confidence"] == "vector_calibrated"
+    assert dims_map["D_HOLE"]["bbox_confidence"] == "vector_calibrated"
+    assert all(c["status"] == "pass" for c in spec_alias["consistency_checks"])
+
+    # 2. Dict `of` must be rejected with clear ValueError mentioning manual/part_id
+    bad_dict_of = _valid_raw_spec()
+    bad_dict_of["dimensions"][1]["of"] = {"base": "plug_body", "feature": "slot"}
+    with pytest.raises(ValueError, match="manual"):
+        normalize_and_validate_reading_spec(bad_dict_of, drawing)
+
+    # 3. Missing `rank` on `extent` and `single_solid_extent` must be rejected
+    for m in ("extent", "single_solid_extent"):
+        bad_rank = _valid_raw_spec()
+        bad_rank["dimensions"][1]["measure"] = m
+        bad_rank["dimensions"][1]["rank"] = None
+        with pytest.raises(ValueError, match="rank"):
+            normalize_and_validate_reading_spec(bad_rank, drawing)
+
+    # 4. `pitch` on single-solid part (`plug_body`, expected_solids=1) must be rejected
+    bad_pitch = _valid_raw_spec()
+    bad_pitch["dimensions"][4]["of"] = "plug_body"
+    with pytest.raises(ValueError, match="pitch"):
+        normalize_and_validate_reading_spec(bad_pitch, drawing)
+
+    # 5. Confirmation shortcut semantics: adopt reviewer vs confirm modeling vs explicit override precedence
+    rev_diff = {
+        "schema": "review-diff-v1",
+        "status": "disputed",
+        "part_number_diff": {"modeling_value": "WL-B21-672", "reviewer_value": "WL-B21-673", "status": "disputed"},
+        "item_diffs": [
+            {"id": "D1", "status": "disputed", "modeling_value": 848.0, "reviewer_value": 850.0},
+            {"id": "D4", "status": "disputed", "modeling_value": 4, "reviewer_value": 6},
+        ],
+    }
+    upd_rev = parse_confirmation_updates("按评审读数修正", spec_alias, review_diff=rev_diff)
+    assert upd_rev["part_number"] == "WL-B21-673"
+    assert upd_rev["dimensions"]["D1"]["value"] == 850.0
+    assert upd_rev["dimensions"]["D4"]["value"] == 6
+    assert upd_rev["parts"]["pins"]["expected_solids"] == 6
+
+    v2_rev = apply_user_confirmation_to_reading_spec(spec_alias, "按评审读数修正", upd_rev, drawing=drawing)
+    assert v2_rev["part_number"]["value"] == "WL-B21-673"
+    assert v2_rev["part_number"]["source"] == "user_confirmed"
+    v2_dims = {d["id"]: d for d in v2_rev["dimensions"]}
+    v2_parts = {p["part_id"]: p for p in v2_rev["parts"]}
+    assert v2_dims["D4"]["value"] == 6.0
+    assert v2_parts["pins"]["expected_solids"] == 6
+    assert next(c["status"] for c in v2_rev["consistency_checks"] if c["rule"] == "count_matches_part_solids") == "pass"
+
+    upd_mod = parse_confirmation_updates("确认按建模读数执行", spec_alias, review_diff=rev_diff)
+    assert upd_mod["part_number"] == {"source": "user_confirmed"}
+    assert upd_mod["dimensions"]["D1"] == {}
+    assert upd_mod["dimensions"]["D4"] == {}
+    v2_mod = apply_user_confirmation_to_reading_spec(spec_alias, "确认按建模读数执行", upd_mod, drawing=drawing)
+    assert v2_mod["part_number"]["value"] == "WL-B21-672"
+    assert v2_mod["part_number"]["source"] == "user_confirmed"
+
+    upd_mix = parse_confirmation_updates("按评审读数修正 D1=849.5", spec_alias, review_diff=rev_diff)
+    assert upd_mix["dimensions"]["D1"]["value"] == 849.5
+    assert upd_mix["dimensions"]["D4"]["value"] == 6
+
+
+def test_3c_v2_wildcard_part_number_templates_and_single_solid_extent_review():
+    from app.reading_review import compare_reading_and_review, select_key_review_items
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"].append(
+        {
+            "id": "D_SSE",
+            "desc": "单根插针长 14.0mm",
+            "value": 14.0,
+            "tol": 0.2,
+            "measure": "single_solid_extent",
+            "rank": "max",
+            "of": "pins",
+            "source": "drawing",
+            "page": 1,
+            "bbox": [0.22, 0.22, 0.28, 0.28],
+        }
+    )
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = select_key_review_items(spec, max_items=10)
+    assert any(it["id"] == "D_SSE" for it in key_items["items"])
+
+    sse_item = next(it for it in key_items["items"] if it["id"] == "D_SSE")
+    diff_sse_ok = compare_reading_and_review(
+        spec,
+        {"include_part_number": False, "items": [sse_item]},
+        {"items": [{"id": "D_SSE", "status": "ok", "value": 14.1, "page": 1}]},
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_sse_ok["status"] == "consistent"
+    diff_sse_bad = compare_reading_and_review(
+        spec,
+        {"include_part_number": False, "items": [sse_item]},
+        {"items": [{"id": "D_SSE", "status": "ok", "value": 15.0, "page": 1}]},
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_sse_bad["status"] == "disputed"
+
+    positive_pairs = [
+        ("014-1210-301", "014-XXXX-XXX"),
+        ("243-128-02010", "243-XXX-02010"),
+        ("DF04-1208-001", "DF04-XXXX-XXX"),
+        ("B1-1234-01", "B1-XXXX-01"),
+        ("12-08-34", "12-XX-34"),
+        ("PN-A-01", "PN-X-01"),
+        ("142-32-01", "142-3X-01"),
+        ("WL-B1-02", "WL-**-02"),
+        ("014-XXXX-XXX", "014-1210-301"),
+    ]
+    for mod_pn, rev_pn in positive_pairs:
+        s = dict(spec)
+        s["part_number"] = {"value": mod_pn, "source": "drawing", "page": 1}
+        d = compare_reading_and_review(
+            s,
+            {"include_part_number": True, "part_number": s["part_number"], "items": []},
+            {"part_number": {"status": "ok", "value": rev_pn, "page": 1, "note": "系列图"}, "items": []},
+            reviewer_model="deepseek-flash",
+            reviewer_family="deepseek",
+        )
+        assert d["part_number_diff"]["status"] == "consistent", (mod_pn, rev_pn, d)
+        assert "通配模板" in d["part_number_diff"]["note"]
+
+    negative_pairs = [
+        ("0119", "D119"),
+        ("MAX232", "MA1232"),
+        ("XXXXXXXX", "12345678"),
+        ("014-121-301", "014-XXXX-XXX"),
+        ("014-XXXX-XXX", "014-****-***"),
+        ("AB-12", "AB-XX"),
+    ]
+    for mod_pn, rev_pn in negative_pairs:
+        s = dict(spec)
+        s["part_number"] = {"value": mod_pn, "source": "drawing", "page": 1}
+        d = compare_reading_and_review(
+            s,
+            {"include_part_number": True, "part_number": s["part_number"], "items": []},
+            {"part_number": {"status": "ok", "value": rev_pn, "page": 1, "note": "不一致"}, "items": []},
+            reviewer_model="deepseek-flash",
+            reviewer_family="deepseek",
+        )
+        assert d["part_number_diff"]["status"] == "disputed", (mod_pn, rev_pn, d)
+
+
+def test_review_case_insensitive_id_and_dict_items_matching():
+    from app.reading_review import _extract_review_items_map, compare_reading_and_review
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    # Lowercase IDs in spec (like wl-b21-672 using d2/d4)
+    raw["dimensions"][1]["id"] = "d2"
+    raw["dimensions"][3]["id"] = "d4"
+    raw["dimensions"][0]["segment_ids"] = ["d2", "D3"]
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    d2_item = next(d for d in spec["dimensions"] if d["id"] == "d2")
+    d4_item = next(d for d in spec["dimensions"] if d["id"] == "d4")
+    key_items = {"include_part_number": False, "items": [d2_item, d4_item]}
+
+    # 1. List items with uppercase / backtick-wrapped IDs match lowercase spec IDs
+    list_review = {
+        "items": [
+            {"id": "`D2`", "status": "ok", "value": 48.0, "present": None, "page": 1, "note": "48"},
+            {"id": " D4 ", "status": "ok", "value": 4, "present": None, "page": 1, "note": "4 pin"},
+        ]
+    }
+    assert set(_extract_review_items_map(list_review).keys()) == {"d2", "d4"}
+    diff_list = compare_reading_and_review(
+        spec, key_items, list_review, reviewer_model="deepseek-flash", reviewer_family="deepseek"
+    )
+    assert diff_list["status"] == "consistent", diff_list
+    assert diff_list["conflicts"] == []
+
+    # 2. Dict-shaped `items` also matches case-insensitively
+    dict_review = {
+        "items": {
+            "D2": {"status": "ok", "value": 48.1, "present": None, "page": 1, "note": "dict d2"},
+            "d4": {"status": "ok", "value": 4, "present": None, "page": 1, "note": "dict d4"},
+        }
+    }
+    assert set(_extract_review_items_map(dict_review).keys()) == {"d2", "d4"}
+    diff_dict = compare_reading_and_review(
+        spec, key_items, dict_review, reviewer_model="deepseek-flash", reviewer_family="deepseek"
+    )
+    assert diff_dict["status"] == "consistent", diff_dict
+    assert diff_dict["conflicts"] == []
+
+
+def test_review_missing_items_triggers_one_completion_retry_and_merges():
+    from app.deepseek_client import ModelTurn, RuntimeModelConfig
+    from app.reading_review import run_reviewer_crosscheck
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    # Keep 3 simple dimensions so first turn returns only part_number + D1, omitting D4 & D6
+    raw["dimensions"] = [raw["dimensions"][0], raw["dimensions"][3], raw["dimensions"][5]]
+    raw["dimensions"][0].pop("segment_ids", None)
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+
+    turns_text = [
+        json.dumps(
+            {
+                "part_number": {"status": "ok", "value": "WL-B21-672", "page": 1, "note": "first pn"},
+                "items": [
+                    {"id": "D1", "status": "ok", "value": 848.0, "present": None, "page": 1, "note": "first d1"},
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                # Attempt to overwrite D1 with wrong value must be ignored; only missing D4/D6 are merged
+                "items": [
+                    {"id": "D1", "status": "ok", "value": 999.0, "present": None, "page": 1, "note": "should not overwrite"},
+                    {"id": "d4", "status": "ok", "value": 4, "present": None, "page": 1, "note": "filled d4"},
+                    {"id": "D6", "status": "ok", "value": None, "present": True, "page": 1, "note": "filled d6"},
+                ]
+            }
+        ),
+    ]
+    recorded_calls = []
+
+    class _PartialThenCompleteReviewer:
+        def create_turn(self, **kwargs):
+            idx = len(recorded_calls)
+            recorded_calls.append(kwargs)
+            return ModelTurn(
+                text=turns_text[idx],
+                thinking="",
+                tool_calls=[],
+                stop_reason="end_turn",
+                actual_model="deepseek-flash",
+                request_id=f"fill-{idx}",
+                response_id=f"fill-{idx}",
+                usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                elapsed_ms=15,
+                raw_assistant={"role": "assistant", "content": turns_text[idx]},
+            )
+
+    rev_cfg = RuntimeModelConfig(
+        protocol="anthropic",
+        base_url="https://api.deepseek.com/anthropic",
+        model_name="deepseek-flash",
+        api_key="sk-test",
+        provider_type="deepseek",
+        provider_name="DS",
+    )
+    out = run_reviewer_crosscheck(rev_cfg, drawing, spec, client_factory=lambda c: _PartialThenCompleteReviewer())
+    assert len(recorded_calls) == 2
+    assert out["review_diff"]["status"] == "consistent", out["review_diff"]
+    assert out["review_diff"]["conflicts"] == []
+    assert out["usage"]["input_tokens"] == 40
+    # First-round D1 value preserved (848.0, not overwritten by 999.0)
+    d1_row = next(r for r in out["review_diff"]["item_diffs"] if r["id"] == "D1")
+    assert d1_row["reviewer_value"] == 848.0
+
+
+def test_review_completion_retry_prompt_enforces_zero_leak():
+    from app.deepseek_client import ModelTurn, RuntimeModelConfig
+    from app.reading_review import collect_forbidden_tokens, find_leaked_tokens, run_reviewer_crosscheck, select_key_review_items
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"] = [raw["dimensions"][0], raw["dimensions"][1], raw["dimensions"][3]]
+    raw["dimensions"][0].pop("segment_ids", None)
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = select_key_review_items(spec, max_items=8)
+    forbidden = collect_forbidden_tokens(spec, key_items)
+
+    captured_messages = []
+
+    class _MissingPnAndItemsReviewer:
+        def create_turn(self, **kwargs):
+            captured_messages.append(kwargs["messages"])
+            idx = len(captured_messages) - 1
+            if idx == 0:
+                # Omit part_number and D2/D4
+                txt = json.dumps({"items": [{"id": "D1", "status": "ok", "value": 848.0, "present": None, "page": 1}]})
+            else:
+                txt = json.dumps(
+                    {
+                        "part_number": {"status": "ok", "value": "WL-B21-672", "page": 1},
+                        "items": [
+                            {"id": "D2", "status": "ok", "value": 48.0, "present": None, "page": 1},
+                            {"id": "D4", "status": "ok", "value": 4, "present": None, "page": 1},
+                        ],
+                    }
+                )
+            return ModelTurn(
+                text=txt,
+                thinking="",
+                tool_calls=[],
+                stop_reason="end_turn",
+                actual_model="deepseek-flash",
+                request_id=f"zl-{idx}",
+                response_id=f"zl-{idx}",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": txt},
+            )
+
+    rev_cfg = RuntimeModelConfig(
+        protocol="anthropic",
+        base_url="https://api.deepseek.com/anthropic",
+        model_name="deepseek-flash",
+        api_key="sk-test",
+        provider_type="deepseek",
+        provider_name="DS",
+    )
+    out = run_reviewer_crosscheck(rev_cfg, drawing, spec, client_factory=lambda c: _MissingPnAndItemsReviewer())
+    assert len(captured_messages) == 2
+    assert out["review_diff"]["status"] == "consistent"
+    followup_msg = captured_messages[1][-1]["content"]
+    assert isinstance(followup_msg, str)
+    assert "D2" in followup_msg and "D4" in followup_msg and "part_number" in followup_msg
+    assert find_leaked_tokens(followup_msg, forbidden) == []
+    assert "WL-B21-672" not in followup_msg
+    assert "848" not in followup_msg
+    assert "48" not in followup_msg
+
+
+def test_review_still_missing_after_retry_marks_disputed_with_clear_note():
+    from app.deepseek_client import ModelTurn, RuntimeModelConfig
+    from app.reading_review import run_reviewer_crosscheck
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"] = [raw["dimensions"][0], raw["dimensions"][3]]
+    raw["dimensions"][0].pop("segment_ids", None)
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+
+    calls = []
+
+    class _AlwaysOmitsD4Reviewer:
+        def create_turn(self, **kwargs):
+            calls.append(kwargs)
+            txt = json.dumps(
+                {
+                    "part_number": {"status": "ok", "value": "WL-B21-672", "page": 1, "note": "ok"},
+                    "items": [
+                        {"id": "D1", "status": "ok", "value": 848.0, "present": None, "page": 1, "note": "ok"},
+                    ],
+                }
+            )
+            return ModelTurn(
+                text=txt,
+                thinking="",
+                tool_calls=[],
+                stop_reason="end_turn",
+                actual_model="deepseek-flash",
+                request_id=f"om-{len(calls)}",
+                response_id=f"om-{len(calls)}",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": txt},
+            )
+
+    rev_cfg = RuntimeModelConfig(
+        protocol="anthropic",
+        base_url="https://api.deepseek.com/anthropic",
+        model_name="deepseek-flash",
+        api_key="sk-test",
+        provider_type="deepseek",
+        provider_name="DS",
+    )
+    out = run_reviewer_crosscheck(rev_cfg, drawing, spec, client_factory=lambda c: _AlwaysOmitsD4Reviewer())
+    assert len(calls) == 2
+    diff = out["review_diff"]
+    assert diff["status"] == "disputed"
+    d1_row = next(r for r in diff["item_diffs"] if r["id"] == "D1")
+    d4_row = next(r for r in diff["item_diffs"] if r["id"] == "D4")
+    assert d1_row["status"] == "consistent"
+    assert d4_row["status"] == "disputed"
+    assert d4_row["reviewer_value"] is None
+    assert d4_row["note"] == "评审未返回该检查项"
+    assert len(diff["conflicts"]) == 1
+    assert diff["conflicts"][0]["id"] == "D4"
+    assert diff["conflicts"][0]["note"] == "评审未返回该检查项"
+
+
+def test_reading_pipeline_mode_defaults_to_gate_with_env_fallback(monkeypatch):
+    from app.agent_runner import get_reading_pipeline_mode
+
+    monkeypatch.delenv("READING_PIPELINE_MODE", raising=False)
+    assert get_reading_pipeline_mode() == "gate"
+
+    monkeypatch.setenv("READING_PIPELINE_MODE", "invalid_mode")
+    assert get_reading_pipeline_mode() == "gate"
+
+    for mode in ("shadow", "legacy", "gate"):
+        monkeypatch.setenv("READING_PIPELINE_MODE", mode)
+        assert get_reading_pipeline_mode() == mode
+
+
+

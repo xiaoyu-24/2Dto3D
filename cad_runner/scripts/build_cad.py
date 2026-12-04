@@ -375,7 +375,9 @@ def write_html(job, restored, checks, digest, destination, *, part_manifest=None
     viewer_addition = ""
     if harness:
         prepare = runpy.run_path(str(ASSETS.parent / "scripts" / "harness_view.py"))["prepare_harness"]
-        scene["harness"] = prepare(harness, restored, checks, web_part, labels=effective_labels)
+        scene["harness"] = prepare(
+            harness, restored, checks, web_part, labels=effective_labels, part_manifest=manifest
+        )
         viewer_addition = (ASSETS / "harness-view.js").read_text(encoding="utf-8")
     for name, (shape, color) in restored.items():
         if harness and name in harness["cable_parts"]:

@@ -31,7 +31,10 @@ VALID_PART_ROLES = frozenset(
 )
 
 VALID_SOURCES = frozenset({"drawing", "user_confirmed", "inferred", "rule"})
-VALID_MEASURES = frozenset({"extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"})
+VALID_MEASURES = frozenset(
+    {"extent", "single_solid_extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"}
+)
+_OF_WHOLE_ALIASES = frozenset({"assembly", "all", "overall", "whole", "entire_assembly", "product"})
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -250,9 +253,9 @@ def _run_consistency_checks(
     # 4. conflicting_same_target_dimensions
     seen_targets: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for d in dimensions:
-        if d["measure"] not in ("extent", "count", "pitch") or d["value"] is None:
+        if d["measure"] not in ("extent", "single_solid_extent", "count", "pitch") or d["value"] is None:
             continue
-        if d["measure"] == "extent" and not d.get("rank"):
+        if d["measure"] in ("extent", "single_solid_extent") and not d.get("rank"):
             continue
         of_key = ",".join(sorted(_normalize_ref_list(d.get("of"))))
         key = (of_key, d["measure"], str(d.get("rank") or ""))
@@ -424,7 +427,7 @@ def normalize_and_validate_reading_spec(
             if not math.isfinite(fval):
                 raise ValueError(f"dimensions[{did}].value={raw_val!r} 不是有限数值")
             val_num = fval
-        if measure in ("extent", "count", "pitch") and val_num is None:
+        if measure in ("extent", "single_solid_extent", "count", "pitch") and val_num is None:
             raise ValueError(f"dimensions[{did}] measure={measure} 必须提供数值 value")
 
         rank = rd.get("rank")
@@ -432,20 +435,70 @@ def normalize_and_validate_reading_spec(
             rank = str(rank).strip()
             if rank not in ("min", "mid", "max"):
                 raise ValueError(f"dimensions[{did}].rank={rank!r} 非法，允许值为 min/mid/max")
+        if measure in ("extent", "single_solid_extent") and rank is None:
+            raise ValueError(
+                f"dimensions[{did}] measure={measure} 必须显式指定 rank ('min'/'mid'/'max')；"
+                "若无法确定主次轴请改设为 measure='manual'"
+            )
 
         dp = max(1, min(max_page, int(rd.get("page") or 1)))
         cal_target: Any = None
-        if val_num is not None and measure in ("extent", "pitch"):
+        if val_num is not None and measure in ("extent", "single_solid_extent", "pitch", "count", "manual"):
             cal_target = val_num
         dbox, dconf, dmatched = _calibrate_entry(cal_target, rd.get("bbox"), dp, src, drawing)
 
         raw_of = rd.get("of")
+        if isinstance(raw_of, dict):
+            raise ValueError(
+                f"dimensions[{did}].of={raw_of!r} 不能为对象；of 必须是 '*'、单个 part_id 或 part_id 列表；"
+                "单实体上的孔距/局部特征请设 measure='manual'"
+            )
         if isinstance(raw_of, list):
-            of_val: Any = [str(x).strip() for x in raw_of if str(x or "").strip()]
+            if any(isinstance(x, dict) for x in raw_of):
+                raise ValueError(
+                    f"dimensions[{did}].of={raw_of!r} 列表元素不能为对象；of 必须是 '*'、单个 part_id 或 part_id 列表"
+                )
+            norm_list: list[str] = []
+            for x in raw_of:
+                s = str(x or "").strip()
+                if not s:
+                    continue
+                norm_list.append("*" if s.lower() in _OF_WHOLE_ALIASES else s)
+            if not norm_list:
+                of_val: Any = "*" if measure not in ("manual", "not_applicable") else None
+            elif all(item == "*" for item in norm_list):
+                of_val = "*"
+            else:
+                of_val = norm_list
         elif raw_of is None:
             of_val = "*" if measure not in ("manual", "not_applicable") else None
         else:
-            of_val = str(raw_of).strip()
+            s = str(raw_of).strip()
+            if not s:
+                of_val = "*" if measure not in ("manual", "not_applicable") else None
+            elif s.lower() in _OF_WHOLE_ALIASES:
+                of_val = "*"
+            else:
+                of_val = s
+
+        if measure == "pitch":
+            of_refs = _normalize_ref_list(of_val)
+            if of_refs == ["*"]:
+                total_pitch_solids = sum(int(p["expected_solids"]) for p in parts)
+                if total_pitch_solids < 2:
+                    raise ValueError(
+                        f"dimensions[{did}] measure='pitch' 仅适用于至少 2 个独立实体的中心距"
+                        f"（当前装配合计 expected_solids={total_pitch_solids} < 2）；"
+                        "单实体内部孔距/槽距请改为 measure='manual'"
+                    )
+            elif of_refs and all(r in parts_by_id for r in of_refs):
+                total_pitch_solids = sum(int(parts_by_id[r]["expected_solids"]) for r in of_refs)
+                if total_pitch_solids < 2:
+                    raise ValueError(
+                        f"dimensions[{did}] measure='pitch' 仅适用于至少 2 个独立实体的中心距"
+                        f"（引用 {of_refs} 合计 expected_solids={total_pitch_solids} < 2）；"
+                        "单实体内部孔距/槽距请改为 measure='manual'"
+                    )
 
         raw_to = rd.get("to")
         if isinstance(raw_to, list):
@@ -539,11 +592,10 @@ def parse_confirmation_updates(
     *,
     review_diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically extract part_number / dimension confirmation overrides from operator answer."""
+    """Deterministically extract part_number / dimension / part confirmation overrides from operator answer."""
     ans = str(answer_text or "").strip()
-    updates: dict[str, Any] = {"dimensions": {}}
     if not ans:
-        return updates
+        return {}
 
     try:
         loaded = json.loads(ans) if ans.startswith("{") else None
@@ -552,16 +604,21 @@ def parse_confirmation_updates(
     except Exception:
         pass
 
+    updates: dict[str, Any] = {"dimensions": {}, "parts": {}}
     dims_by_id = {d["id"]: d for d in (prev_spec.get("dimensions") or []) if isinstance(d, dict)}
-    pn_match = re.search(r"(?:part_number|料号|图号)\s*[=:：]\s*([A-Za-z0-9._/\-]+)", ans, flags=re.IGNORECASE)
-    if pn_match:
-        updates["part_number"] = pn_match.group(1).strip()
+    parts_by_id = {p["part_id"]: p for p in (prev_spec.get("parts") or []) if isinstance(p, dict)}
 
-    for did_raw, val_raw in re.findall(r"\b([A-Za-z][A-Za-z0-9_]{0,24})\s*[=:：]\s*(-?\d+(?:\.\d+)?)\b", ans):
-        if did_raw in dims_by_id:
-            updates["dimensions"][did_raw] = {"value": float(val_raw)}
+    def _set_dim_numeric(did: str, numeric_val: float) -> None:
+        dim = dims_by_id[did]
+        if dim.get("measure") == "count":
+            cnt_val = int(round(numeric_val))
+            updates["dimensions"][did] = {"value": cnt_val}
+            of_ref = dim.get("of")
+            if isinstance(of_ref, str) and of_ref in parts_by_id:
+                updates["parts"][of_ref] = {"expected_solids": cnt_val}
+        else:
+            updates["dimensions"][did] = {"value": float(numeric_val)}
 
-    # If the operator answered a single disputed dimension with a bare value or generic confirmation, apply cleanly.
     disputed_ids: list[str] = []
     if isinstance(review_diff, dict):
         for item in review_diff.get("item_diffs") or []:
@@ -572,17 +629,54 @@ def parse_confirmation_updates(
         if cid in dims_by_id and cid not in disputed_ids:
             disputed_ids.append(cid)
 
-    if not updates["dimensions"] and len(disputed_ids) == 1:
+    pn_match = re.search(r"(?:part_number|料号|图号)\s*[=:：]\s*([A-Za-z0-9._/\-]+)", ans, flags=re.IGNORECASE)
+    explicit_dims = re.findall(r"\b([A-Za-z][A-Za-z0-9_]{0,24})\s*[=:：]\s*(-?\d+(?:\.\d+)?)\b", ans)
+
+    # Shortcut semantics run first so explicit key=val tokens below always take precedence.
+    use_reviewer = any(w in ans for w in ("按评审", "采纳评审", "评审读数"))
+    use_modeling = (not use_reviewer) and any(
+        w in ans for w in ("按建模", "确认", "按原图", "采纳", "不变", "为准")
+    )
+    if use_reviewer and isinstance(review_diff, dict):
+        pn_diff = review_diff.get("part_number_diff") or {}
+        rev_pn = str(pn_diff.get("reviewer_value") or "").strip()
+        if pn_diff.get("status") == "disputed" and rev_pn:
+            updates["part_number"] = rev_pn
+        for item in review_diff.get("item_diffs") or []:
+            if item.get("status") != "disputed" or item.get("id") not in dims_by_id:
+                continue
+            did = item["id"]
+            dim_measure = dims_by_id[did].get("measure")
+            rv = item.get("reviewer_value")
+            if (
+                dim_measure in ("extent", "single_solid_extent", "pitch", "count")
+                and isinstance(rv, (int, float))
+                and not isinstance(rv, bool)
+                and math.isfinite(float(rv))
+            ):
+                _set_dim_numeric(did, float(rv))
+            else:
+                updates["dimensions"][did] = {}
+    elif use_modeling:
+        if isinstance(review_diff, dict) and (review_diff.get("part_number_diff") or {}).get("status") == "disputed":
+            updates["part_number"] = {"source": "user_confirmed"}
+        for did in disputed_ids:
+            updates["dimensions"][did] = {}
+    elif not explicit_dims and not pn_match and len(disputed_ids) == 1:
         num_hits = re.findall(r"-?\d+(?:\.\d+)?", ans)
         only_id = disputed_ids[0]
         updates["dimensions"][only_id] = {"value": float(num_hits[0])} if len(num_hits) == 1 else {}
 
-    for did in disputed_ids:
-        if did not in updates["dimensions"] and any(w in ans for w in ("确认", "按原图", "采纳", "不变", "为准")):
-            updates["dimensions"][did] = {}
+    if pn_match:
+        updates["part_number"] = pn_match.group(1).strip()
+    for did_raw, val_raw in explicit_dims:
+        if did_raw in dims_by_id:
+            _set_dim_numeric(did_raw, float(val_raw))
 
     if not updates["dimensions"]:
         updates.pop("dimensions")
+    if not updates["parts"]:
+        updates.pop("parts")
     return updates
 
 

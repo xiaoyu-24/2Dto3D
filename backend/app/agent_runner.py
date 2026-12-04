@@ -14,10 +14,18 @@ MAX_ZOOMS = 4
 
 
 def get_reading_pipeline_mode() -> str:
-    mode = os.environ.get("READING_PIPELINE_MODE", "shadow").strip().lower()
-    return mode if mode in ("shadow", "gate", "legacy") else "shadow"
+    mode = os.environ.get("READING_PIPELINE_MODE", "gate").strip().lower()
+    return mode if mode in ("shadow", "gate", "legacy") else "gate"
 
-SYSTEM_PROMPT = """你是一位资深的机械 CAD 建模工程师，负责执行 `drawing-to-html` 技能：把带尺寸的机械零件图、产品图、剖面图或三视图重建为可继续在 CAD 中编辑的封闭实体 STEP 与离线交互式单文件 3D HTML。
+
+STANDARD_PART_ID_VOCABULARY = """- **常用标准推荐 `part_id` 词表**（同类常见件优先采用以下规范 ID，非常见特有部件再按小写蛇形自定义）：
+  - 主体与外壳：`housing`、`plug_body`、`overmold`、`inner_mold`、`insulator`、`metal_shell`、`cap`、`cover`、`flange_plate`、`midplate`
+  - 螺母与紧固/压接件：`coupling_nut`、`rear_nut`、`gland_nut`、`clamp`、`solder_tabs`、`splices`
+  - 触点与导体：`pins`、`contacts`、`terminals`、`sockets`、`center_pin`、`pin_l`、`pin_n`、`pin_e`、`conductors`、`plug_wires`、`socket_wires`
+  - 线缆与防护件：`cable_jacket`、`cable_shield`、`drain_wire`、`heat_shrinks`、`strain_relief`、`o_ring`、`cable_seal`、`core_<color>`（如 `core_red`、`core_black`、`core_blue`、`core_green`）"""
+
+SYSTEM_PROMPT = (
+    """你是一位资深的机械 CAD 建模工程师，负责执行 `drawing-to-html` 技能：把带尺寸的机械零件图、产品图、剖面图或三视图重建为可继续在 CAD 中编辑的封闭实体 STEP 与离线交互式单文件 3D HTML。
 
 ## 工作流程
 1. **读图与核对**：
@@ -35,11 +43,9 @@ SYSTEM_PROMPT = """你是一位资深的机械 CAD 建模工程师，负责执�
      - `PART_MANIFEST`（**必需**）: 字典，声明装配中的**全部零件身份**，键为 `part_id`（必须匹配 `^[a-z][a-z0-9_]{1,47}$` 全小写 ASCII 蛇形标识，如 `"housing"`、`"coupling_nut"`、`"pins"`；**严禁大写字母、连字符 `-`、空格或中文**），值为 `{"label": "中文名称", "role": "<规范角色>", "expected_solids": <正整数>}`：
        - **13 个允许 `role` 值**：`outer_shell`（塑胶胶壳/外模/本体）、`metal_shell`（金属壳/锁紧螺母/尾螺母/屏蔽壳）、`insulator`（PE 内模/绝缘针座）、`pin`（插针/插孔/端子/簧片）、`conductor`（铜导体/内转弯引线）、`cable_jacket`（线缆外被/护套）、`cable_core`（带绝缘层的分色芯线）、`shield`（编织屏蔽网/铝箔/排流线）、`seal`（O 形圈/线缆密封塞）、`sleeve`（热缩套管/防折护套）、`fastener`（卡箍/螺钉/焊脚固定片/压线扣）、`plate`（法兰板/安装板/中板隔片）、`other`（其他辅件）。
        - 若有 NC 空针需要显式排除接通检查，仅可为 `role="pin"` 部件可选追加 `"expected_wired_solids": <整数>`。
-       - **常用标准推荐 `part_id` 词表**（同类常见件优先采用以下规范 ID，非常见特有部件再按小写蛇形自定义）：
-         - 主体与外壳：`housing`、`plug_body`、`overmold`、`inner_mold`、`insulator`、`metal_shell`、`cap`、`cover`、`flange_plate`、`midplate`
-         - 螺母与紧固/压接件：`coupling_nut`、`rear_nut`、`gland_nut`、`clamp`、`solder_tabs`、`splices`
-         - 触点与导体：`pins`、`contacts`、`terminals`、`sockets`、`center_pin`、`pin_l`、`pin_n`、`pin_e`、`conductors`、`plug_wires`、`socket_wires`
-         - 线缆与防护件：`cable_jacket`、`cable_shield`、`drain_wire`、`heat_shrinks`、`strain_relief`、`o_ring`、`cable_seal`、`core_<color>`（如 `core_red`、`core_black`、`core_blue`、`core_green`）
+"""
+    + STANDARD_PART_ID_VOCABULARY
+    + """
      - `LABELS`（可选）: 与 `PART_MANIFEST` 保持一致，或省略由系统自动从 `PART_MANIFEST` 提取显示名。
      - `MATERIALS`（可选）: 字典，为关键部件显式指定 PBR 材质预设（可选值：`metal_nickel` 镀镍银灰金属、`metal_gold` 镀金/黄铜、`metal_copper` 铜导体、`metal_tin` 镀锡焊脚、`metal_dark` 深色阳极金属、`plastic_dark` 深色哑光塑胶、`plastic_color` 彩色/浅色塑胶、`cable_jacket` 线缆外被、`rubber` 橡胶密封圈/热缩管）；未指定时系统也会按部件名与 RGB 自动推断。
      - `HARNESS`（可选，长线束必需）: 声明均匀直线缆省略区间 `omit`、穿过截面的 `cable_parts`、`length_check`、`length_label`、`drawing_tolerance`、`diameter_check`、`break_style`（默认 `"continuous"` 连续省略不断开；**仅当 2D 图纸本身明确画了断线/折断波浪符号时才设为 `"broken"`**）与端部特写 `views`，以保留 1:1 真实全长连续 STEP 与完整显示网格，同时在 HTML 界面提供工具栏「省略」按钮一键切换省略总览与 1:1 真实全长。
@@ -114,6 +120,7 @@ def checks(parts):
     yield "中心孔直径 (mm)", 8, 2 * BRepAdaptor_Surface(wall.wrapped).Cylinder().Radius(), 0.001
 ```
 """
+)
 
 TOOLS = [
     {
@@ -229,7 +236,10 @@ SUBMIT_READING_SPEC_TOOL = {
                         "value": {"type": ["number", "null"]},
                         "tol": {},
                         "unit": {"type": "string"},
-                        "measure": {"type": "string", "enum": ["extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"]},
+                        "measure": {
+                            "type": "string",
+                            "enum": ["extent", "single_solid_extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"],
+                        },
                         "rank": {"type": ["string", "null"], "enum": ["min", "mid", "max", None]},
                         "of": {},
                         "to": {},
@@ -252,18 +262,26 @@ SUBMIT_READING_SPEC_TOOL = {
 READING_TOOLS = [TOOLS[0], TOOLS[1], SUBMIT_READING_SPEC_TOOL, TOOLS[3]]
 MODELING_TOOLS = TOOLS
 
-READING_SYSTEM_PROMPT = """你是一位严谨的机械图纸读图与尺寸结构化提取专家（仅负责精准读图，不编写 CAD 代码）。
+READING_SYSTEM_PROMPT = (
+    """你是一位严谨的机械图纸读图与尺寸结构化提取专家（仅负责精准读图，不编写 CAD 代码）。
 请根据提供的机械图纸整页图、PDF 矢量文字提取工具 `get_drawing_text` 与局部放大工具 `zoom_region`：
 1. 读取图号/料号、产品名称、单位，以及全部可见部件清单 `parts`：
    - 每个 `part_id` 必须使用 `^[a-z][a-z0-9_]{1,47}$` 全小写蛇形标识（如 `plug_body`、`pins`、`conductors`）；
    - `role` 仅允许从 13 个规范角色选用：`outer_shell`、`metal_shell`、`insulator`、`pin`、`conductor`、`cable_jacket`、`cable_core`、`shield`、`seal`、`sleeve`、`fastener`、`plate`、`other`；
    - 原图直接示出的部件填 `source="drawing"`，未在原图直接画出、依常识推导的内部件填 `source="inferred"`。
+"""
+    + STANDARD_PART_ID_VOCABULARY
+    + """
 2. 提取关键几何与技术要求 `dimensions`（并尽量标出原图归一化 `[left, top, right, bottom]` 坐标框 `bbox`）：
-   - 只有可通过整体/部件包围盒、实体数、最小中心距、存在性、接触可靠测量的关键尺寸才设 `measure` 为 `extent`/`count`/`pitch`/`exists`/`touch`；
+   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触可靠测量的关键尺寸才设 `measure` 为 `extent`/`single_solid_extent`/`count`/`pitch`/`exists`/`touch`；
+   - **区分 `extent` 与 `single_solid_extent` 及必选 `rank`**：`extent` 仅用于单实体零件或整组合成外部包络范围；当 `pins`/`terminals`/`contacts` 等**多实体阵列部件**标的是“单个实体长度/直径”而非整组排布总跨度时，必须设 `measure="single_solid_extent"`！`extent` 与 `single_solid_extent` 都**必须**显式指定 `rank`（`"min"` / `"mid"` / `"max"`），无法确定主次轴请改为 `measure="manual"`。
+   - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸填对应单个 `part_id` 字符串；切勿把对象字典传入 `of`。
+   - **严格限制 `pitch` 适用范围**：`pitch` 仅用于至少 2 个独立实体部件的最小中心距（`expected_solids >= 2`）；单实体内部孔距、槽距或局部特征距必须设为 `measure="manual"`。
    - 复杂倒角/圆角/配合/孔径局部特征请设为 `manual`；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
 3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因）。
 4. 准备好后立即调用 `submit_reading_spec` 提交结构化规格；仅当遇到致命缺失尺寸或多规格无法裁决时才调用 `request_user_confirmation`。"""
+)
 
 
 def _extract_python_code(text: str) -> str | None:
