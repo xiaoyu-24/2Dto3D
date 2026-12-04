@@ -5,6 +5,7 @@ import { AccessControlPanel } from './AccessControlPanel';
 import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './ModelConfigPanel';
 import { ChangePasswordModal, ForcePasswordChangeModal, type AuthUser } from './PasswordModal';
 import { PreviewModal } from './PreviewModal';
+import type { PreviewOpenOptions } from './reviewLinkage';
 import { Versions, type Version } from './Versions';
 import {
   classifyJob,
@@ -290,6 +291,12 @@ function Workspace({
   const [detail, setDetail] = useState<Task | null>(null);
   const [focusConfirmTaskId, setFocusConfirmTaskId] = useState<number | null>(null);
   const [previewVersion, setPreviewVersion] = useState<Version | null>(null);
+  const [previewOptions, setPreviewOptions] = useState<PreviewOpenOptions | undefined>(undefined);
+
+  function openPreview(version: Version, options?: PreviewOpenOptions) {
+    setPreviewOptions(options);
+    setPreviewVersion(version);
+  }
   const [versionCache, setVersionCache] = useState<Record<number, Version>>({});
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(
     () => typeof window !== 'undefined' && window.innerWidth < 1280,
@@ -744,12 +751,14 @@ function Workspace({
   async function openVersionPreview(versionId: number) {
     const cached = versionCache[versionId];
     if (cached) {
+      setPreviewOptions(undefined);
       setPreviewVersion(cached);
       return;
     }
     try {
       const v = await api<Version>(`/versions/${versionId}`);
       setVersionCache((prev) => ({ ...prev, [versionId]: v }));
+      setPreviewOptions(undefined);
       setPreviewVersion(v);
     } catch (e) {
       report(e);
@@ -1124,7 +1133,7 @@ function Workspace({
               isAdmin={isAdmin}
               currentUserId={user.id}
               viewScope={viewScope}
-              onPreview={setPreviewVersion}
+              onPreview={(v) => openPreview(v)}
               onDeleted={() => {
                 void refreshBatchesAndDetails(progressScope, includeEval);
               }}
@@ -1191,7 +1200,7 @@ function Workspace({
               onOpenTask={openTask}
               onFocusConfirm={handleFocusConfirm}
               onCloseDetail={() => setDetail(null)}
-              onOpenPreview={setPreviewVersion}
+              onOpenPreview={openPreview}
               onOpenVersionPreview={(vid) => void openVersionPreview(vid)}
               onRequestDelete={openDeleteTaskDialog}
             />
@@ -1292,7 +1301,18 @@ function Workspace({
         </div>
       )}
 
-      {previewVersion && <PreviewModal version={previewVersion} onClose={() => setPreviewVersion(null)} />}
+      {previewVersion && (
+        <PreviewModal
+          version={previewVersion}
+          initialCompareOpen={previewOptions?.initialCompareOpen}
+          initialChecksOpen={previewOptions?.initialChecksOpen}
+          initialFocusItemId={previewOptions?.initialFocusItemId}
+          onClose={() => {
+            setPreviewVersion(null);
+            setPreviewOptions(undefined);
+          }}
+        />
+      )}
       {user.must_change_password && (
         <ForcePasswordChangeModal
           user={user}

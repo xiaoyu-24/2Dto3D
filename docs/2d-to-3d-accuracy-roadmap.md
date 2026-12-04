@@ -1,6 +1,6 @@
 # 2D 图纸转 3D：准确性改进六步方案
 
-**进度快照：2026-12-04。前置阶段 0（单工作区合并）、第 1 步（`20261202-122412-convert` 基线）、第 2 步 2A 通用几何内部自查及 `/build` 阻塞门禁（`20261202-165144-convert`）、第 3 步全部子阶段——**3A 零件身份约定（`20261202-190339-convert`）**、**3B 产品内评审模型配置与逐次不同源校验（`013_reviewer_model`）**、**3C-Shadow（`014_reading_spec_verify`）**、**3C-v2 收敛** 及 **3C-Gate 收口与默认门禁切换（`20261204-220351-convert`：正式默认启用 `READING_PIPELINE_MODE=gate`，盲审用例一致 `19/20=95.0%`、关键尺寸项盲审 `71/71=100%`、缺项假争议清零 `0/20`、`e200916071b` 恢复发布、已发布 17 件 `part_manifest` / 2A 自查 / 独立 STEP 校验全部 100% 通过）**——均已完成实施与全量验证。阶段 0–3C-Shadow 位于本地保底提交 `f61914b`，其上的 3C-v2 与 3C-Gate 改动留在分支 `feat/eval-testset` 工作区（未提交、未推送、未部署线上），待用户审阅 `3C-Gate` 实测结果；第 2B 步投影比对及第 4～6 步未开工。** 本文保存整体方案和恢复工作的入口，不代表后续功能已获实施审批。本文只描述方案，执行由实施方按各步验收条件进行；详细架构、数据结构、文件改动清单与验收门禁见[总体实施方案](superpowers/plans/2026-12-02-accuracy-roadmap-implementation.md)。
+**进度快照：2026-12-04。前置阶段 0（单工作区合并）、第 1 步（`20261202-122412-convert` 基线）、第 2 步 2A 通用几何内部自查及 `/build` 阻塞门禁（`20261202-165144-convert`）、第 3 步全部子阶段（3A、3B、3C-Shadow 已本地提交 `f61914b`；3C-v2 + 3C-Gate 默认启用 `READING_PIPELINE_MODE=gate` 已本地保底提交 `51f4a2b`，未推送、未部署线上），以及第 6 步 **审核页面尺寸、原图与 3D 联动**（后端版本图纸接口增量返回独立校验/清单/读图元数据、离线 3D 查看器安全被动 `cad3d:` `postMessage` 桥与无条件零件索引、原图跨页像素锁定 `bbox` 高亮、外观/内部视图一键切换、四类出处徽章与 `DynamicDetail` ↔ `PreviewModal` 双向联动；宿主机 `65 passed`、容器 `120 passed, 10 skipped`、`npm run build` 0、Microsoft Edge 6 场景 E2E 全通过）均已完成实施与全量验证。阶段 6 改动留在分支 `feat/eval-testset` 工作区（未提交、未推送、未部署线上），待用户审查；第 2B 步投影比对及第 4、5 步未开工。** 本文保存整体方案和恢复工作的入口，不代表后续功能已获实施审批。本文只描述方案，执行由实施方按各步验收条件进行；详细架构、数据结构、文件改动清单与验收门禁见[总体实施方案](superpowers/plans/2026-12-02-accuracy-roadmap-implementation.md)。
 
 ## 方案评审决定（2026-12-02）
 
@@ -81,10 +81,10 @@ flowchart LR
 | 0. 取消多项目、合并为单一全局工作区（前置） | 合并现有项目与模型供应商、统一全局三角色、评测批次 `is_eval` 默认隐藏 | 已完成并本地提交 `f61914b`（`012_single_workspace`、全局三角色与路由、`410 Gone` 下线多项目、前端开关与徽标、`eval/run.py`、`msedge` E2E 全部通过；未推送） |
 | 1. 测试集和准确率指标 | 评审模型交叉核对的答案、可重复评分、含负例的可比较基线 | 已完成并本地提交 `f61914b`（11 项单测 + 5 类负例回归 + 20 份答案 `deepseek-flash` 盲读冻结 + `20261202-existing-crosschecked` 重算 + `20261202-122412-convert` 全流程 20/20 `gpt-6.2-astra` 基线） |
 | 2. 内部自查和投影比对 | 几何检查发现悬空、漏件和穿插；投影辅助发现缺特征和方向错误 | **2A 通用内部自查 + `/build` 阻塞门禁已完成并本地提交 `f61914b`**（[internal_audit.py](../cad_runner/scripts/internal_audit.py)、[build_cad.py](../cad_runner/scripts/build_cad.py)、[agent_runner.py](../backend/app/agent_runner.py)、[audit_internal.py](../eval/audit_internal.py)；宿主机 37 项单测与容器 90 项回归全通过；接入 `/build` 后 `20261202-165144-convert` 实测 `20/20` 通过、图纸未示项 `2/8 (25%) → 8/10 (80%)`；未推送）；2B 暂未开工 |
-| 3. 零件身份约定、带出处读图、自动校验和覆盖检查 | 零件 ID 贯穿读图到交付；关键尺寸和结构从原图到验收可追溯 | **全部子阶段（3A、3B、3C-Shadow、3C-v2、3C-Gate）已完成并默认启用 `READING_PIPELINE_MODE=gate`**（[3C-Gate 提案](superpowers/plans/2026-12-04-stage-3c-gate-readiness.md)；容器 `118 passed, 10 skipped`、宿主机 `63 passed`、`npm run build` 0、Edge E2E 全通过；20 图实测 [gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)：`17 published / 2 nc / 1 fail`、盲审 `19/20` 一致、尺寸项 `71/71=100%`、缺项假分歧 `0/20`、独立 STEP 校验 `66/66=100%` (`verified_fail=0`, `unmatched=0`)；保留 `.env` 一键回退 `shadow`；3C-v2+3C-Gate 改动在 `feat/eval-testset` 待审阅授权提交） |
+| 3. 零件身份约定、带出处读图、自动校验和覆盖检查 | 零件 ID 贯穿读图到交付；关键尺寸和结构从原图到验收可追溯 | **全部子阶段（3A/3B/3C-Shadow `f61914b`；3C-v2 + 3C-Gate `51f4a2b`）已完成本地保底提交并默认启用 `READING_PIPELINE_MODE=gate`**（[3C-Gate 提案](superpowers/plans/2026-12-04-stage-3c-gate-readiness.md)；20 图实测 [gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)：`17 published / 2 nc / 1 fail`、盲审 `19/20` 一致、尺寸项 `71/71=100%`、缺项假分歧 `0/20`、独立 STEP 校验 `66/66=100%` (`verified_fail=0`, `unmatched=0`)；保留 `.env` 一键回退 `shadow`；未推送） |
 | 4. 规则库和修正闭环 | 经审核的纠正可复用，冲突可追踪 | 推迟，样本量足够后再启动 |
 | 5. 常见系列参数化生成器 | 同系列不同合法型号稳定生成，未知系列仍动态建模 | 未开工 |
-| 6. 审核页面尺寸与 3D 联动 | 在原图、实测值和对应零件之间定位 | 专项提案已就绪，待审批开工（见[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)；含前置本地提交封存阶段 3C-v2/3C-Gate，零数据库迁移） |
+| 6. 审核页面尺寸与 3D 联动 | 在原图、实测值和对应零件之间定位 | **已完成实施与全量验证（待审阅提交）**（[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)；宿主机 `65 passed`、容器 `120 passed, 10 skipped`、`npm run build` 0、Microsoft Edge `channel="msedge"` 6 场景 E2E 全通过；改动留在 `feat/eval-testset` 未提交/推送/部署） |
 
 ### 1. 测试集和准确率指标
 
@@ -275,10 +275,23 @@ flowchart LR
 复用第 3 步的图纸页码、区域和零件标识。在审核页点选标注或检查项，定位原图并高亮对应零件；支持切换外观与内部结构视图。将图纸事实、标准或已审核规则、推断与人工确认用文字和视觉区分；并列显示期望、公差、实测和未通过原因。无可靠对应关系时明确标记，不高亮猜测的零件。
 
 - **验收条件：** 在既有全局角色权限内，用 Microsoft Edge（自动化指定 `msedge`）验证跨页定位、零件高亮、内部查看、未匹配和只读审查状态；核对人可以据此完成一次从发现偏差到确认依据的审核。
+- **阶段 6 已落地实现与全量验证（2026-12-04，基于 `51f4a2b`，见[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)）：**
+  - **前置本地保底提交**：在 `feat/eval-testset` 完成阶段 3C-v2 + 3C-Gate 纯本地提交 **`51f4a2b`**（18 个文件，未推送、未部署）。
+  - **4 项最小化代码实现（不改数据库迁移，保持 `014_reading_spec_verify`）**：
+    - [m2_versions.py](../backend/app/m2_versions.py)：`GET /api/versions/{version_id}/drawing` 增量返回 `validation.{part_manifest, part_labels, independent_verification, internal_audit}` 与顶层 `reading_version`/`reading_spec`/`review_diff`（保留 `require_workspace_access` + `require_owner_if_own` 权限守卫与旧任务安全降级）。
+    - [viewer.html](../cad_runner/assets/viewer.html)：无条件建立 `meshes.set(p.stepPart, mesh)` 零件索引、角色与 `userVisible` 快照；保留 CSP `default-src 'none'` 与零外网请求；仅在 `window.parent !== window` 且严格校验 `e.source === window.parent` 下支持 `cad3d:ping`/`cad3d:highlight`（精确匹配 `partIds`，钴蓝强调命中件、非目标件半透明虚化透现内部件并支持 `focus` 聚焦，命中为空清空高亮不猜测）、`cad3d:internalView`（隐藏 `outer_shell`/`cable_jacket` 或兜底剖切，退出还原用户勾选态）与 `cad3d:reset`。
+    - [DrawingViewer.tsx](../frontend/src/DrawingViewer.tsx)：新增 `activeHighlight` prop，将 `<img>` 与 `.dv-bbox-overlay` 置于同一 `.dv-stage-layer` 变换层保证缩放/拖拽/旋转零漂移；视觉区分 `vector_calibrated`（实线钴蓝「矢量精准」）与 `low_confidence_vision`（虚线琥珀「视觉估测」），跨页加载后自动居中并适度缩放。
+    - [reviewLinkage.ts](../frontend/src/reviewLinkage.ts)、[PreviewModal.tsx](../frontend/src/PreviewModal.tsx)、[DynamicDetail.tsx](../frontend/src/DynamicDetail.tsx)、[Workbench.tsx](../frontend/src/Workbench.tsx)、[main.tsx](../frontend/src/main.tsx) 与 [style.css](../frontend/src/style.css)：统一四类出处徽章（`图纸事实` / `已审核规则` / `人工确认` / `模型推断`）、精确不猜测 `resolveItemPartIds()`、`formatExpectedWithTol()`；`PreviewModal` 保持 `sandbox="allow-scripts"` 与 `event.source === iframeRef.current?.contentWindow` 严格鉴权，新增「外观/内部视图」切换、「清除联动」与可点选 `审核校验` 抽屉（无可靠映射明确显示「无可靠零件对应，未猜测高亮 3D 零件」，旧版 HTML 诚实降级）；`DynamicDetail` 独立校验表每行提供「定位原图」与「3D 联动」直达分屏，只读查看员 `reader` 完整可用且无写/模型配置入口。
+  - **全量验证记录（2026-12-04）**：
+    - 宿主机 CAD 与评测单测：`$env:PYTHONPATH='backend'; python -m pytest --noconftest --basetemp=output/tmp-pytest backend/tests/test_cad_runner_unit.py backend/tests/test_internal_audit_unit.py backend/tests/test_independent_verify_unit.py backend/tests/test_agent_runner_unit.py backend/tests/test_eval_score_unit.py backend/tests/test_reading_spec_and_review_unit.py -v` → **`65 passed, 5 warnings`**（退出码 `0`，`597.82 s`；含新增普通多部件与线束离线 HTML 联动桥、零外网 URL 与 Node.js 语法校验 2 项测试）；
+    - 容器后端全量集成测试：`$env:M12_PDF_PATH='D:/desktop/测试文件.pdf'; docker compose -f compose.yaml -f compose.test.yaml run --rm tests python -m pytest -v -p no:cacheprovider --ignore=tests/test_cad_runner_unit.py --ignore=tests/test_eval_score_unit.py --ignore=tests/test_internal_audit_unit.py --ignore=tests/test_independent_verify_unit.py` → **`120 passed, 10 skipped`**（退出码 `0`，`203.24 s`；含新增 `GET /api/versions/{version_id}/drawing` 3C 完整返回/旧任务兼容/全局只读 `reader` 与 `own` 隔离 2 项测试；跳过项为既有 M3/M5 外部仿真桩）；
+    - 前端构建：`npm --prefix frontend run build` → 退出码 `0`（`tsc --noEmit && vite build`，`590 ms`）；
+    - 本地栈重建与健康检查：`docker compose up -d --build` → 退出码 `0`，`/api/health` 返回 `{"ok":true}`，`api`/`worker` 均为 `READING_PIPELINE_MODE=gate`，`alembic_version = 014_reading_spec_verify`；
+    - Microsoft Edge 6 场景 E2E（Playwright 显式指定 `channel="msedge"`）：全部 6 项一次性通过（退出码 `0`：`SCENARIO_1_CROSS_PAGE_BBOX_OK`、`SCENARIO_2_3D_HIGHLIGHT_OK`、`SCENARIO_3_INTERNAL_VIEW_OK`、`SCENARIO_4_NO_GUESS_HIGHLIGHT_OK`、`SCENARIO_5_READER_BADGES_RESPONSIVE_OK`、`SCENARIO_6_OFFLINE_FILE_HTML_OK`、`EDGE_E2E_STAGE6_ALL_6_SCENARIOS_PASSED`、`CLEANUP_OK`、`WORKER_RESTARTED_OK`），覆盖多页跨页实/虚线 `bbox` 居中缩放、精确 3D 高亮与画布像素变化、外观/内部视图切换恢复、`unmatched`/`manual_required` 零猜测提示、四类出处徽章 + 全局只读 `reader` 完整审查联动 + `1024×768` / `900×700` 零溢出，以及直接以 `file://` 打开本地离线多部件与线束 `.html` 零报错零外网回归。
 
 ## 实施和验收原则
 
 - **顺序：** 先完成前置 0 步（取消多项目并合并为单一全局工作区），随即将第 1 步剩余的 `convert` 对照基线跑完；第 2 步先做几何自查旁路试验；第 3 步先提零件身份约定，再把评审模型与证据、独立校验接入流程；之后第 5、6 步，第 4 步待样本足够后再做。不用看到的少数样本直接定全局规则。
 - **风险与成本：** 投影比对能定位疑点，不能证明尺寸；目前包围盒、计数和组级接触也不能替代所有特征或接线检查。token 不设上限，但仍须记录每步的耗时、token、漏报、误报和人工复核量，作为是否启用到产品的依据。保留已知负例回归，避免靠缩小分母（包括把项标为存疑或未匹配）提高通过率。
-- **待确认事项：** 阶段 3C-Gate 已全部通过审查（[gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)）；已起草[阶段 6 审核页面尺寸与 3D 联动提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)（前置先对 3C-v2 + 3C-Gate 做本地保底提交，随后实施离线 3D 联动桥、原图跨页 `bbox` 高亮、外观/内部视图一键切换、四类出处徽章与 Microsoft Edge 6 场景 E2E 验收），待用户发出开工指令执行。阶段 5 参数化生成器（待选定高频系列并补充完整选型表图纸）、阶段 2B 投影定性比对试验（可选）与线上 GCP 部署待后续另行授权。
-- **进度维护：** 每阶段完成或中断时更新本文的日期、状态表、验证命令与退出结果、未验证范围及可复跑产物位置。当前阶段 3 已全部收口，下一步按[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)先做本地保底提交再推进审核联动开发。
+- **待确认事项：** 阶段 3C-v2 + 3C-Gate 已在 `feat/eval-testset` 本地保底提交（`51f4a2b`）；阶段 6（审核页面尺寸、原图与 3D 联动）已完成实现、全量测试与 Microsoft Edge 6 场景 E2E 验收，全部改动留在本地工作区等待用户审查后授权提交。阶段 5 参数化生成器（待选定高频系列并补充完整选型表图纸）、阶段 4 规则库（待样本量足够）、阶段 2B 投影定性比对试验（可选）与线上 GCP 部署均待后续另行授权。
+- **进度维护：** 每阶段完成或中断时更新本文的日期、状态表、验证命令与退出结果、未验证范围及可复跑产物位置。当前已完成前置 0、第 1、2A、3（3A/3B/3C-Gate）与第 6 步，等待用户审阅阶段 6 验收结果并决定提交与下一阶段计划。

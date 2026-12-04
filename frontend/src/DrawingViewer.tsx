@@ -8,6 +8,14 @@ export type DrawingImageItem = {
   url: string;
 };
 
+export type DrawingHighlight = {
+  id: string;
+  page: number;
+  bbox: [number, number, number, number];
+  confidence: 'vector_calibrated' | 'low_confidence_vision' | string;
+  label: string;
+};
+
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8;
 
@@ -19,17 +27,20 @@ export function DrawingViewer({
   items,
   activeKey,
   onSelect,
+  activeHighlight = null,
   theme = 'light',
   className = '',
 }: {
   items: DrawingImageItem[];
   activeKey: string;
   onSelect: (key: string) => void;
+  activeHighlight?: DrawingHighlight | null;
   theme?: 'light' | 'dark';
   className?: string;
 }) {
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const loadedSrcRef = useRef<string>('');
   const dragRef = useRef<{ active: boolean; startX: number; startY: number; origCx: number; origCy: number }>({
     active: false,
     startX: 0,
@@ -66,6 +77,47 @@ export function DrawingViewer({
     setCx(cw / 2);
     setCy(ch / 2);
     setIsFitMode(true);
+  }, []);
+
+  const focusHighlightBox = useCallback((hl: DrawingHighlight, rot: number) => {
+    const box = canvasRef.current;
+    const img = imgRef.current;
+    if (!box || !img || !img.naturalWidth || !img.naturalHeight) return;
+    const cw = box.clientWidth;
+    const ch = box.clientHeight;
+    if (!cw || !ch) return;
+    const nw = img.naturalWidth;
+    const nh = img.naturalHeight;
+    const effW = rot % 180 === 0 ? nw : nh;
+    const effH = rot % 180 === 0 ? nh : nw;
+    const fitScale = clampZoom(Math.min((cw - 16) / effW, (ch - 16) / effH));
+    const [x0, y0, x1, y1] = hl.bbox;
+    const bw = Math.max(16, (x1 - x0) * nw);
+    const bh = Math.max(16, (y1 - y0) * nh);
+    const contextFit = Math.min((cw * 0.36) / bw, (ch * 0.36) / bh);
+    const minFocus = Math.min(3.0, fitScale * 1.35);
+    const targetScale = clampZoom(Math.min(3.0, Math.max(minFocus, contextFit)));
+
+    const dx = ((x0 + x1) / 2 - 0.5) * nw;
+    const dy = ((y0 + y1) / 2 - 0.5) * nh;
+    const normRot = ((rot % 360) + 360) % 360;
+    let rx = dx;
+    let ry = dy;
+    if (normRot === 90) {
+      rx = -dy;
+      ry = dx;
+    } else if (normRot === 180) {
+      rx = -dx;
+      ry = -dy;
+    } else if (normRot === 270) {
+      rx = dy;
+      ry = -dx;
+    }
+    setImgSize({ w: nw, h: nh });
+    setScale(targetScale);
+    setCx(cw / 2 - rx * targetScale);
+    setCy(ch / 2 - ry * targetScale);
+    setIsFitMode(false);
   }, []);
 
   const fitToWindow = useCallback(() => {
@@ -127,6 +179,27 @@ export function DrawingViewer({
     setRotation(0);
     setIsFitMode(true);
   }, [imgSrc]);
+
+  const highlightMatchesPage = Boolean(
+    activeHighlight && activeItem && activeItem.key === `page-${activeHighlight.page}`,
+  );
+
+  useEffect(() => {
+    if (!activeHighlight || !highlightMatchesPage) return;
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0 && loadedSrcRef.current === imgSrc) {
+      focusHighlightBox(activeHighlight, rotation);
+    }
+  }, [activeHighlight, highlightMatchesPage, imgSrc, rotation, focusHighlightBox]);
+
+  const handleImageLoad = useCallback(() => {
+    loadedSrcRef.current = imgSrc;
+    if (activeHighlight && activeItem && activeItem.key === `page-${activeHighlight.page}`) {
+      focusHighlightBox(activeHighlight, 0);
+    } else {
+      fitWithRotation(rotation);
+    }
+  }, [imgSrc, activeHighlight, activeItem, focusHighlightBox, fitWithRotation, rotation]);
 
   useEffect(() => {
     const el = canvasRef.current;
@@ -269,18 +342,44 @@ export function DrawingViewer({
             }
           }}
         >
-          <img
-            ref={imgRef}
-            className="dv-img"
-            src={imgSrc}
-            alt={activeItem.label}
-            draggable={false}
-            onLoad={() => fitWithRotation(rotation)}
+          <div
+            className="dv-stage-layer"
             style={{
+              width: imgSize.w ? `${imgSize.w}px` : undefined,
+              height: imgSize.h ? `${imgSize.h}px` : undefined,
               transform: `translate(${translateX}px, ${translateY}px) scale(${scale}) rotate(${rotation}deg)`,
               transformOrigin: 'center center',
             }}
-          />
+          >
+            <img
+              ref={imgRef}
+              className="dv-img"
+              src={imgSrc}
+              alt={activeItem.label}
+              draggable={false}
+              onLoad={handleImageLoad}
+            />
+            {highlightMatchesPage && activeHighlight && imgSize.w > 0 && imgSize.h > 0 && (
+              <div
+                className={`dv-bbox-overlay ${
+                  activeHighlight.confidence === 'vector_calibrated' ? 'is-vector' : 'is-vision'
+                }`}
+                data-testid="drawing-bbox-overlay"
+                data-confidence={activeHighlight.confidence}
+                data-highlight-id={activeHighlight.id}
+                style={{
+                  left: `${activeHighlight.bbox[0] * 100}%`,
+                  top: `${activeHighlight.bbox[1] * 100}%`,
+                  width: `${Math.max(0.005, activeHighlight.bbox[2] - activeHighlight.bbox[0]) * 100}%`,
+                  height: `${Math.max(0.005, activeHighlight.bbox[3] - activeHighlight.bbox[1]) * 100}%`,
+                }}
+              >
+                <span className="dv-bbox-tag">
+                  {activeHighlight.label} · {activeHighlight.confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测'}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="dv-foot">

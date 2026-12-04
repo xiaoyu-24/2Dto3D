@@ -1,12 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import { DrawingViewer, type DrawingImageItem } from './DrawingViewer';
+import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
 import {
   evaluateReviewerOption,
   resolveReviewerValidationError,
   type DefaultReviewerInfo,
   type ModelProfile,
 } from './ModelConfigPanel';
+import {
+  formatExpectedWithTol,
+  formatNum,
+  getSourceBadgeMeta,
+  normalizeBbox,
+  VERIFY_STATUS_META,
+  type IndependentVerification,
+  type IndependentVerifyItem,
+  type PreviewOpenOptions,
+} from './reviewLinkage';
 import { VersionFiles, type Version } from './Versions';
 
 type StepItem = {
@@ -38,40 +48,6 @@ type ReviewConflict = {
   note?: string;
   page?: number;
   crop_image_key?: string | null;
-};
-
-type IndependentVerifyItem = {
-  id: string;
-  desc: string;
-  measure: string;
-  of?: string | string[] | null;
-  expected?: number | null;
-  tol?: number[];
-  measured?: number | null;
-  status: string;
-  source: string;
-  page: number;
-  bbox_confidence: string;
-  detail?: string;
-};
-
-type IndependentVerification = {
-  schema: string;
-  mode: string;
-  reading_version: number;
-  disclaimer: string;
-  counts: {
-    total: number;
-    verified_pass: number;
-    verified_fail: number;
-    manual_required: number;
-    unmatched: number;
-    not_applicable: number;
-  };
-  auto_checked_rate: number;
-  auto_pass_rate: number | null;
-  blocking_failures: number;
-  items: IndependentVerifyItem[];
 };
 
 type DynamicDetailData = {
@@ -149,30 +125,11 @@ const stepLabels: Record<string, string> = {
   failed: '转化失败',
 };
 
-const verifyStatusLabels: Record<string, { label: string; cls: string }> = {
-  verified_pass: { label: '通过', cls: 'published' },
-  verified_fail: { label: '未通过', cls: 'failed' },
-  manual_required: { label: '人工确认', cls: 'needs_confirmation' },
-  unmatched: { label: '未匹配', cls: 'failed' },
-  not_applicable: { label: '不适用', cls: '' },
-};
-
-const sourceLabels: Record<string, string> = {
-  drawing: '图纸标注',
-  user_confirmed: '人工确认',
-  inferred: '工程推断',
-  rule: '规则补充',
-};
-
 function stepTone(kind: string): string {
   if (kind === 'cad_succeeded') return 'is-ok';
   if (kind === 'cad_failed' || kind === 'failed' || kind === 'model_error') return 'is-err';
   if (kind === 'needs_confirmation' || kind === 'truncated_retry' || kind === 'tool_zoom_capped') return 'is-warn';
   return '';
-}
-
-function formatNum(value: number): string {
-  return Number(value).toFixed(4).replace(/\.?0+$/, '') || '0';
 }
 
 function imageTitle(key: string): string {
@@ -218,11 +175,12 @@ export function DynamicDetail({
   defaultReviewer?: DefaultReviewerInfo | null;
   defaultModelFamily?: string | null;
   focusConfirm?: boolean;
-  onPreview: (version: Version) => void;
+  onPreview: (version: Version, options?: PreviewOpenOptions) => void;
 }) {
   const [data, setData] = useState<DynamicDetailData | null>(null);
   const [activeTab, setActiveTab] = useState<DetailTab>('images');
   const [activeImage, setActiveImage] = useState<string>('page-1');
+  const [activeHighlight, setActiveHighlight] = useState<DrawingHighlight | null>(null);
   const [answer, setAnswer] = useState('');
   const [rerunProfileId, setRerunProfileId] = useState<string>('');
   const [rerunReviewerValue, setRerunReviewerValue] = useState<string>('');
@@ -240,6 +198,7 @@ export function DynamicDetail({
 
   useEffect(() => {
     setData(null);
+    setActiveHighlight(null);
     setCopiedCode(false);
     setCopiedSha(false);
     setRerunProfileId('');
@@ -722,6 +681,7 @@ export function DynamicDetail({
             items={drawingItems}
             activeKey={activeImage}
             onSelect={setActiveImage}
+            activeHighlight={activeHighlight}
           />
         ) : (
           <p className="empty">暂无图纸或局部放大图像。</p>
@@ -736,6 +696,26 @@ export function DynamicDetail({
               const cnt = iv.counts;
               const checkedPct = (iv.auto_checked_rate * 100).toFixed(1);
               const passPct = iv.auto_pass_rate !== null ? `${(iv.auto_pass_rate * 100).toFixed(1)}%` : 'N/A';
+              const handleLocateOnDrawing = (it: IndependentVerifyItem) => {
+                const pageNum = it.page || 1;
+                const pageKey = `page-${pageNum}`;
+                if (data.image_keys.includes(pageKey)) {
+                  setActiveImage(pageKey);
+                }
+                const normBox = normalizeBbox(it.bbox);
+                if (normBox) {
+                  setActiveHighlight({
+                    id: it.id,
+                    page: pageNum,
+                    bbox: normBox,
+                    confidence: it.bbox_confidence || 'low_confidence_vision',
+                    label: `${it.id} ${it.desc || ''}`.trim().slice(0, 44),
+                  });
+                } else {
+                  setActiveHighlight(null);
+                }
+                setActiveTab('images');
+              };
               return (
                 <section className="iv-section" aria-label="平台独立校验">
                   <div className={`validation-summary-bar ${cnt.verified_fail > 0 ? 'is-err' : 'is-ok'}`}>
@@ -757,31 +737,74 @@ export function DynamicDetail({
                           <th>出处</th>
                           <th>页码 / 置信度</th>
                           <th>目标零件</th>
-                          <th className="num-col">期望</th>
+                          <th className="num-col">期望与公差</th>
                           <th className="num-col">实测</th>
-                          <th>结论</th>
+                          <th>结论与原因</th>
+                          <th>联动</th>
                         </tr>
                       </thead>
                       <tbody>
                         {iv.items.map((it) => {
-                          const st = verifyStatusLabels[it.status] || { label: it.status, cls: '' };
-                          const targetTxt = Array.isArray(it.of) ? it.of.join(',') : (it.of || '—');
+                          const st = VERIFY_STATUS_META[it.status] || { label: it.status, pillCls: 'is-muted', statusCls: '' };
+                          const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
+                          const targetTxt = Array.isArray(it.of) ? it.of.join(', ') : (it.of || '无可靠零件对应');
+                          const reasonText = (it.detail || it.reason || '').trim();
+                          const confLabel = it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测';
                           return (
                             <tr key={it.id} className={it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}>
                               <td>
                                 <code className="mono">{it.id}</code> <strong>{it.desc}</strong>
                               </td>
                               <td>
-                                <span className={`detail-source-badge is-${it.source}`}>
-                                  {sourceLabels[it.source] || it.source}
+                                <span
+                                  className={`detail-source-badge ${srcMeta.cls}`}
+                                  data-source-kind={srcMeta.kind}
+                                >
+                                  {srcMeta.label}
                                 </span>
                               </td>
-                              <td className="mono">P{it.page} · {it.bbox_confidence}</td>
-                              <td className="mono">{targetTxt}</td>
-                              <td className="num-col mono">{it.expected !== null && it.expected !== undefined ? formatNum(it.expected) : '—'}</td>
-                              <td className="num-col mono">{it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}</td>
+                              <td className="mono">
+                                P{it.page || 1} · {confLabel}
+                              </td>
+                              <td className={it.of ? 'mono' : 'muted'}>{targetTxt}</td>
+                              <td className="num-col mono">{formatExpectedWithTol(it.expected, it.tol)}</td>
+                              <td className="num-col mono">
+                                {it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}
+                              </td>
                               <td>
-                                <span className={`status ${st.cls}`}>{st.label}</span>
+                                <div className="detail-iv-status">
+                                  <span className={`status ${st.statusCls}`}>{st.label}</span>
+                                  {reasonText && <span className="detail-iv-reason">{reasonText}</span>}
+                                </div>
+                              </td>
+                              <td>
+                                <div className="detail-iv-actions">
+                                  <button
+                                    type="button"
+                                    className="secondary btn-sm"
+                                    data-testid={`detail-locate-${it.id}`}
+                                    disabled={!hasImages}
+                                    onClick={() => handleLocateOnDrawing(it)}
+                                  >
+                                    定位原图
+                                  </button>
+                                  {data.version?.files.html && (
+                                    <button
+                                      type="button"
+                                      className="secondary btn-sm"
+                                      data-testid={`detail-link3d-${it.id}`}
+                                      onClick={() =>
+                                        onPreview(data.version!, {
+                                          initialCompareOpen: true,
+                                          initialChecksOpen: true,
+                                          initialFocusItemId: it.id,
+                                        })
+                                      }
+                                    >
+                                      3D 联动
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           );

@@ -22,7 +22,7 @@ def _make_png() -> bytes:
     return buf.getvalue()
 
 
-def _create_user_with_role(project_id: int, role: str):
+def _create_user_with_role(project_id: int, role: str, *, view_scope: str = "all"):
     suffix = uuid.uuid4().hex
     login = f"{role}-{suffix}"
     password = "Strong-Password-2026!"
@@ -32,8 +32,8 @@ def _create_user_with_role(project_id: int, role: str):
             {"login": login, "hash": password_hash.hash(password), "admin": role == "admin"},
         ).lastrowid
         conn.execute(
-            text("INSERT INTO project_member (project_id,user_id,role) VALUES (:p,:u,:r)"),
-            {"p": project_id, "u": user_id, "r": role},
+            text("INSERT INTO project_member (project_id,user_id,role,view_scope) VALUES (:p,:u,:r,:s)"),
+            {"p": project_id, "u": user_id, "r": role, "s": view_scope},
         )
     return {"id": user_id, "login": login, "password": password}
 
@@ -679,5 +679,177 @@ def test_gate_mode_adopt_reviewer_reading_updates_v2_and_publishes(account, clie
     assert parts["pins"]["expected_solids"] == 6
     assert parts["pins"]["source"] == "user_confirmed"
     assert spec_v2["conflicts"] == []
+
+
+def _publish_stage6_3c_version(client, *, tag: str = "S6-3C-01"):
+    batch_id = client.post("/api/batches", json={"request_key": f"s6-{uuid.uuid4().hex[:8]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": f"s6-{uuid.uuid4().hex[:6]}", "workflow": "dynamic"},
+        files={"file": (f"{tag}.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202, up.text
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    class _Factory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-3C-01", "page": 1, "note": "ok"},
+                                "items": [{"id": "D_BODY", "status": "ok", "value": 48.0, "present": None, "page": 1, "note": "match"}],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-s6", response_id="rev-s6", usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                            elapsed_ms=15, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    if "submit_reading_spec" in tool_names:
+                        return ModelTurn(
+                            text="spec", thinking="",
+                            tool_calls=[ToolCall(id="rs-s6", name="submit_reading_spec", arguments=_sample_spec_args())],
+                            stop_reason="tool_use", actual_model=cfg.model_name, request_id="r-s6", response_id="r-s6",
+                            usage={"input_tokens": 80, "output_tokens": 30, "cache_read_input_tokens": 0}, elapsed_ms=20,
+                            raw_assistant={"role": "assistant", "content": []},
+                        )
+                    return ModelTurn(
+                        text="build", thinking="",
+                        tool_calls=[ToolCall(id="b-s6", name="build_and_verify_cad", arguments={
+                            "code": f"PRODUCT='{tag}'\nEXPECTED_SOLIDS=1\ndef build(): pass\ndef checks(p): pass",
+                            "part_number": "PN-3C-01",
+                            "title": "Stage 6 联动测试件",
+                        })],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="m-s6", response_id="m-s6",
+                        usage={"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 0}, elapsed_ms=25,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    def _cad_exec(code, *, reading_spec=None, independent_verify_mode="gate"):
+        payload = _fake_cad_payload(tag, independent_verify_mode, verified_pass=1, verified_fail=0)
+        payload["validation"]["internal_audit"] = {
+            "status": "pass",
+            "floating_solids": [],
+            "disconnected_pin_parts": [],
+            "severe_interference": [],
+        }
+        payload["validation"]["independent_verification"]["items"][0]["bbox"] = [0.2, 0.1, 0.4, 0.16]
+        payload["validation"]["independent_verification"]["items"][0]["detail"] = "实测 48.0 mm 在公差内"
+        return payload
+
+    stage = claim(f"w-s6-{uuid.uuid4().hex[:6]}", stage_id=stage_id)
+    assert stage is not None
+    assert run_dynamic_stage(stage, client_factory=_Factory(), cad_executor=_cad_exec) is True
+    det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det["state"] == "published", det
+    return task_id, det["version"]["id"]
+
+
+def test_version_drawing_returns_independent_verify_manifest_and_legacy_fallback(account, client, monkeypatch):
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    # 1. 3C gate task returns full linkage metadata
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    task_id, ver_id = _publish_stage6_3c_version(client, tag="S6-3C-FULL")
+    resp = client.get(f"/api/versions/{ver_id}/drawing")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["version_id"] == ver_id
+    assert body["task_id"] == task_id
+    assert body["workflow"] == "dynamic"
+    assert len(body["images"]) >= 1
+    assert body["reading_version"] == 1
+    assert body["reading_spec"]["schema"] == "reading-spec-v1"
+    assert body["review_diff"]["status"] == "consistent"
+    val = body["validation"]
+    assert val["part_manifest"]["housing"]["role"] == "outer_shell"
+    assert val["part_labels"]["housing"] == "胶壳主体"
+    assert val["internal_audit"]["status"] == "pass"
+    iv = val["independent_verification"]
+    assert iv["schema"] == "independent-verify-v1"
+    assert iv["items"][0]["id"] == "D_BODY"
+    assert iv["items"][0]["bbox"] == [0.2, 0.1, 0.4, 0.16]
+    assert iv["items"][0]["page"] == 1
+    assert iv["items"][0]["source"] == "drawing"
+    assert iv["items"][0]["of"] == "housing"
+    assert iv["items"][0]["status"] == "verified_pass"
+    assert iv["items"][0]["detail"] == "实测 48.0 mm 在公差内"
+    assert len(val["checks"]) == 1
+
+    # 2. Legacy task (no reading_spec / review_diff / independent_verification) degrades cleanly
+    monkeypatch.setenv("READING_PIPELINE_MODE", "legacy")
+    b_leg = client.post("/api/batches", json={"request_key": f"s6-leg-{uuid.uuid4().hex[:8]}"}).json()["id"]
+    up_leg = client.post(
+        f"/api/batches/{b_leg}/files",
+        data={"client_file_key": "s6-leg-1", "workflow": "dynamic", "disable_reviewer": "true"},
+        files={"file": ("legacy_plate.png", _make_png(), "image/png")},
+    )
+    assert up_leg.status_code == 202, up_leg.text
+    leg_tid, leg_sid = up_leg.json()["task_id"], up_leg.json()["stage_id"]
+
+    class _LegClient:
+        def create_turn(self, **kwargs):
+            return ModelTurn(
+                text="legacy", thinking="",
+                tool_calls=[ToolCall(id="b-leg", name="build_and_verify_cad", arguments={
+                    "code": "PRODUCT='LEG-01'\nEXPECTED_SOLIDS=1\ndef build(): pass\ndef checks(p): pass",
+                    "part_number": "LEG-01",
+                })],
+                stop_reason="tool_use", actual_model="gpt-6.2-astra",
+                request_id="leg-1", response_id="leg-1", usage={"input_tokens": 50, "output_tokens": 20, "cache_read_input_tokens": 0},
+                elapsed_ms=20, raw_assistant={"role": "assistant", "content": []},
+            )
+
+    def _leg_cad(code):
+        p = _fake_cad_payload("LEG-01", "legacy")
+        p["validation"].pop("independent_verification", None)
+        p["validation"].pop("part_manifest", None)
+        return p
+
+    st_leg = claim("w-s6-leg", stage_id=leg_sid)
+    assert run_dynamic_stage(st_leg, client_factory=lambda c: _LegClient(), cad_executor=_leg_cad) is True
+    leg_ver = client.get(f"/api/tasks/{leg_tid}/dynamic").json()["version"]["id"]
+    leg_resp = client.get(f"/api/versions/{leg_ver}/drawing")
+    assert leg_resp.status_code == 200, leg_resp.text
+    leg_body = leg_resp.json()
+    assert leg_body["reading_version"] == 0
+    assert leg_body["reading_spec"] is None
+    assert leg_body["review_diff"] is None
+    assert leg_body["validation"]["independent_verification"] is None
+    assert leg_body["validation"]["part_manifest"] is None
+    assert leg_body["validation"]["part_labels"] == {"housing": "胶壳主体"}
+    assert len(leg_body["validation"]["checks"]) == 1
+
+
+def test_version_drawing_allows_global_reader_and_isolates_own_operator(account, client, monkeypatch):
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    _, ver_id = _publish_stage6_3c_version(client, tag="S6-RBAC-01")
+
+    # Global read-only viewer (role="reader", view_scope="all") can access full linkage payload
+    reader_all = _create_user_with_role(project_id, "reader", view_scope="all")
+    with _login_client(reader_all["login"], reader_all["password"]) as rc:
+        r_ok = rc.get(f"/api/versions/{ver_id}/drawing")
+        assert r_ok.status_code == 200, r_ok.text
+        r_body = r_ok.json()
+        assert r_body["reading_version"] == 1
+        assert r_body["validation"]["independent_verification"]["items"][0]["id"] == "D_BODY"
+        assert r_body["validation"]["part_manifest"]["housing"]["role"] == "outer_shell"
+
+    # Cross-owner own-scoped operator must still be isolated (404)
+    other_own = _create_user_with_role(project_id, "operator", view_scope="own")
+    with _login_client(other_own["login"], other_own["password"]) as oc:
+        r_denied = oc.get(f"/api/versions/{ver_id}/drawing")
+        assert r_denied.status_code == 404
+
 
 

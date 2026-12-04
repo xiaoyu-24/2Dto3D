@@ -1123,6 +1123,163 @@ def checks(parts):
     assert "贯通" in err or "cable_parts" in err
 
 
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_viewer_html_unconditional_part_index_and_cad3d_bridge_non_harness():
+    import json
+    import re
+    from cad_runner.sandbox import run_cad_job
+
+    job = """
+import cadquery as cq
+
+PRODUCT = "Stage6-Connector"
+TITLE = "阶段6非线束多部件连接器"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 5
+PART_MANIFEST = {
+    "housing": {"label": "塑胶外模", "role": "outer_shell", "expected_solids": 1},
+    "pins": {"label": "镀金插针组", "role": "pin", "expected_solids": 2},
+    "conductors": {"label": "铜芯导体组", "role": "conductor", "expected_solids": 2},
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = (
+        cq.Workplane("XY").box(20, 10, 14, centered=(True, True, False))
+        .cut(cq.Workplane("XY", origin=(-4, 0, -1)).box(2.2, 2.2, 16, centered=(True, True, False)))
+        .cut(cq.Workplane("XY", origin=(4, 0, -1)).box(2.2, 2.2, 16, centered=(True, True, False)))
+    )
+    pins = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(x, 0, 6)).box(2.0, 2.0, 12, centered=(True, True, False)).val()
+        for x in (-4, 4)
+    ])
+    conductors = cq.Compound.makeCompound([
+        cq.Workplane("XY", origin=(x, 0, 0)).box(1.6, 1.6, 6.02, centered=(True, True, False)).val()
+        for x in (-4, 4)
+    ])
+    a.add(housing, name="housing", color=cq.Color(0.16, 0.18, 0.20))
+    a.add(pins, name="pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(conductors, name="conductors", color=cq.Color(0.75, 0.45, 0.25))
+    return a
+
+def checks(parts):
+    yield "总宽 (mm)", 20.0, parts["housing"].BoundingBox().xlen, 0.05
+"""
+    res = run_cad_job(job, python_executable=str(CAD_PYTHON), timeout_seconds=90, require_part_manifest=True)
+    assert res["ok"] is True, res.get("error")
+    html = base64.b64decode(res["html_b64"]).decode("utf-8")
+
+    # CSP and zero external network URLs (W3C XMLNS constants allowed)
+    assert "default-src 'none'" in html
+    urls = re.findall(r"https?://[^\s'\"<>]+", html)
+    allowed_xmlns = ("http://www.w3.org/2000/svg", "http://www.w3.org/1999/xhtml")
+    external_urls = [u for u in urls if not u.startswith(allowed_xmlns)]
+    assert external_urls == [], f"Unexpected external URLs in offline HTML: {external_urls}"
+
+    # Unconditional mesh index + part metadata
+    assert "if(data.harness)meshes.set" not in html
+    assert re.search(r"meshes\.set\s*\(\s*p\.stepPart\s*,\s*mesh\s*\)", html)
+    m = re.search(r'<script type="application/json" id="model">(.*?)</script>', html, re.S)
+    assert m is not None
+    scene = json.loads(m.group(1))
+    roles_by_part = {p["stepPart"]: p.get("partRole") for p in scene["parts"]}
+    assert roles_by_part == {"housing": "outer_shell", "pins": "pin", "conductors": "conductor"}
+
+    # cad3d postMessage bridge & strict parent source guard
+    for token in (
+        "cad3d:ping",
+        "cad3d:ready",
+        "cad3d:highlight",
+        "cad3d:highlightResult",
+        "cad3d:internalView",
+        "cad3d:internalViewResult",
+        "cad3d:reset",
+        "cad3d:resetResult",
+    ):
+        assert token in html, f"Missing protocol token {token}"
+    assert re.search(r"window\.parent\s*!==\s*window", html)
+    assert re.search(r"e\.source\s*!==\s*window\.parent", html)
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_viewer_html_harness_keeps_harness_view_and_cad3d_bridge():
+    import re
+    import shutil
+    import subprocess
+    from cad_runner.sandbox import run_cad_job
+
+    harness_job = """
+import cadquery as cq
+
+PRODUCT = "Stage6-Harness"
+TITLE = "阶段6线束联动测试"
+SOURCE = "测试 · mm"
+EXPECTED_SOLIDS = 4
+PART_MANIFEST = {
+    "housing": {"label": "P1 接头", "role": "outer_shell", "expected_solids": 1},
+    "pins": {"label": "P1 插针", "role": "pin", "expected_solids": 1},
+    "cable_jacket": {"label": "线缆外被", "role": "cable_jacket", "expected_solids": 1},
+    "conductors": {"label": "铜芯导体", "role": "conductor", "expected_solids": 1},
+}
+HARNESS = {
+    "omit": [(0, 0, 50), (0, 0, 550)],
+    "cable_parts": ["cable_jacket", "conductors"],
+    "length_check": "含头总长 (mm)",
+    "length_label": "含头总长",
+    "diameter_check": "线缆外径 (mm)",
+    "views": [
+        {"id": "head", "label": "P1 端", "target": [0, 0, 15], "direction": [1, -1, 0.5], "span": 35, "badge": True},
+    ],
+}
+
+def build():
+    a = cq.Assembly(name=PRODUCT)
+    housing = (
+        cq.Workplane("XY", origin=(0, 0, 0)).circle(7.0).extrude(25)
+        .cut(cq.Workplane("XY", origin=(0, 0, -1)).circle(0.81).extrude(27))
+    )
+    pins = cq.Workplane("XY", origin=(0, 0, -5)).circle(0.8).extrude(20.01)
+    conductors = cq.Workplane("XY", origin=(0, 0, 15)).circle(0.8).extrude(585)
+    jacket = cq.Workplane("XY", origin=(0, 0, 25)).circle(3.2).circle(1.5).extrude(575)
+    a.add(housing, name="housing", color=cq.Color(0.16, 0.18, 0.20))
+    a.add(pins, name="pins", color=cq.Color(0.85, 0.66, 0.27))
+    a.add(conductors, name="conductors", color=cq.Color(0.75, 0.45, 0.25))
+    a.add(jacket, name="cable_jacket", color=cq.Color(0.09, 0.26, 0.20))
+    return a
+
+def checks(parts):
+    zmax = max(s.BoundingBox().zmax for s in parts.values())
+    zmin = min(s.BoundingBox().zmin for s in parts.values())
+    yield "含头总长 (mm)", 605.0, zmax - zmin, 0.2
+    yield "线缆外径 (mm)", 6.4, parts["cable_jacket"].BoundingBox().xlen, 0.1
+"""
+    res = run_cad_job(harness_job, python_executable=str(CAD_PYTHON), timeout_seconds=90, require_part_manifest=True)
+    assert res["ok"] is True, res.get("error")
+    html = base64.b64decode(res["html_b64"]).decode("utf-8")
+    assert "createHarnessView" in html
+    assert "cad3d:highlightResult" in html
+    assert "cad3d:internalViewResult" in html
+    assert "default-src 'none'" in html
+
+    # Syntax-check inline viewer script using node if available
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert len(scripts) >= 2
+    app_script = scripts[-1]
+    node = shutil.which("node")
+    if node:
+        proc = subprocess.run(
+            [node, "-e", "const fs=require('fs'); new Function(fs.readFileSync(0,'utf8')); console.log('JS_SYNTAX_OK');"],
+            input=app_script,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        assert "JS_SYNTAX_OK" in proc.stdout
+
+
+
 
 
 

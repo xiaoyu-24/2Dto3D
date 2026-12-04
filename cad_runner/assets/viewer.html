@@ -35,6 +35,7 @@ summary small{font-size:12px;color:var(--text-muted);font-variant-numeric:tabula
 .parts{position:absolute;right:18px;top:calc(100% + 5px);width:min(310px,calc(100vw - 24px));max-height:55vh;overflow:auto;padding:6px;background:#fff;border:1px solid var(--border-strong);border-radius:var(--r-lg);box-shadow:0 8px 24px #0f172a18}
 .parts label{display:flex;align-items:center;gap:9px;padding:7px 8px;border-radius:var(--r-sm);cursor:pointer;overflow-wrap:anywhere;font-size:13px}
 .parts label:hover{background:var(--bg-subtle)}
+.parts label.is-highlighted{background:var(--brand-soft);color:var(--brand-dark);font-weight:600}
 .parts input{accent-color:var(--brand)}
 .swatch{width:10px;height:10px;border:1px solid #0003;border-radius:50%;flex:none}
 main{position:relative;min-width:0;min-height:0;background:radial-gradient(circle at 50% 42%,#f4f6fa 0%,#e2e7f0 100%)}
@@ -174,9 +175,15 @@ function start(){
   }catch(_err){}
 
   let shown=data.parts.length, harnessView=null, showEdges=true, clipEnabled=false;
-  const meshes=new Map(), edgeLines=[];
+  const meshes=new Map(), partEntries=new Map(), edgeLines=[];
   const clipPlane=new T.Plane(new T.Vector3(-1,0,0),0);
   const count=()=>$('count').textContent=shown===data.parts.length?shown:`${shown}/${data.parts.length}`;
+  function syncShownCount(){
+    let n=0;
+    for(const ent of partEntries.values())if(ent.mesh.visible)n++;
+    shown=n;
+    count();
+  }
 
   for(const p of data.parts){
     const geo=displayGeometry(p);
@@ -190,12 +197,34 @@ function start(){
     mesh.add(edges);
     mesh.userData.edges=edges;
     edgeLines.push(edges);
-    if(data.harness)meshes.set(p.stepPart,mesh);
+    const partId=String(p.stepPart||p.name||'');
+    meshes.set(p.stepPart,mesh);
+    if(partId&&partId!==p.stepPart)meshes.set(partId,mesh);
     group.add(mesh);
     const row=document.createElement('label'), check=document.createElement('input'), swatch=document.createElement('i');
     check.type='checkbox';check.checked=true;swatch.className='swatch';swatch.style.backgroundColor=p.color;
     row.append(check,swatch,document.createTextNode(p.name));$('parts').append(row);
-    check.onchange=()=>{mesh.visible=check.checked;shown+=check.checked?1:-1;count();render()};
+    const entry={
+      id:partId,
+      role:String(p.partRole||''),
+      mesh,
+      edges,
+      check,
+      row,
+      userVisible:true,
+      orig:{
+        color:mat.color.clone(),
+        emissive:mat.emissive.clone(),
+        emissiveIntensity:mat.emissiveIntensity,
+        opacity:mat.opacity,
+        transparent:mat.transparent,
+        depthWrite:mat.depthWrite,
+        edgeColor:edges.material.color.clone(),
+        edgeOpacity:edges.material.opacity,
+      },
+    };
+    if(partId)partEntries.set(partId,entry);
+    check.onchange=()=>{entry.userVisible=check.checked;mesh.visible=check.checked;syncShownCount();render()};
   }
   count();
 
@@ -264,20 +293,211 @@ function start(){
     for(const e of edgeLines)e.visible=showEdges;
     render();
   };
-  $('clip').onclick=()=>{
-    clipEnabled=!clipEnabled;
+  function setClipState(nextEnabled, posValue){
+    clipEnabled=Boolean(nextEnabled);
+    if(typeof posValue==='number'&&Number.isFinite(posValue)){
+      $('clipPos').value=String(Math.min(0.95,Math.max(0.05,posValue)).toFixed(2));
+    }
     $('clip').classList.toggle('active',clipEnabled);
     $('clip').setAttribute('aria-pressed',String(clipEnabled));
     $('clipPos').hidden=!clipEnabled;
     updateClipPlane();
+  }
+  $('clip').onclick=()=>{
+    setClipState(!clipEnabled);
     render();
   };
   $('clipPos').oninput=()=>{updateClipPlane();render()};
+
+  let internalViewActive=false, preInternalClip=false;
+  function clearHighlightStyles(){
+    for(const ent of partEntries.values()){
+      const mat=ent.mesh.material;
+      mat.color.copy(ent.orig.color);
+      mat.emissive.copy(ent.orig.emissive);
+      mat.emissiveIntensity=ent.orig.emissiveIntensity;
+      mat.opacity=ent.orig.opacity;
+      mat.transparent=ent.orig.transparent;
+      mat.depthWrite=ent.orig.depthWrite;
+      mat.needsUpdate=true;
+      ent.edges.material.color.copy(ent.orig.edgeColor);
+      ent.edges.material.opacity=ent.orig.edgeOpacity;
+      ent.edges.material.needsUpdate=true;
+      ent.row.classList.remove('is-highlighted');
+    }
+  }
+  function applyHighlight(rawPartIds, focus){
+    const requested=[];
+    if(Array.isArray(rawPartIds)){
+      for(const item of rawPartIds){
+        const id=String(item||'').trim();
+        if(id&&!requested.includes(id))requested.push(id);
+      }
+    }
+    const matched=requested.filter(id=>partEntries.has(id));
+    const unmatched=requested.filter(id=>!partEntries.has(id));
+    clearHighlightStyles();
+    if(matched.length>0){
+      const hitSet=new Set(matched);
+      for(const ent of partEntries.values()){
+        const mat=ent.mesh.material;
+        if(hitSet.has(ent.id)){
+          if(!ent.mesh.visible){
+            ent.mesh.visible=true;
+            ent.check.checked=true;
+          }
+          mat.emissive.setHex(0x1f5fbf);
+          mat.emissiveIntensity=0.42;
+          mat.opacity=1;
+          mat.transparent=false;
+          mat.depthWrite=true;
+          mat.needsUpdate=true;
+          ent.edges.material.color.setHex(0x1f5fbf);
+          ent.edges.material.opacity=0.9;
+          ent.edges.material.needsUpdate=true;
+          ent.row.classList.add('is-highlighted');
+        }else{
+          mat.emissive.copy(ent.orig.emissive);
+          mat.emissiveIntensity=ent.orig.emissiveIntensity;
+          mat.opacity=0.16;
+          mat.transparent=true;
+          mat.depthWrite=false;
+          mat.needsUpdate=true;
+          ent.edges.material.opacity=0.08;
+          ent.edges.material.needsUpdate=true;
+        }
+      }
+      syncShownCount();
+      if(focus!==false){
+        group.updateMatrixWorld(true);
+        const targetBox=new T.Box3();
+        for(const id of matched){
+          const ent=partEntries.get(id);
+          if(ent)targetBox.expandByObject(ent.mesh);
+        }
+        if(!targetBox.isEmpty()){
+          const tCenter=targetBox.getCenter(new T.Vector3());
+          const tSize=targetBox.getSize(new T.Vector3());
+          const dir=camera.position.clone().sub(controls.target);
+          if(dir.lengthSq()<1e-8)dir.copy(eye);else dir.normalize();
+          const curDist=camera.position.distanceTo(controls.target);
+          const dist=Math.max(curDist,tSize.length()*2,1);
+          controls.target.copy(tCenter);
+          camera.position.copy(tCenter).addScaledVector(dir,dist);
+          const viewH=Math.abs(camera.top-camera.bottom);
+          const viewW=Math.abs(camera.right-camera.left);
+          const minView=Math.min(viewH,viewW);
+          const span=Math.max(tSize.length(),1e-3);
+          if(minView>0){
+            const desiredZoom=Math.max(1,Math.min(Math.min(controls.maxZoom,10),(minView*0.48)/span));
+            camera.zoom=desiredZoom;
+            camera.updateProjectionMatrix();
+          }
+          controls.update();
+          $('view').value='free';
+        }
+      }
+    }
+    render();
+    return {requested,matched,unmatched};
+  }
+  function setInternalView(enabled, hidePartIds){
+    if(enabled){
+      if(!internalViewActive)preInternalClip=clipEnabled;
+      for(const ent of partEntries.values()){
+        ent.mesh.visible=ent.userVisible;
+        ent.check.checked=ent.userVisible;
+      }
+      let candidates=[];
+      if(Array.isArray(hidePartIds)&&hidePartIds.length>0){
+        candidates=hidePartIds.map(v=>String(v||'').trim()).filter(id=>partEntries.has(id));
+      }else{
+        for(const ent of partEntries.values()){
+          if(ent.role==='outer_shell'||ent.role==='cable_jacket')candidates.push(ent.id);
+        }
+        if(candidates.length===0){
+          for(const ent of partEntries.values()){
+            if(ent.role==='metal_shell')candidates.push(ent.id);
+          }
+        }
+      }
+      const uniqueHide=[...new Set(candidates)];
+      const remaining=partEntries.size-uniqueHide.length;
+      internalViewActive=true;
+      if(uniqueHide.length>0&&remaining>=1){
+        for(const id of uniqueHide){
+          const ent=partEntries.get(id);
+          if(ent){ent.mesh.visible=false;ent.check.checked=false}
+        }
+        syncShownCount();
+        setClipState(false);
+        render();
+        return {enabled:true,mode:'hide_outer',hiddenPartIds:uniqueHide};
+      }
+      syncShownCount();
+      setClipState(true,0.50);
+      render();
+      return {enabled:true,mode:'clip',hiddenPartIds:[]};
+    }
+    for(const ent of partEntries.values()){
+      ent.mesh.visible=ent.userVisible;
+      ent.check.checked=ent.userVisible;
+    }
+    syncShownCount();
+    if(internalViewActive)setClipState(preInternalClip);
+    internalViewActive=false;
+    render();
+    return {enabled:false,mode:'appearance',hiddenPartIds:[]};
+  }
+  function resetLinkage(){
+    clearHighlightStyles();
+    for(const ent of partEntries.values()){
+      ent.userVisible=true;
+      ent.mesh.visible=true;
+      ent.check.checked=true;
+    }
+    syncShownCount();
+    internalViewActive=false;
+    preInternalClip=false;
+    setClipState(false);
+    setView(initialView);
+    render();
+  }
+
   for(const panel of document.querySelectorAll('details')){
     document.addEventListener('pointerdown',e=>{if(!panel.contains(e.target))panel.open=false});
     document.addEventListener('keydown',e=>{if(e.key==='Escape')panel.open=false});
   }
   new ResizeObserver(resize).observe(canvas);setView(initialView);resize();
+
+  if(window.parent!==window){
+    const sendParent=msg=>{try{window.parent.postMessage(msg,'*')}catch(_err){}};
+    const readyPayload=()=>({
+      type:'cad3d:ready',
+      partIds:[...partEntries.keys()],
+      partRoles:Object.fromEntries([...partEntries.entries()].map(([k,v])=>[k,v.role])),
+      hasHarness:Boolean(data.harness),
+    });
+    window.addEventListener('message',e=>{
+      if(e.source!==window.parent)return;
+      const msg=e.data;
+      if(!msg||typeof msg!=='object'||typeof msg.type!=='string'||!msg.type.startsWith('cad3d:'))return;
+      const requestId=msg.requestId;
+      if(msg.type==='cad3d:ping'){
+        sendParent({...readyPayload(),requestId});
+      }else if(msg.type==='cad3d:highlight'){
+        const res=applyHighlight(msg.partIds,msg.focus);
+        sendParent({type:'cad3d:highlightResult',requestId,...res});
+      }else if(msg.type==='cad3d:internalView'){
+        const res=setInternalView(Boolean(msg.enabled),msg.hidePartIds);
+        sendParent({type:'cad3d:internalViewResult',requestId,...res});
+      }else if(msg.type==='cad3d:reset'){
+        resetLinkage();
+        sendParent({type:'cad3d:resetResult',requestId,ok:true});
+      }
+    });
+    sendParent(readyPayload());
+  }
 }
 try{start()}catch(e){$('error').hidden=false;$('error').textContent='无法显示三维模型。请使用支持 WebGL 的浏览器并开启图形加速。';console.error(e)}
 </script>

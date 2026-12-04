@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { DynamicDetail } from './DynamicDetail';
+import type { PreviewOpenOptions } from './reviewLinkage';
 import { M1Evidence, m1States, m1Source } from './M1Evidence';
 import { M2Evidence, m2States } from './M2Evidence';
 import {
@@ -1018,7 +1019,7 @@ export function Inspector({
   modelCfg: ModelConfigState | null;
   focusConfirmTaskId: number | null;
   onClose: () => void;
-  onPreview: (version: Version) => void;
+  onPreview: (version: Version, options?: PreviewOpenOptions) => void;
   onRequestDelete: (target: DeleteTarget) => void;
 }) {
   if (!detail) return null;
@@ -1231,7 +1232,7 @@ export function Workbench({
   onOpenTask: (taskId: number) => void;
   onFocusConfirm: (taskId: number) => void;
   onCloseDetail: () => void;
-  onOpenPreview: (version: Version) => void;
+  onOpenPreview: (version: Version, options?: PreviewOpenOptions) => void;
   onOpenVersionPreview: (versionId: number) => void;
   onRequestDelete: (target: DeleteTarget) => void;
 }) {

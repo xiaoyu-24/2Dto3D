@@ -299,10 +299,13 @@ def version_drawing(version_id: int, user: User):
         workflow = "none"
         items: list[dict] = []
         validation = None
+        reading_version = 0
+        reading_spec = None
+        review_diff = None
 
         dyn = one(
             conn,
-            """SELECT r.validation_sha, q.output_sha
+            """SELECT r.validation_sha, r.reading_sha, r.reading_version, r.review_diff_sha, q.output_sha
                FROM dynamic_run r
                LEFT JOIN task_stage q ON q.task_id=r.task_id AND q.stage_name='dynamic_convert'
                WHERE r.task_id=:task""",
@@ -311,12 +314,19 @@ def version_drawing(version_id: int, user: User):
         if dyn:
             manifest = _read_checked_json(conn, dyn["output_sha"])
             items = _drawing_items_from_dynamic(task_id, manifest)
+            reading_version = int(dyn["reading_version"] or 0)
+            reading_spec = _read_checked_json(conn, dyn["reading_sha"])
+            review_diff = _read_checked_json(conn, dyn["review_diff_sha"])
             val_raw = _read_checked_json(conn, dyn["validation_sha"])
             if isinstance(val_raw, dict):
                 validation = {
                     "solids": val_raw.get("solids"),
                     "checks": val_raw.get("checks") or [],
                     "notes": val_raw.get("notes") or [],
+                    "part_manifest": val_raw.get("part_manifest"),
+                    "part_labels": val_raw.get("part_labels") or {},
+                    "independent_verification": val_raw.get("independent_verification"),
+                    "internal_audit": val_raw.get("internal_audit"),
                 }
             if items:
                 workflow = "dynamic"
@@ -355,6 +365,9 @@ def version_drawing(version_id: int, user: User):
         "workflow": workflow,
         "images": items,
         "validation": validation,
+        "reading_version": reading_version,
+        "reading_spec": reading_spec,
+        "review_diff": review_diff,
     }
 
 
