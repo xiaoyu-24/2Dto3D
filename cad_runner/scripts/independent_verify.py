@@ -111,6 +111,9 @@ def _format_tol(tol: Any) -> list[float]:
     return [0.0, 0.0]
 
 
+_REQUIRED_SOURCES = ("drawing", "user_confirmed", "user_supplied")
+
+
 def verify_against_reading_spec(
     restored: dict[str, tuple[Any, Any]],
     reading_spec: dict[str, Any],
@@ -128,7 +131,7 @@ def verify_against_reading_spec(
         if not isinstance(p, dict):
             continue
         pid = p.get("part_id")
-        if not pid or p.get("source") not in ("drawing", "user_confirmed"):
+        if not pid or p.get("source") not in _REQUIRED_SOURCES:
             continue
         if pid not in restored:
             missing_drawing_parts.append(pid)
@@ -186,6 +189,8 @@ def verify_against_reading_spec(
             "bbox_confidence": d.get("bbox_confidence") or "low_confidence_vision",
             "detail": "",
         }
+        if d.get("ref"):
+            base_entry["ref"] = str(d["ref"])
 
         if measure == "not_applicable":
             base_entry["status"] = "not_applicable"
@@ -216,7 +221,7 @@ def verify_against_reading_spec(
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
-                if source in ("drawing", "user_confirmed"):
+                if source in _REQUIRED_SOURCES:
                     blocking_details.append(f"{did} (`{of_ref}` count): 未匹配到零件 `{of_ref}`")
             else:
                 actual = sum(len(_get_solids(sh)) for sh in of_shapes)
@@ -233,7 +238,7 @@ def verify_against_reading_spec(
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
-                if source in ("drawing", "user_confirmed"):
+                if source in _REQUIRED_SOURCES:
                     blocking_details.append(f"{did} (`{of_ref}` extent): 未匹配到零件 `{of_ref}`")
             else:
                 s_min, s_mid, s_max = _combined_sorted_extents(of_shapes)
@@ -257,7 +262,7 @@ def verify_against_reading_spec(
             if not of_ok or not solids or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}` 或实体为空"
-                if source in ("drawing", "user_confirmed"):
+                if source in _REQUIRED_SOURCES:
                     blocking_details.append(f"{did} (`{of_ref}` single_solid_extent): 未匹配到零件 `{of_ref}`")
             else:
                 idx = 0 if rank == "min" else (1 if rank == "mid" else 2)
@@ -286,7 +291,7 @@ def verify_against_reading_spec(
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
-                if source in ("drawing", "user_confirmed"):
+                if source in _REQUIRED_SOURCES:
                     blocking_details.append(f"{did} (`{of_ref}` pitch): 未匹配到零件 `{of_ref}`")
             else:
                 pitch = _min_centroid_pitch(of_shapes)
@@ -318,7 +323,7 @@ def verify_against_reading_spec(
                     missing_pair.append(str(to_ref))
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"未匹配到接触部件：{', '.join(missing_pair)}"
-                if source in ("drawing", "user_confirmed"):
+                if source in _REQUIRED_SOURCES:
                     blocking_details.append(f"{did} (`{of_ref}`->{to_ref} touch): {base_entry['detail']}")
             else:
                 ok_touch, gap_mm, detail = _solids_touch_check(of_shapes, to_shapes, max_gap=0.05)

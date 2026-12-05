@@ -225,6 +225,16 @@ def _drawing_items_from_dynamic(task_id: int, manifest: dict | None) -> list[dic
             label = f"原图第 {page_no} 页"
             short_label = f"P{page_no}"
             kind = "page"
+        elif key.startswith("att-"):
+            parts = key.split("-")
+            if len(parts) >= 3 and parts[1].isdigit() and parts[2].startswith("p") and parts[2][1:].isdigit():
+                att_no, page_no = parts[1], parts[2][1:]
+                label = f"附件 {att_no} 第 {page_no} 页"
+                short_label = f"附{att_no}-P{page_no}"
+            else:
+                label = f"附件 {key}"
+                short_label = key[:8]
+            kind = "attachment"
         elif key.startswith("zoom-"):
             label = f"局部放大 {key}"
             short_label = f"Z{key[5:]}"

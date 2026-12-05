@@ -45,6 +45,7 @@ def account():
             "m1_delivery",
             "m2_confirmation",
             "m2_product",
+            "dynamic_attachment",
             "dynamic_run",
             "m1_basis",
             "m1_call",

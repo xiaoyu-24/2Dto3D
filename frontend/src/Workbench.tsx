@@ -47,7 +47,31 @@ export type DeleteTarget = {
   stage_state: string;
 };
 
+export type DraftAttachment = {
+  file: File;
+  note: string;
+  previewUrl?: string;
+};
+
+export type DraftFile = {
+  file: File;
+  targetModel: string;
+  notes: string;
+  attachments: DraftAttachment[];
+  expanded: boolean;
+  attachmentError?: string;
+};
+
 export const MAX_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_ATTACHMENTS = 5;
+export const MAX_USER_NOTES_LEN = 4000;
+export const MAX_ATTACHMENT_NOTE_LEN = 200;
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp']);
+
+export function isImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || IMAGE_EXTS.has(fileExt(file.name));
+}
 
 export const states: Record<string, string> = {
   queued: '等待队列',
@@ -304,22 +328,28 @@ export function NewBatchPanel({
   isAdmin,
   pickerDisabled,
   isDragging,
-  selected,
+  drafts,
   uploadBusy,
   batchesLoading,
   profiles,
   modelCfg,
   uploadProfileId,
   uploadReviewerValue,
-  userHint,
+  commonNotes,
   uploadError,
   onClose,
   onAddFiles,
   onRemoveFile,
   onClearFiles,
+  onToggleDraftExpanded,
+  onUpdateDraft,
+  onAddDraftAttachments,
+  onUpdateDraftAttachmentNote,
+  onRemoveDraftAttachment,
+  onChangeCommonNotes,
+  onApplyCommonNotes,
   onChangeProfile,
   onChangeReviewer,
-  onChangeHint,
   onSubmit,
   onDragStateChange,
 }: {
@@ -328,27 +358,33 @@ export function NewBatchPanel({
   isAdmin: boolean;
   pickerDisabled: boolean;
   isDragging: boolean;
-  selected: File[];
+  drafts: DraftFile[];
   uploadBusy: boolean;
   batchesLoading: boolean;
   profiles: ModelProfile[];
   modelCfg: ModelConfigState | null;
   uploadProfileId: string;
   uploadReviewerValue: string;
-  userHint: string;
+  commonNotes: string;
   uploadError: string;
   onClose: () => void;
   onAddFiles: (files: File[]) => void;
   onRemoveFile: (index: number) => void;
   onClearFiles: () => void;
+  onToggleDraftExpanded: (index: number) => void;
+  onUpdateDraft: (index: number, patch: Partial<Pick<DraftFile, 'targetModel' | 'notes'>>) => void;
+  onAddDraftAttachments: (index: number, files: File[]) => void;
+  onUpdateDraftAttachmentNote: (index: number, attIndex: number, note: string) => void;
+  onRemoveDraftAttachment: (index: number, attIndex: number) => void;
+  onChangeCommonNotes: (notes: string) => void;
+  onApplyCommonNotes: (mode: 'all' | 'empty') => void;
   onChangeProfile: (id: string) => void;
   onChangeReviewer: (value: string) => void;
-  onChangeHint: (hint: string) => void;
   onSubmit: (event: React.FormEvent) => void;
   onDragStateChange: (dragging: boolean) => void;
 }) {
   if (!open || !canWrite) return null;
-  const oversizeCount = selected.filter((f) => f.size > MAX_FILE_BYTES).length;
+  const oversizeCount = drafts.filter((d) => d.file.size > MAX_FILE_BYTES).length;
   const enabledProfiles = profiles.filter((p) => p.enabled);
   const selectedModeling = enabledProfiles.find((p) => String(p.id) === uploadProfileId) || null;
   const effectiveModelingFamily = selectedModeling ? selectedModeling.model_family : modelCfg?.model_family;
@@ -418,10 +454,10 @@ export function NewBatchPanel({
           />
         </label>
 
-        {selected.length > 0 && (
+        {drafts.length > 0 && (
           <div className="file-queue" data-testid="selected-files">
             <div className="file-queue-head">
-              <span className="num">已选 {selected.length} 份图纸</span>
+              <span className="num">已选 {drafts.length} 份图纸（可展开逐份填写目标型号、描述和补充附件）</span>
               <button
                 type="button"
                 className="text-button"
@@ -432,32 +468,223 @@ export function NewBatchPanel({
                 清空
               </button>
             </div>
+            <div className="batch-notes-bar">
+              <input
+                type="text"
+                aria-label="统一描述"
+                data-testid="batch-common-notes"
+                value={commonNotes}
+                onChange={(e) => onChangeCommonNotes(e.target.value)}
+                placeholder="统一描述（可选）：点击右侧按钮批量填入各文件描述，不改目标型号"
+                maxLength={MAX_USER_NOTES_LEN}
+                disabled={uploadBusy}
+              />
+              <div className="batch-notes-actions">
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  data-testid="apply-notes-all"
+                  disabled={uploadBusy || !commonNotes.trim()}
+                  onClick={() => onApplyCommonNotes('all')}
+                >
+                  应用到全部
+                </button>
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  data-testid="apply-notes-empty"
+                  disabled={uploadBusy || !commonNotes.trim()}
+                  onClick={() => onApplyCommonNotes('empty')}
+                >
+                  仅应用到空白
+                </button>
+              </div>
+            </div>
             <ul className="file-queue-list">
-              {selected.map((file, idx) => {
+              {drafts.map((draft, idx) => {
+                const { file } = draft;
                 const oversize = file.size > MAX_FILE_BYTES;
                 const ext = (fileExt(file.name) || 'FILE').toUpperCase();
+                const hasModel = Boolean(draft.targetModel.trim());
+                const hasNotes = Boolean(draft.notes.trim());
+                const attCount = draft.attachments.length;
                 return (
                   <li
                     key={`${file.name}:${file.size}:${file.lastModified}`}
-                    className={`file-queue-item ${oversize ? 'is-oversize' : ''}`}
+                    className={`file-queue-item ${oversize ? 'is-oversize' : ''} ${draft.expanded ? 'is-expanded' : ''}`}
                     data-testid="selected-file-item"
                   >
-                    <span className="file-ext-badge">{ext}</span>
-                    <span className="file-queue-name" title={file.name}>
-                      {file.name}
-                    </span>
-                    <span className="file-queue-size">{formatFileSize(file.size)}</span>
-                    {oversize && <span className="file-queue-warn">超限</span>}
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      data-testid="remove-selected-file"
-                      aria-label={`移除 ${file.name}`}
-                      disabled={uploadBusy}
-                      onClick={() => onRemoveFile(idx)}
-                    >
-                      ×
-                    </button>
+                    <div className="file-queue-row">
+                      <span className="file-ext-badge">{ext}</span>
+                      <span className="file-queue-name" title={file.name}>
+                        {file.name}
+                      </span>
+                      <span className="file-queue-size">{formatFileSize(file.size)}</span>
+                      {oversize && <span className="file-queue-warn">超限</span>}
+                      {hasModel && <span className="draft-summary-pill is-model">型号 ✓</span>}
+                      {hasNotes && <span className="draft-summary-pill is-notes">描述 ✓</span>}
+                      {attCount > 0 && <span className="draft-summary-pill is-att">附件 {attCount}</span>}
+                      <button
+                        type="button"
+                        className="secondary btn-sm draft-expand-btn"
+                        data-testid={`draft-toggle-${idx}`}
+                        aria-expanded={draft.expanded}
+                        disabled={uploadBusy}
+                        onClick={() => onToggleDraftExpanded(idx)}
+                      >
+                        {draft.expanded ? '收起' : '展开'}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        data-testid="remove-selected-file"
+                        aria-label={`移除 ${file.name}`}
+                        disabled={uploadBusy}
+                        onClick={() => onRemoveFile(idx)}
+                      >
+                        ×
+                      </button>
+                    </div>
+
+                    {draft.expanded && (
+                      <div className="draft-editor" data-testid={`draft-editor-${idx}`}>
+                        <label className="draft-field">
+                          <span className="draft-field-label">目标型号（可选）</span>
+                          <input
+                            type="text"
+                            data-testid={`draft-target-model-${idx}`}
+                            value={draft.targetModel}
+                            onChange={(e) => onUpdateDraft(idx, { targetModel: e.target.value })}
+                            placeholder="例如：WLDBF0-1561G1208；或留空自动识别"
+                            maxLength={1000}
+                            disabled={uploadBusy}
+                          />
+                        </label>
+
+                        <label className="draft-field">
+                          <span className="draft-field-label-row">
+                            <span className="draft-field-label">描述（可选）</span>
+                            <span className="draft-char-count num">
+                              {draft.notes.length} / {MAX_USER_NOTES_LEN}
+                            </span>
+                          </span>
+                          <textarea
+                            rows={3}
+                            data-testid={`draft-notes-${idx}`}
+                            value={draft.notes}
+                            onChange={(e) => onUpdateDraft(idx, { notes: e.target.value })}
+                            placeholder="例如：法兰宽度以 12.5 为准；外被为黑色 PVC；只生成 4 针版……"
+                            maxLength={MAX_USER_NOTES_LEN}
+                            disabled={uploadBusy}
+                          />
+                        </label>
+
+                        <div className="draft-attachments">
+                          <div className="draft-field-label-row">
+                            <span className="draft-field-label">
+                              补充附件（{attCount}/{MAX_ATTACHMENTS} · PDF / PNG / JPG / WEBP，单个 ≤32 MiB）
+                            </span>
+                          </div>
+                          <label
+                            className={`draft-att-dropzone ${uploadBusy || attCount >= MAX_ATTACHMENTS ? 'is-disabled' : ''}`}
+                            onDragEnter={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (!uploadBusy && attCount < MAX_ATTACHMENTS) e.dataTransfer.dropEffect = 'copy';
+                            }}
+                            onDragLeave={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (!uploadBusy) {
+                                onAddDraftAttachments(idx, Array.from(e.dataTransfer.files || []));
+                              }
+                            }}
+                          >
+                            <span>
+                              {attCount >= MAX_ATTACHMENTS
+                                ? `已达上限 ${MAX_ATTACHMENTS} 个附件`
+                                : '拖拽补充资料到此，或点击选择附件（规格表、实物照、局部放大图等）'}
+                            </span>
+                            <input
+                              className="sr-only"
+                              type="file"
+                              data-testid={`draft-att-input-${idx}`}
+                              accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                              multiple
+                              disabled={uploadBusy}
+                              onChange={(e) => {
+                                onAddDraftAttachments(idx, Array.from(e.target.files || []));
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+
+                          {draft.attachmentError && (
+                            <p
+                              role="alert"
+                              className="draft-att-error"
+                              data-testid={`draft-att-error-${idx}`}
+                            >
+                              {draft.attachmentError}
+                            </p>
+                          )}
+
+                          {draft.attachments.length > 0 && (
+                            <ul className="draft-att-list">
+                              {draft.attachments.map((att, attIdx) => (
+                                <li
+                                  key={`${att.file.name}:${att.file.size}:${att.file.lastModified}:${attIdx}`}
+                                  className="draft-att-item"
+                                  data-testid={`draft-att-item-${idx}-${attIdx}`}
+                                >
+                                  {att.previewUrl ? (
+                                    <img className="att-thumb" src={att.previewUrl} alt={att.file.name} />
+                                  ) : (
+                                    <span className="att-pdf-badge">PDF</span>
+                                  )}
+                                  <div className="draft-att-meta">
+                                    <div className="draft-att-name-row">
+                                      <span className="draft-att-name" title={att.file.name}>
+                                        {att.file.name}
+                                      </span>
+                                      <span className="file-queue-size">{formatFileSize(att.file.size)}</span>
+                                    </div>
+                                    <input
+                                      type="text"
+                                      className="draft-att-note-input"
+                                      data-testid={`draft-att-note-${idx}-${attIdx}`}
+                                      value={att.note}
+                                      onChange={(e) => onUpdateDraftAttachmentNote(idx, attIdx, e.target.value)}
+                                      placeholder="说明（可选，≤200 字，如：订购编码表）"
+                                      maxLength={MAX_ATTACHMENT_NOTE_LEN}
+                                      disabled={uploadBusy}
+                                    />
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    data-testid={`draft-att-remove-${idx}-${attIdx}`}
+                                    aria-label={`删除附件 ${att.file.name}`}
+                                    disabled={uploadBusy}
+                                    onClick={() => onRemoveDraftAttachment(idx, attIdx)}
+                                  >
+                                    ×
+                                  </button>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </li>
                 );
               })}
@@ -512,15 +739,6 @@ export function NewBatchPanel({
               </label>
             </>
           )}
-          <label>
-            备注 / 指定型号提示（可选）
-            <input
-              value={userHint}
-              onChange={(e) => onChangeHint(e.target.value)}
-              placeholder="例如：多型号图请生成 4 针版；或留空自动识别"
-              maxLength={1000}
-            />
-          </label>
           <div className="new-batch-submit-wrap">
             {oversizeCount > 0 && (
               <span className="file-queue-warn num">{oversizeCount} 个文件超限将被跳过</span>
@@ -528,12 +746,12 @@ export function NewBatchPanel({
             <button
               type="submit"
               className="upload-submit"
-              disabled={uploadBusy || batchesLoading || !selected.length || Boolean(reviewerConflict)}
+              disabled={uploadBusy || batchesLoading || !drafts.length || Boolean(reviewerConflict)}
             >
               {uploadBusy
                 ? '正在上传并入队…'
-                : selected.length
-                  ? `上传 ${selected.length} 份并启动转化`
+                : drafts.length
+                  ? `上传 ${drafts.length} 份并启动转化`
                   : '上传并启动转化'}
             </button>
           </div>
@@ -1130,13 +1348,13 @@ export function Workbench({
   summary,
   sidebarActiveCount,
   hasVisibleFailures,
-  selected,
+  drafts,
   isDragging,
   uploadBusy,
   uploadError,
   uploadProfileId,
   uploadReviewerValue,
-  userHint,
+  commonNotes,
   profiles,
   modelCfg,
   progressNotice,
@@ -1162,9 +1380,15 @@ export function Workbench({
   onAddFiles,
   onRemoveFile,
   onClearFiles,
+  onToggleDraftExpanded,
+  onUpdateDraft,
+  onAddDraftAttachments,
+  onUpdateDraftAttachmentNote,
+  onRemoveDraftAttachment,
+  onChangeCommonNotes,
+  onApplyCommonNotes,
   onChangeProfile,
   onChangeReviewer,
-  onChangeHint,
   onSubmitUpload,
   onRetryTask,
   onRetryAllVisibleFailed,
@@ -1191,13 +1415,13 @@ export function Workbench({
   summary: { all: number; active: number; published: number; confirm: number; failed: number };
   sidebarActiveCount: number;
   hasVisibleFailures: boolean;
-  selected: File[];
+  drafts: DraftFile[];
   isDragging: boolean;
   uploadBusy: boolean;
   uploadError: string;
   uploadProfileId: string;
   uploadReviewerValue: string;
-  userHint: string;
+  commonNotes: string;
   profiles: ModelProfile[];
   modelCfg: ModelConfigState | null;
   progressNotice: string;
@@ -1223,9 +1447,15 @@ export function Workbench({
   onAddFiles: (files: File[]) => void;
   onRemoveFile: (idx: number) => void;
   onClearFiles: () => void;
+  onToggleDraftExpanded: (idx: number) => void;
+  onUpdateDraft: (idx: number, patch: Partial<Pick<DraftFile, 'targetModel' | 'notes'>>) => void;
+  onAddDraftAttachments: (idx: number, files: File[]) => void;
+  onUpdateDraftAttachmentNote: (idx: number, attIdx: number, note: string) => void;
+  onRemoveDraftAttachment: (idx: number, attIdx: number) => void;
+  onChangeCommonNotes: (notes: string) => void;
+  onApplyCommonNotes: (mode: 'all' | 'empty') => void;
   onChangeProfile: (id: string) => void;
   onChangeReviewer: (value: string) => void;
-  onChangeHint: (hint: string) => void;
   onSubmitUpload: (event: React.FormEvent) => void;
   onRetryTask: (taskId: number) => void;
   onRetryAllVisibleFailed: () => void;
@@ -1350,22 +1580,28 @@ export function Workbench({
           isAdmin={isAdmin}
           pickerDisabled={pickerDisabled}
           isDragging={isDragging}
-          selected={selected}
+          drafts={drafts}
           uploadBusy={uploadBusy}
           batchesLoading={batchesLoading}
           profiles={profiles}
           modelCfg={modelCfg}
           uploadProfileId={uploadProfileId}
           uploadReviewerValue={uploadReviewerValue}
-          userHint={userHint}
+          commonNotes={commonNotes}
           uploadError={uploadError}
           onClose={() => onSetNewBatchOpen(false)}
           onAddFiles={onAddFiles}
           onRemoveFile={onRemoveFile}
           onClearFiles={onClearFiles}
+          onToggleDraftExpanded={onToggleDraftExpanded}
+          onUpdateDraft={onUpdateDraft}
+          onAddDraftAttachments={onAddDraftAttachments}
+          onUpdateDraftAttachmentNote={onUpdateDraftAttachmentNote}
+          onRemoveDraftAttachment={onRemoveDraftAttachment}
+          onChangeCommonNotes={onChangeCommonNotes}
+          onApplyCommonNotes={onApplyCommonNotes}
           onChangeProfile={onChangeProfile}
           onChangeReviewer={onChangeReviewer}
-          onChangeHint={onChangeHint}
           onSubmit={onSubmitUpload}
           onDragStateChange={onSetDragging}
         />

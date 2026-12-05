@@ -1,4 +1,4 @@
-export type ReviewSourceKind = 'drawing' | 'rule' | 'user_confirmed' | 'inferred';
+export type ReviewSourceKind = 'drawing' | 'rule' | 'user_confirmed' | 'user_supplied' | 'inferred';
 
 export type ReviewSourceBadgeMeta = {
   kind: ReviewSourceKind;
@@ -18,6 +18,7 @@ export type IndependentVerifyItem = {
   measured?: number | null;
   status: string;
   source: string;
+  ref?: string | null;
   rule_version?: string | number | null;
   page: number;
   bbox?: number[] | null;
@@ -90,7 +91,15 @@ export function getSourceBadgeMeta(
   if (norm === 'user_confirmed') {
     return { kind: 'user_confirmed', label: '人工确认', cls: 'is-user_confirmed' };
   }
+  if (norm === 'user_supplied') {
+    return { kind: 'user_supplied', label: '用户资料', cls: 'is-user_supplied' };
+  }
   return { kind: 'inferred', label: '模型推断', cls: 'is-inferred' };
+}
+
+export function parseAttachmentRef(ref: string | null | undefined): number | null {
+  const m = /^attachment:([1-9]\d*)$/.exec(String(ref || '').trim());
+  return m ? Number(m[1]) : null;
 }
 
 function collectRefIds(ref: string | string[] | null | undefined): string[] {

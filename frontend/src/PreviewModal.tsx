@@ -6,6 +6,7 @@ import {
   formatNum,
   getSourceBadgeMeta,
   normalizeBbox,
+  parseAttachmentRef,
   resolveItemPartIds,
   VERIFY_STATUS_META,
   type IndependentVerification,
@@ -39,7 +40,7 @@ type VersionDrawingResponse = {
     key: string;
     label: string;
     short_label: string;
-    kind: 'page' | 'zoom';
+    kind: 'page' | 'zoom' | 'attachment';
     url: string;
   }[];
   reading_version?: number;
@@ -129,6 +130,7 @@ export function PreviewModal({
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [activeHighlight, setActiveHighlight] = useState<DrawingHighlight | null>(null);
   const [linkageResolution, setLinkageResolution] = useState<PartResolveResult | null>(null);
+  const [linkageNotice, setLinkageNotice] = useState('');
 
   const [viewerReady, setViewerReady] = useState(false);
   const [legacyViewer, setLegacyViewer] = useState(false);
@@ -201,6 +203,7 @@ export function PreviewModal({
     setSelectedItemId(null);
     setActiveHighlight(null);
     setLinkageResolution(null);
+    setLinkageNotice('');
     setViewerReady(false);
     setLegacyViewer(false);
     setViewerPartIds([]);
@@ -378,22 +381,43 @@ export function PreviewModal({
     (item: IndependentVerifyItem) => {
       setSelectedItemId(item.id);
       setCompareOpen(true);
-      const targetPageKey = `page-${item.page || 1}`;
-      if (allItems.some((img) => img.key === targetPageKey)) {
-        setActiveImageKey(targetPageKey);
-      }
-      const normBox = normalizeBbox(item.bbox);
-      if (normBox) {
-        const shortLabel = `${item.id} ${item.desc || ''}`.trim().slice(0, 44);
-        setActiveHighlight({
-          id: item.id,
-          page: item.page || 1,
-          bbox: normBox,
-          confidence: item.bbox_confidence || 'low_confidence_vision',
-          label: shortLabel,
-        });
-      } else {
+      if (String(item.source || '').trim().toLowerCase() === 'user_supplied') {
         setActiveHighlight(null);
+        const attNo = parseAttachmentRef(item.ref);
+        if (attNo !== null) {
+          const attKey = `att-${attNo}-p1`;
+          const target =
+            allItems.find((img) => img.key === attKey) ||
+            allItems.find((img) => img.key.startsWith(`att-${attNo}-`));
+          if (target) {
+            setPagesOnly(false);
+            setActiveImageKey(target.key);
+            setLinkageNotice(`已切换至附件 ${attNo}（无原图坐标框）`);
+          } else {
+            setLinkageNotice('该项来自用户描述，无原图位置');
+          }
+        } else {
+          setLinkageNotice('该项来自用户描述，无原图位置');
+        }
+      } else {
+        setLinkageNotice('');
+        const targetPageKey = `page-${item.page || 1}`;
+        if (allItems.some((img) => img.key === targetPageKey)) {
+          setActiveImageKey(targetPageKey);
+        }
+        const normBox = normalizeBbox(item.bbox);
+        if (normBox) {
+          const shortLabel = `${item.id} ${item.desc || ''}`.trim().slice(0, 44);
+          setActiveHighlight({
+            id: item.id,
+            page: item.page || 1,
+            bbox: normBox,
+            confidence: item.bbox_confidence || 'low_confidence_vision',
+            label: shortLabel,
+          });
+        } else {
+          setActiveHighlight(null);
+        }
       }
       const resolved = resolveItemPartIds(item, availablePartIds);
       setLinkageResolution(resolved);
@@ -441,6 +465,7 @@ export function PreviewModal({
     setSelectedItemId(null);
     setActiveHighlight(null);
     setLinkageResolution(null);
+    setLinkageNotice('');
     setLastHighlightResult(null);
     if (viewerReady) {
       postToViewer({ type: 'cad3d:reset' });
@@ -561,6 +586,11 @@ export function PreviewModal({
             <span className="preview-iv-disclaimer">{independentVerification.disclaimer}</span>
             {selectedItem && linkageResolution && (
               <div className="preview-linkage-status" data-testid="linkage-status-bar">
+                {linkageNotice && (
+                  <span className="preview-linkage-info" data-testid="preview-linkage-user-notice">
+                    {linkageNotice}
+                  </span>
+                )}
                 {linkageResolution.kind === 'none' ? (
                   <span className="preview-linkage-warn" data-testid="linkage-no-part-notice">
                     无可靠零件对应，未猜测高亮 3D 零件
@@ -575,7 +605,7 @@ export function PreviewModal({
                   </span>
                 ) : (
                   <span className="preview-linkage-ok">
-                    已联动 P{selectedItem.page} · 3D 高亮{' '}
+                    {linkageNotice ? '3D 高亮 ' : `已联动 P${selectedItem.page} · 3D 高亮 `}
                     <code className="mono">
                       {(lastHighlightResult?.matched?.length
                         ? lastHighlightResult.matched
@@ -637,7 +667,15 @@ export function PreviewModal({
                         <div className="preview-item-cell">
                           <code className="mono">{it.id}</code>
                           <span>{it.desc}</span>
-                          <span className="preview-page-tag mono">P{it.page || 1}</span>
+                          <span className="preview-page-tag mono">
+                            {srcMeta.kind === 'user_supplied'
+                              ? it.ref === 'notes'
+                                ? '用户描述'
+                                : it.ref?.startsWith('attachment:')
+                                  ? `附件${it.ref.slice('attachment:'.length)}`
+                                  : '用户资料'
+                              : `P${it.page || 1}`}
+                          </span>
                         </div>
                       </td>
                       <td>

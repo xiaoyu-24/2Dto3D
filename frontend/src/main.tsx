@@ -10,12 +10,16 @@ import { Versions, type Version } from './Versions';
 import {
   classifyJob,
   fileExt,
+  isImageFile,
+  MAX_ATTACHMENTS,
   MAX_FILE_BYTES,
   Workbench,
   type Batch,
   type BatchRef,
   type DeleteTarget,
   type DisplayTaskFile,
+  type DraftAttachment,
+  type DraftFile,
   type Progress,
   type StatusBucket,
   type Task,
@@ -302,13 +306,22 @@ function Workspace({
     () => typeof window !== 'undefined' && window.innerWidth < 1280,
   );
 
-  const [userHint, setUserHint] = useState('');
-  const [selected, setSelected] = useState<File[]>([]);
+  const [commonNotes, setCommonNotes] = useState('');
+  const [drafts, setDrafts] = useState<DraftFile[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadBusy, setUploadBusy] = useState(false);
   const [uploadNotice, setUploadNotice] = useState('');
   const [uploadError, setUploadError] = useState('');
   const [lastSubmittedBatchId, setLastSubmittedBatchId] = useState<number | null>(null);
+  const draftUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const urls = draftUrlsRef.current;
+    return () => {
+      for (const u of urls) URL.revokeObjectURL(u);
+      urls.clear();
+    };
+  }, []);
 
   const [progressNotice, setProgressNotice] = useState('');
   const [progressError, setProgressError] = useState('');
@@ -417,7 +430,18 @@ function Workspace({
     setFocusConfirmTaskId(null);
     setVersionCache({});
     fetchingVersionsRef.current.clear();
-    setSelected([]);
+    setDrafts((prev) => {
+      for (const d of prev) {
+        for (const att of d.attachments) {
+          if (att.previewUrl) {
+            URL.revokeObjectURL(att.previewUrl);
+            draftUrlsRef.current.delete(att.previewUrl);
+          }
+        }
+      }
+      return [];
+    });
+    setCommonNotes('');
     setUploadNotice('');
     setUploadError('');
     setLastSubmittedBatchId(null);
@@ -647,6 +671,15 @@ function Workspace({
     recentFiles.flatMap((f) => [f, ...f.products]).find((job) => job.task_id === detail?.id) || null;
   const detailState = detailProgress?.state || detail?.state;
 
+  function revokeAttachmentUrls(attachments: DraftAttachment[]) {
+    for (const att of attachments) {
+      if (att.previewUrl) {
+        URL.revokeObjectURL(att.previewUrl);
+        draftUrlsRef.current.delete(att.previewUrl);
+      }
+    }
+  }
+
   function addFiles(incoming: File[]) {
     if (!incoming.length) return;
     const accepted: File[] = [];
@@ -661,14 +694,20 @@ function Workspace({
       setUploadError('');
     }
     if (accepted.length) {
-      setSelected((prev) => {
-        const seen = new Set(prev.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+      setDrafts((prev) => {
+        const seen = new Set(prev.map((d) => `${d.file.name}:${d.file.size}:${d.file.lastModified}`));
         const next = [...prev];
         for (const f of accepted) {
           const key = `${f.name}:${f.size}:${f.lastModified}`;
           if (!seen.has(key)) {
             seen.add(key);
-            next.push(f);
+            next.push({
+              file: f,
+              targetModel: '',
+              notes: '',
+              attachments: [],
+              expanded: false,
+            });
           }
         }
         return next;
@@ -677,12 +716,106 @@ function Workspace({
   }
 
   function removeSelectedFile(index: number) {
-    setSelected((prev) => prev.filter((_, i) => i !== index));
+    setDrafts((prev) => {
+      const target = prev[index];
+      if (target) revokeAttachmentUrls(target.attachments);
+      return prev.filter((_, i) => i !== index);
+    });
+  }
+
+  function clearDrafts() {
+    setDrafts((prev) => {
+      for (const d of prev) revokeAttachmentUrls(d.attachments);
+      return [];
+    });
+  }
+
+  function toggleDraftExpanded(index: number) {
+    setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, expanded: !d.expanded } : d)));
+  }
+
+  function updateDraft(index: number, patch: Partial<Pick<DraftFile, 'targetModel' | 'notes'>>) {
+    setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch } : d)));
+  }
+
+  function addDraftAttachments(index: number, incoming: File[]) {
+    if (!incoming.length) return;
+    setDrafts((prev) =>
+      prev.map((draft, i) => {
+        if (i !== index) return draft;
+        const errors: string[] = [];
+        const nextAtts = [...draft.attachments];
+        for (const file of incoming) {
+          if (!isSupportedDrawing(file)) {
+            errors.push(`不支持的附件格式：${file.name}（仅支持 PDF / PNG / JPG / WEBP）`);
+            continue;
+          }
+          if (file.size > MAX_FILE_BYTES) {
+            errors.push(`附件超过 32 MiB 上限：${file.name}`);
+            continue;
+          }
+          if (nextAtts.length >= MAX_ATTACHMENTS) {
+            errors.push(`单份图纸最多上传 ${MAX_ATTACHMENTS} 个补充附件（已忽略多余文件）`);
+            break;
+          }
+          let previewUrl: string | undefined;
+          if (isImageFile(file)) {
+            previewUrl = URL.createObjectURL(file);
+            draftUrlsRef.current.add(previewUrl);
+          }
+          nextAtts.push({ file, note: '', previewUrl });
+        }
+        return {
+          ...draft,
+          attachments: nextAtts,
+          attachmentError: errors.join('；'),
+        };
+      }),
+    );
+  }
+
+  function updateDraftAttachmentNote(index: number, attIndex: number, note: string) {
+    setDrafts((prev) =>
+      prev.map((draft, i) =>
+        i === index
+          ? {
+              ...draft,
+              attachments: draft.attachments.map((att, ai) => (ai === attIndex ? { ...att, note } : att)),
+            }
+          : draft,
+      ),
+    );
+  }
+
+  function removeDraftAttachment(index: number, attIndex: number) {
+    setDrafts((prev) =>
+      prev.map((draft, i) => {
+        if (i !== index) return draft;
+        const target = draft.attachments[attIndex];
+        if (target) revokeAttachmentUrls([target]);
+        return {
+          ...draft,
+          attachments: draft.attachments.filter((_, ai) => ai !== attIndex),
+          attachmentError: '',
+        };
+      }),
+    );
+  }
+
+  function applyCommonNotes(mode: 'all' | 'empty') {
+    const value = commonNotes.trim();
+    if (!value) return;
+    setDrafts((prev) =>
+      prev.map((d) => {
+        if (mode === 'empty' && d.notes.trim()) return d;
+        return { ...d, notes: value };
+      }),
+    );
   }
 
   async function upload(event: React.FormEvent) {
     event.preventDefault();
-    if (!selected.length) return;
+    if (!drafts.length) return;
     setUploadBusy(true);
     setUploadError('');
     setUploadNotice('');
@@ -693,7 +826,8 @@ function Workspace({
       });
       const receipts: string[] = [];
       const failures: string[] = [];
-      for (const file of selected) {
+      for (const draft of drafts) {
+        const file = draft.file;
         try {
           if (file.size > MAX_FILE_BYTES) throw new Error('单份图纸不能超过 32 MiB');
           const key = await sha256Hex(await file.arrayBuffer());
@@ -701,7 +835,17 @@ function Workspace({
           data.append('client_file_key', key);
           data.append('file', file);
           data.append('workflow', 'dynamic');
-          if (userHint.trim()) data.append('user_hint', userHint.trim());
+          if (draft.targetModel.trim()) data.append('user_hint', draft.targetModel.trim());
+          if (draft.notes.trim()) data.append('user_notes', draft.notes.trim());
+          if (draft.attachments.length > 0) {
+            for (const att of draft.attachments) {
+              data.append('attachments', att.file);
+            }
+            data.append(
+              'attachment_notes',
+              JSON.stringify(draft.attachments.map((att) => att.note.trim())),
+            );
+          }
           if (uploadProfileId) data.append('profile_id', uploadProfileId);
           if (uploadReviewerValue === 'none') data.append('disable_reviewer', 'true');
           else if (uploadReviewerValue) data.append('reviewer_profile_id', uploadReviewerValue);
@@ -723,7 +867,7 @@ function Workspace({
         setUploadNotice(`已提交 ${receipts.length} 份图纸进入后台转化队列`);
       }
       if (failures.length) setUploadError(failures.join('\n'));
-      setSelected([]);
+      clearDrafts();
       await refreshBatchesAndDetails(receipts.length ? created.id : progressScope, includeEval);
     } catch (e) {
       report(e, 'upload');
@@ -1156,13 +1300,13 @@ function Workspace({
               summary={summary}
               sidebarActiveCount={sidebarActiveCount}
               hasVisibleFailures={hasVisibleFailures}
-              selected={selected}
+              drafts={drafts}
               isDragging={isDragging}
               uploadBusy={uploadBusy}
               uploadError={uploadError}
               uploadProfileId={uploadProfileId}
               uploadReviewerValue={uploadReviewerValue}
-              userHint={userHint}
+              commonNotes={commonNotes}
               profiles={isAdmin ? profiles : []}
               modelCfg={modelCfg}
               progressNotice={progressNotice}
@@ -1190,10 +1334,16 @@ function Workspace({
               }}
               onAddFiles={addFiles}
               onRemoveFile={removeSelectedFile}
-              onClearFiles={() => setSelected([])}
+              onClearFiles={clearDrafts}
+              onToggleDraftExpanded={toggleDraftExpanded}
+              onUpdateDraft={updateDraft}
+              onAddDraftAttachments={addDraftAttachments}
+              onUpdateDraftAttachmentNote={updateDraftAttachmentNote}
+              onRemoveDraftAttachment={removeDraftAttachment}
+              onChangeCommonNotes={setCommonNotes}
+              onApplyCommonNotes={applyCommonNotes}
               onChangeProfile={setUploadProfileId}
               onChangeReviewer={setUploadReviewerValue}
-              onChangeHint={setUserHint}
               onSubmitUpload={(e) => void upload(e)}
               onRetryTask={(id) => void retryTask(id)}
               onRetryAllVisibleFailed={() => void retryAllVisibleFailed()}

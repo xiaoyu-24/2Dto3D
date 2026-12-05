@@ -1,7 +1,7 @@
 import json
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -11,6 +11,14 @@ from app.m1_sample import checked_blob
 from app.m2_versions import VERSION_SELECT, metadata
 from app.model_config import detect_model_family, resolve_and_validate_reviewer_selection
 from app.queue import event
+from app.supplements import (
+    MAX_ATTACHMENT_BYTES,
+    SOURCE_KIND_MIME,
+    insert_attachments,
+    load_task_attachments,
+    normalize_user_notes,
+    serialize_attachment,
+)
 
 router = APIRouter(prefix="/api")
 User = Annotated[dict, Depends(current_user)]
@@ -25,6 +33,11 @@ class RerunRequest(BaseModel):
     reviewer_profile_id: int | None = Field(default=None, gt=0)
     clear_reviewer: bool = False
     user_hint: str | None = Field(default=None, max_length=1000)
+    user_notes: str | None = Field(default=None, max_length=4000)
+
+
+class UpdateNotesRequest(BaseModel):
+    user_notes: str | None = Field(default=None, max_length=4000)
 
 
 def _load_dynamic_task(conn, task_id: int, user_id: int, *, write: bool = False):
@@ -71,6 +84,7 @@ def dynamic_detail(task_id: int, user: User):
         reading_spec = json.loads(reading_raw) if reading_raw else None
         review_diff_raw = _read_blob(conn, row.get("review_diff_sha"))
         review_diff = json.loads(review_diff_raw) if review_diff_raw else None
+        attachments = [serialize_attachment(a) for a in load_task_attachments(conn, task_id)]
         ver = one(conn, VERSION_SELECT + " WHERE v.task_id=:task", task=task_id)
 
     modeling_name = row["model_name"] or row["mp_model_name"]
@@ -93,6 +107,8 @@ def dynamic_detail(task_id: int, user: User):
         "stage_state": row["stage_state"],
         "attempts": row["attempts"],
         "user_hint": row["user_hint"],
+        "user_notes": row.get("user_notes"),
+        "attachments": attachments,
         "part_number": row["part_number"],
         "title": row["title"],
         "profile_id": row["profile_id"],
@@ -187,13 +203,14 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User):
             disable_reviewer=data.clear_reviewer,
         )
         next_hint = row["user_hint"] if data.user_hint is None else (data.user_hint.strip() or None)
+        next_notes = row.get("user_notes") if data.user_notes is None else normalize_user_notes(data.user_notes)
         conn.execute(text("""UPDATE dynamic_run SET
             profile_id=:pid, provider_name=:pname,
             reviewer_profile_id=:rpid, reviewer_provider_name=:rpname,
             reviewer_model_protocol=:rproto, reviewer_model_name=:rmodel,
             reading_sha=NULL, reading_version=0, review_diff_sha=NULL,
             answer_text=NULL, answered_by=NULL, answered_at=NULL,
-            user_hint=:hint, pending_question=NULL, error_text=NULL
+            user_hint=:hint, user_notes=:notes, pending_question=NULL, error_text=NULL
             WHERE task_id=:task"""),
             {
                 "pid": profile_id,
@@ -203,6 +220,7 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User):
                 "rproto": reviewer_cfg.protocol if reviewer_cfg else None,
                 "rmodel": reviewer_cfg.model_name if reviewer_cfg else None,
                 "hint": next_hint,
+                "notes": next_notes,
                 "task": task_id,
             })
         conn.execute(text("""UPDATE task_stage SET state='ready', ready_at=UTC_TIMESTAMP(6),
@@ -234,3 +252,85 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User):
         ),
         "queued": True,
     }
+
+
+@router.get("/tasks/{task_id}/attachments")
+def list_task_attachments(task_id: int, user: User):
+    with engine.connect() as conn:
+        _load_dynamic_task(conn, task_id, user["id"], write=False)
+        return [serialize_attachment(a) for a in load_task_attachments(conn, task_id)]
+
+
+@router.post("/tasks/{task_id}/attachments")
+def add_task_attachment(
+    task_id: int,
+    user: User,
+    file: Annotated[UploadFile, File()],
+    note: Annotated[str | None, Form(max_length=200)] = None,
+):
+    """Add a supplementary attachment (takes effect on the next run)."""
+    body = file.file.read(MAX_ATTACHMENT_BYTES + 1)
+    filename = (file.filename or "attachment").replace("\\", "/").rsplit("/", 1)[-1]
+    with engine.begin() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"], write=True)
+        stage = one(conn, "SELECT * FROM task_stage WHERE id=:id FOR UPDATE", id=row["stage_id"])
+        if stage["state"] == "running":
+            raise HTTPException(409, "当前任务正在执行中，请等待本轮结束后再添加补充附件")
+        inserted = insert_attachments(conn, task_id, user["id"], [(filename, body, note)])
+    return {
+        **serialize_attachment(inserted[0]),
+        "effect_note": "补充附件已保存，将在下次运行生效",
+    }
+
+
+@router.delete("/tasks/{task_id}/attachments/{attachment_id}")
+def delete_task_attachment(task_id: int, attachment_id: int, user: User):
+    """Remove a supplementary attachment association (takes effect on the next run)."""
+    with engine.begin() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"], write=True)
+        stage = one(conn, "SELECT * FROM task_stage WHERE id=:id FOR UPDATE", id=row["stage_id"])
+        if stage["state"] == "running":
+            raise HTTPException(409, "当前任务正在执行中，请等待本轮结束后再删除补充附件")
+        res = conn.execute(
+            text("DELETE FROM dynamic_attachment WHERE id=:aid AND task_id=:tid"),
+            {"aid": attachment_id, "tid": task_id},
+        )
+        if res.rowcount == 0:
+            raise HTTPException(404, "补充附件不存在")
+    return {"deleted": True, "id": attachment_id, "effect_note": "补充附件已移除，将在下次运行生效"}
+
+
+@router.get("/tasks/{task_id}/attachments/{attachment_id}/content")
+def get_task_attachment_content(task_id: int, attachment_id: int, user: User):
+    with engine.connect() as conn:
+        _load_dynamic_task(conn, task_id, user["id"], write=False)
+        att = one(
+            conn,
+            "SELECT id, sha, filename, source_kind FROM dynamic_attachment WHERE id=:aid AND task_id=:tid",
+            aid=attachment_id,
+            tid=task_id,
+        )
+        if not att:
+            raise HTTPException(404, "补充附件不存在")
+        body = _read_blob(conn, att["sha"])
+        if body is None:
+            raise HTTPException(404, "补充附件内容缺失")
+        media_type = SOURCE_KIND_MIME.get(att["source_kind"], "application/octet-stream")
+        sha_hex = att["sha"].hex()
+    return Response(body, media_type=media_type, headers={"X-Content-SHA256": sha_hex})
+
+
+@router.put("/tasks/{task_id}/dynamic/notes")
+def update_dynamic_notes(task_id: int, data: UpdateNotesRequest, user: User):
+    """Update per-task user description notes (takes effect on the next run)."""
+    notes = normalize_user_notes(data.user_notes)
+    with engine.begin() as conn:
+        row = _load_dynamic_task(conn, task_id, user["id"], write=True)
+        stage = one(conn, "SELECT * FROM task_stage WHERE id=:id FOR UPDATE", id=row["stage_id"])
+        if stage["state"] == "running":
+            raise HTTPException(409, "当前任务正在执行中，请等待本轮结束后再修改补充描述")
+        conn.execute(
+            text("UPDATE dynamic_run SET user_notes=:notes WHERE task_id=:task"),
+            {"notes": notes, "task": task_id},
+        )
+    return {"task_id": task_id, "user_notes": notes, "effect_note": "补充描述已保存，将在下次运行生效"}

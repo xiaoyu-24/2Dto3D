@@ -16,7 +16,7 @@ from app.agent_runner import (
 )
 from app.db import engine, one
 from app.deepseek_client import DeepSeekClient
-from app.drawing_input import prepare_drawing
+from app.drawing_input import prepare_attachments, prepare_drawing
 from app.ingest import put_bytes
 from app.m1_sample import checked_blob, encode_json
 from app.model_config import resolve_reviewer_config, resolve_runtime_config
@@ -24,6 +24,7 @@ from app.model_family import check_cross_family
 from app.queue import event, live_stage
 from app.reading_review import run_reviewer_crosscheck
 from app.reading_spec import apply_user_confirmation_to_reading_spec, parse_confirmation_updates
+from app.supplements import load_task_attachments
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ def _reindex_steps(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
 def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executor=None) -> bool:
     with engine.connect() as conn:
         row = one(conn, """SELECT t.id AS task_id, s.filename, s.sha, b.project_id,
-            r.profile_id, r.reviewer_profile_id, r.source_kind, r.user_hint, r.answer_text,
+            r.profile_id, r.reviewer_profile_id, r.source_kind, r.user_hint, r.user_notes, r.answer_text,
             r.reading_sha, r.reading_version, r.review_diff_sha, f.body
             FROM product_task t
             JOIN source_file s ON s.id=t.source_id
@@ -161,6 +162,15 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                ORDER BY id DESC LIMIT 1""",
             sid=stage["id"],
         )
+        att_rows = load_task_attachments(conn, stage["task_id"])
+        att_bodies: dict[bytes, bytes] = {}
+        for att in att_rows:
+            asha = bytes(att["sha"])
+            if asha in att_bodies:
+                continue
+            blob = one(conn, "SELECT body FROM file_bytes WHERE sha=:sha", sha=asha)
+            if blob and blob["body"] is not None:
+                att_bodies[asha] = checked_blob(blob["body"], asha)
         source_bytes = checked_blob(row["body"], row["sha"])
 
     prev_question_text = ""
@@ -207,6 +217,12 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
     except Exception as error:
         return fail_dynamic_stage(stage, f"图纸预处理失败：{error}")
 
+    skipped_attachments: list[dict[str, Any]] = []
+    prepared_attachments = prepare_attachments(att_rows, att_bodies, skipped=skipped_attachments)
+    att_images: dict[str, bytes] = {}
+    for att in prepared_attachments:
+        att_images.update(att.page_images)
+
     manifest: dict[str, Any] = {
         "schema": "dynamic-drawing-v1",
         "filename": drawing.filename,
@@ -216,7 +232,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         "images": {},
     }
     if not _persist_progress(stage, steps=[], usage={"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
-                             manifest=manifest, images=drawing.page_images):
+                             manifest=manifest, images={**drawing.page_images, **att_images}):
         return False
 
     with engine.begin() as conn:
@@ -263,6 +279,16 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
     reading_version = int(row["reading_version"] or 0)
     review_diff_sha_bytes: bytes | None = row["review_diff_sha"]
     phase_steps: list[list[dict[str, Any]]] = []
+    if skipped_attachments:
+        phase_steps.append([
+            {
+                "index": idx,
+                "kind": "attachment_skipped",
+                "summary": f"跳过无法解析的附件 {s['index']}《{s['filename']}》：{s['reason']}",
+                "elapsed_ms": 0,
+            }
+            for idx, s in enumerate(skipped_attachments, 1)
+        ])
     phase_zooms: dict[str, bytes] = {}
     phase_usage: dict[str, dict[str, int]] = {
         "reading": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
@@ -338,6 +364,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 drawing=drawing,
                 client=client,
                 user_hint=row["user_hint"],
+                user_notes=row.get("user_notes"),
+                attachments=prepared_attachments,
                 confirmation_answer=answer_text_clean or None,
                 allow_confirmation=not confirmation_used,
                 max_steps=min(config.max_steps, 6),
@@ -442,6 +470,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 client=client,
                 cad_executor=executor,
                 user_hint=row["user_hint"],
+                user_notes=row.get("user_notes"),
+                attachments=prepared_attachments,
                 confirmation_answer=answer_text_clean or None,
                 allow_confirmation=not confirmation_used,
                 existing_zooms={k: v for k, v in phase_zooms.items() if k.startswith("zoom-")},
@@ -464,6 +494,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             client=client,
             cad_executor=executor,
             user_hint=row["user_hint"],
+            user_notes=row.get("user_notes"),
+            attachments=prepared_attachments,
             confirmation_answer=answer_text_clean or None,
             allow_confirmation=not confirmation_used,
             max_steps=config.max_steps,
@@ -536,6 +568,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         reading_spec=reading_spec,
         review_diff=review_diff,
         reviewer_model_name=reviewer_config.model_name if reviewer_config else None,
+        user_notes=row["user_notes"],
+        attachments=prepared_attachments,
     )
     report_sha_hex = hashlib.sha256(report_bytes).hexdigest()
 

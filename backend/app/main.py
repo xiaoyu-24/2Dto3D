@@ -19,6 +19,7 @@ from app.auth import (
 from app.db import engine, one, rows
 from app.dynamic_routes import router as dynamic_router
 from app.ingest import MAX_PDF_BYTES, accept_file, create_batch
+from app.supplements import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TASK
 from app.m1_routes import router as m1_router
 from app.m2_routes import router as m2_router
 from app.m2_versions import router as version_router
@@ -159,6 +160,9 @@ def upload(
     file: Annotated[UploadFile, File()],
     workflow: Annotated[Literal["m1", "m2", "dynamic"], Form()] = "m1",
     user_hint: Annotated[str | None, Form(max_length=1000)] = None,
+    user_notes: Annotated[str | None, Form(max_length=4000)] = None,
+    attachments: Annotated[list[UploadFile] | None, File()] = None,
+    attachment_notes: Annotated[str | None, Form(max_length=2000)] = None,
     profile_id: Annotated[int | None, Form(gt=0)] = None,
     reviewer_profile_id: Annotated[int | None, Form(gt=0)] = None,
     disable_reviewer: Annotated[bool, Form()] = False,
@@ -166,6 +170,30 @@ def upload(
     filename = (file.filename or "drawing.pdf").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255:
         raise HTTPException(422, "文件名长度须为 1–255 个字符")
+
+    parsed_att_notes: list[str | None] = []
+    if attachment_notes and attachment_notes.strip():
+        import json as _json
+
+        try:
+            raw_notes = _json.loads(attachment_notes)
+        except ValueError as exc:
+            raise HTTPException(422, "attachment_notes 必须为合法 JSON 数组") from exc
+        if not isinstance(raw_notes, list):
+            raise HTTPException(422, "attachment_notes 必须为 JSON 字符串数组")
+        parsed_att_notes = [None if x is None else str(x) for x in raw_notes]
+
+    att_files = list(attachments or [])
+    if len(att_files) > MAX_ATTACHMENTS_PER_TASK:
+        raise HTTPException(422, f"每个任务最多附加 {MAX_ATTACHMENTS_PER_TASK} 个补充附件")
+
+    att_items: list[tuple[str, bytes, str | None]] = []
+    for idx, att in enumerate(att_files):
+        att_name = (att.filename or f"attachment-{idx + 1}").replace("\\", "/").rsplit("/", 1)[-1]
+        att_body = att.file.read(MAX_ATTACHMENT_BYTES + 1)
+        att_note = parsed_att_notes[idx] if idx < len(parsed_att_notes) else None
+        att_items.append((att_name, att_body, att_note))
+
     return accept_file(
         batch_id,
         user["id"],
@@ -174,6 +202,8 @@ def upload(
         file.file.read(MAX_PDF_BYTES + 1),
         workflow,
         user_hint=user_hint,
+        user_notes=user_notes,
+        attachments=att_items,
         profile_id=profile_id,
         reviewer_profile_id=reviewer_profile_id,
         disable_reviewer=disable_reviewer,
