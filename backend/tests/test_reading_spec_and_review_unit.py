@@ -1011,5 +1011,45 @@ def test_parse_confirmation_updates_ignores_user_specified_pn():
     assert upd_mod["dimensions"]["D1"] == {}
 
 
+def test_variant_selection_normalized_and_preserved():
+    from app.reading_spec import apply_user_confirmation_to_reading_spec, normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+
+    # 1. Valid variant_selection: keep only 4 keys, cap candidates at 20, preserve across v1 -> v2
+    raw = _valid_raw_spec()
+    raw["variant_selection"] = {
+        "mode": "auto",
+        "selected": "B200528F0-23211A101",
+        "candidates": [f"CAND-{i:02d}" for i in range(25)] + ["  ", ""],
+        "basis": "主视图绘制双排 32 针",
+        "extra_junk": "should_be_dropped",
+    }
+    v1 = normalize_and_validate_reading_spec(raw, drawing)
+    vs = v1.get("variant_selection")
+    assert isinstance(vs, dict)
+    assert set(vs.keys()) == {"mode", "selected", "candidates", "basis"}
+    assert vs["mode"] == "auto"
+    assert vs["selected"] == "B200528F0-23211A101"
+    assert len(vs["candidates"]) == 20
+    assert vs["candidates"][0] == "CAND-00" and vs["candidates"][-1] == "CAND-19"
+    assert vs["basis"] == "主视图绘制双排 32 针"
+
+    v2 = apply_user_confirmation_to_reading_spec(v1, "确认按建模读数执行", {}, drawing=drawing)
+    assert v2.get("variant_selection") == vs
+
+    # 2. Invalid mode -> drop entire variant_selection
+    raw_bad = _valid_raw_spec()
+    raw_bad["variant_selection"] = {
+        "mode": "random_guess",
+        "selected": "X",
+        "candidates": ["X"],
+        "basis": "bad",
+    }
+    v_bad = normalize_and_validate_reading_spec(raw_bad, drawing)
+    assert "variant_selection" not in v_bad
+
+
+
 
 

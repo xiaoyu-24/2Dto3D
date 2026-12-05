@@ -58,7 +58,7 @@ SYSTEM_PROMPT = (
 3. **自动排障与自修复**：
    - 若 `build_and_verify_cad` 返回报错（语法、OCCT 布尔失败、开放壳体、实体数不符或尺寸校验偏差），请认真阅读错误信息，定位原因并修正脚本后再次调用 `build_and_verify_cad`。
 4. **何时挂起待确认**：
-   - 仅当图纸存在无法合理试建的**致命缺失尺寸**或**多型号冲突**（且用户未指定型号）时，才调用 `request_user_confirmation`。
+   - 仅当图纸存在无法合理试建的**致命缺失尺寸**时，才调用 `request_user_confirmation`。
    - 对非关键外观细节或标准倒角/键槽细节，可按工程常识试建并在 `NOTES` 中写明，直接完成转化交付。
 
 ## 3D 观看体验与工程建模规范（验收强门禁）
@@ -254,6 +254,15 @@ SUBMIT_READING_SPEC_TOOL = {
                 },
             },
             "technical_notes": {"type": "array", "items": {"type": "object"}},
+            "variant_selection": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["auto", "user_hint"]},
+                    "selected": {"type": "string"},
+                    "candidates": {"type": "array", "items": {"type": "string"}},
+                    "basis": {"type": "string"},
+                },
+            },
         },
         "required": ["parts", "dimensions"],
     },
@@ -266,6 +275,9 @@ READING_SYSTEM_PROMPT = (
     """你是一位严谨的机械图纸读图与尺寸结构化提取专家（仅负责精准读图，不编写 CAD 代码）。
 请根据提供的机械图纸整页图、PDF 矢量文字提取工具 `get_drawing_text` 与局部放大工具 `zoom_region`：
 1. 读取图号/料号、产品名称、单位，以及全部可见部件清单 `parts`：
+   - **通配/多规格系列图选型**：
+     - 用户补充提示指定了具体型号时，按该型号读取全部随型号变化的尺寸，`part_number.value` 填该型号，并可提交 `variant_selection`（`mode="user_hint"`）；
+     - 否则，若为系列/多规格图（料号含 `X`/`*` 通配或有规格表），**选主视图所绘规格；无法判断时选规格表首个完整具体型号**，`part_number.source="inferred"`，并提交 `variant_selection`（`mode="auto"`、`selected`、`candidates`、`basis`），不要因多规格挂起提问。
    - 每个 `part_id` 必须使用 `^[a-z][a-z0-9_]{1,47}$` 全小写蛇形标识（如 `plug_body`、`pins`、`conductors`）；
    - `role` 仅允许从 13 个规范角色选用：`outer_shell`、`metal_shell`、`insulator`、`pin`、`conductor`、`cable_jacket`、`cable_core`、`shield`、`seal`、`sleeve`、`fastener`、`plate`、`other`；
    - 原图直接示出的部件填 `source="drawing"`，未在原图直接画出、依常识推导的内部件填 `source="inferred"`。
@@ -280,7 +292,7 @@ READING_SYSTEM_PROMPT = (
    - 复杂倒角/圆角/配合/孔径局部特征请设为 `manual`；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
 3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因）。
-4. 准备好后立即调用 `submit_reading_spec` 提交结构化规格；仅当遇到致命缺失尺寸或多规格无法裁决时才调用 `request_user_confirmation`。"""
+4. 准备好后立即调用 `submit_reading_spec` 提交结构化规格；仅当遇到无法合理试建的**致命缺失尺寸**时才调用 `request_user_confirmation`。"""
 )
 
 

@@ -490,6 +490,27 @@ def test_prompt_part_id_vocabulary_shared_and_single_solid_extent_schema():
     assert "manual" in READING_SYSTEM_PROMPT
 
 
+def test_reading_prompt_auto_selects_variant_and_no_multi_spec_question():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+
+    assert "主视图所绘规格" in READING_SYSTEM_PROMPT
+    assert "规格表首个" in READING_SYSTEM_PROMPT
+    assert "多规格无法裁决" not in READING_SYSTEM_PROMPT
+    assert "variant_selection" in READING_SYSTEM_PROMPT
+    vs_schema = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"].get("variant_selection")
+    assert isinstance(vs_schema, dict)
+    assert set(vs_schema["properties"].keys()) == {"mode", "selected", "candidates", "basis"}
+    assert vs_schema["properties"]["mode"]["enum"] == ["auto", "user_hint"]
+
+
+def test_modeling_prompt_no_multi_model_confirmation_trigger():
+    from app.agent_runner import SYSTEM_PROMPT
+
+    assert "多型号冲突" not in SYSTEM_PROMPT
+    assert "致命缺失尺寸" in SYSTEM_PROMPT
+
+
+
 
 
 

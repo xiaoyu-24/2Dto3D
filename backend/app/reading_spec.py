@@ -303,6 +303,28 @@ def _run_consistency_checks(
     return checks, conflicts
 
 
+def _normalize_variant_selection(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    mode = str(raw.get("mode") or "").strip()
+    if mode not in ("auto", "user_hint"):
+        return None
+    selected = str(raw.get("selected") or "").strip()
+    raw_cands = raw.get("candidates")
+    candidates = (
+        [str(c).strip() for c in raw_cands if str(c or "").strip()][:20]
+        if isinstance(raw_cands, list)
+        else []
+    )
+    basis = str(raw.get("basis") or "").strip()
+    return {
+        "mode": mode,
+        "selected": selected,
+        "candidates": candidates,
+        "basis": basis,
+    }
+
+
 def normalize_and_validate_reading_spec(
     raw_spec: dict[str, Any],
     drawing: PreparedDrawing | None,
@@ -583,6 +605,9 @@ def normalize_and_validate_reading_spec(
     }
     if confirmation_answer:
         out["confirmation_answer"] = confirmation_answer
+    variant_selection = _normalize_variant_selection(raw_spec.get("variant_selection"))
+    if variant_selection is not None:
+        out["variant_selection"] = variant_selection
     return out
 
 
