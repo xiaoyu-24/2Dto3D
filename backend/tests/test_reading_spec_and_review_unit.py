@@ -545,7 +545,7 @@ def test_3c_v2_wildcard_part_number_templates_and_single_solid_extent_review():
         ("0119", "D119"),
         ("MAX232", "MA1232"),
         ("XXXXXXXX", "12345678"),
-        ("014-121-301", "014-XXXX-XXX"),
+        ("014-1234567-301", "014-XXXX-XXX"),
         ("014-XXXX-XXX", "014-****-***"),
         ("AB-12", "AB-XX"),
     ]
@@ -812,6 +812,286 @@ def test_reading_pipeline_mode_defaults_to_gate_with_env_fallback(monkeypatch):
     for mode in ("shadow", "legacy", "gate"):
         monkeypatch.setenv("READING_PIPELINE_MODE", mode)
         assert get_reading_pipeline_mode() == mode
+
+
+def test_pn_user_hint_marks_user_specified_not_conflict():
+    from app.reading_review import compare_reading_and_review
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"]["value"] = "WLU3F0-1811G1190"
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = {"include_part_number": True, "part_number": spec["part_number"], "items": []}
+
+    # Reviewer reads template or completely different value, or even omits value -> user_specified, not conflict
+    for rev_json, expected_rev in [
+        ({"part_number": {"status": "ok", "value": "WLU3F0-181XX190", "page": 1}, "items": []}, "WLU3F0-181XX190"),
+        ({"part_number": {"status": "ok", "value": "OTHER-PN-999", "page": 1}, "items": []}, "OTHER-PN-999"),
+        ({"part_number": {"status": "uncertain", "value": None, "page": 1}, "items": []}, "无"),
+    ]:
+        diff = compare_reading_and_review(
+            spec,
+            key_items,
+            rev_json,
+            reviewer_model="deepseek-flash",
+            reviewer_family="deepseek",
+            user_hint=" wlu3f0-1811g1190 ",
+        )
+        assert diff["part_number_diff"]["status"] == "user_specified"
+        assert "用户指定型号" in diff["part_number_diff"]["note"]
+        assert expected_rev in diff["part_number_diff"]["note"]
+        assert all(c["id"] != "part_number" for c in diff["conflicts"])
+        assert diff["status"] == "consistent"
+
+
+def test_pn_template_variable_length_match():
+    from app.reading_review import compare_reading_and_review
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"]["value"] = "WLU3F0-1811G1190"
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = {"include_part_number": True, "part_number": spec["part_number"], "items": []}
+
+    for template_pn in ("WLU3F0-181XX190", "WLU3F0-181XXX190"):
+        diff = compare_reading_and_review(
+            spec,
+            key_items,
+            {"part_number": {"status": "ok", "value": template_pn, "page": 1}, "items": []},
+            reviewer_model="deepseek-flash",
+            reviewer_family="deepseek",
+        )
+        assert diff["part_number_diff"]["status"] == "consistent", (template_pn, diff)
+        assert "通配模板" in diff["part_number_diff"]["note"]
+        assert diff["status"] == "consistent"
+
+
+def test_pn_real_mismatch_still_disputed():
+    from app.reading_review import compare_reading_and_review
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"]["value"] = "WLU3F0-1811G1190"
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = {"include_part_number": True, "part_number": spec["part_number"], "items": []}
+
+    # No hint -> disputed
+    diff_no_hint = compare_reading_and_review(
+        spec,
+        key_items,
+        {"part_number": {"status": "ok", "value": "WLU3F0-2811G1190", "page": 1}, "items": []},
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_no_hint["part_number_diff"]["status"] == "disputed"
+    assert diff_no_hint["status"] == "disputed"
+    assert any(c["id"] == "part_number" for c in diff_no_hint["conflicts"])
+
+    # Hint different from modeling part_number -> original logic applies (still disputed)
+    diff_other_hint = compare_reading_and_review(
+        spec,
+        key_items,
+        {"part_number": {"status": "ok", "value": "WLU3F0-2811G1190", "page": 1}, "items": []},
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+        user_hint="WLU3F0-999999999",
+    )
+    assert diff_other_hint["part_number_diff"]["status"] == "disputed"
+    assert diff_other_hint["status"] == "disputed"
+
+
+def test_pn_template_guards_kept():
+    from app.reading_review import _matches_pn_template
+
+    # Wildcard run exceeded n+2: XX (n=2) allows at most 4 chars, 5 chars must fail
+    assert _matches_pn_template("WLU3F0-18112345190", "WLU3F0-181XX190") is None
+    assert _matches_pn_template("014-1234567-301", "014-XXXX-XXX") is None
+    # Too few literal chars (<4)
+    assert _matches_pn_template("AB-123", "AB-XX") is None
+    assert _matches_pn_template("12345678", "XXXXXXXX") is None
+    # Concrete itself contains wildcard
+    assert _matches_pn_template("014-XXXX-XXX", "014-****-***") is None
+    assert _matches_pn_template("WLU3F0-181*190", "WLU3F0-181XX190") is None
+
+
+def test_blind_payload_never_contains_user_hint():
+    from app.deepseek_client import ModelTurn, RuntimeModelConfig
+    from app.reading_review import run_reviewer_crosscheck
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"]["value"] = "WLU3F0-1811G1190"
+    raw["dimensions"] = [raw["dimensions"][0]]
+    raw["dimensions"][0].pop("segment_ids", None)
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+
+    captured_payload_texts = []
+
+    class _SpyReviewer:
+        def create_turn(self, **kwargs):
+            for m in kwargs.get("messages") or []:
+                c = m.get("content")
+                if isinstance(c, str):
+                    captured_payload_texts.append(c)
+                elif isinstance(c, list):
+                    for blk in c:
+                        if isinstance(blk, dict) and blk.get("type") == "text":
+                            captured_payload_texts.append(str(blk.get("text") or ""))
+            txt = json.dumps(
+                {
+                    "part_number": {"status": "ok", "value": "WLU3F0-181XX190", "page": 1},
+                    "items": [{"id": "D1", "status": "ok", "value": 848.0, "present": None, "page": 1}],
+                }
+            )
+            return ModelTurn(
+                text=txt,
+                thinking="",
+                tool_calls=[],
+                stop_reason="end_turn",
+                actual_model="deepseek-flash",
+                request_id="spy-1",
+                response_id="spy-1",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": txt},
+            )
+
+    rev_cfg = RuntimeModelConfig(
+        protocol="anthropic",
+        base_url="https://api.deepseek.com/anthropic",
+        model_name="deepseek-flash",
+        api_key="sk-test",
+        provider_type="deepseek",
+        provider_name="DS",
+    )
+    hint = "WLU3F0-1811G1190"
+    out = run_reviewer_crosscheck(
+        rev_cfg,
+        drawing,
+        spec,
+        client_factory=lambda c: _SpyReviewer(),
+        user_hint=hint,
+    )
+    full_user_text = "\n".join(captured_payload_texts)
+    assert hint not in full_user_text
+    assert out["review_diff"]["part_number_diff"]["status"] == "user_specified"
+    assert out["review_diff"]["status"] == "consistent"
+
+
+def test_parse_confirmation_updates_ignores_user_specified_pn():
+    from app.reading_spec import normalize_and_validate_reading_spec, parse_confirmation_updates
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"]["value"] = "WLU3F0-1811G1190"
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    rev_diff = {
+        "schema": "review-diff-v1",
+        "status": "disputed",
+        "part_number_diff": {
+            "modeling_value": "WLU3F0-1811G1190",
+            "reviewer_value": "WLU3F0-181XX190",
+            "status": "user_specified",
+        },
+        "item_diffs": [
+            {"id": "D1", "status": "disputed", "modeling_value": 848.0, "reviewer_value": 850.0},
+        ],
+    }
+
+    upd_rev = parse_confirmation_updates("按评审读数修正", spec, review_diff=rev_diff)
+    assert "part_number" not in upd_rev
+    assert upd_rev["dimensions"]["D1"]["value"] == 850.0
+
+    upd_mod = parse_confirmation_updates("确认按建模读数执行", spec, review_diff=rev_diff)
+    assert "part_number" not in upd_mod
+    assert upd_mod["dimensions"]["D1"] == {}
+
+
+def test_variant_selection_normalized_and_preserved():
+    from app.reading_spec import apply_user_confirmation_to_reading_spec, normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+
+    # 1. Valid variant_selection: keep only 4 keys, cap candidates at 20, preserve across v1 -> v2
+    raw = _valid_raw_spec()
+    raw["variant_selection"] = {
+        "mode": "auto",
+        "selected": "B200528F0-23211A101",
+        "candidates": [f"CAND-{i:02d}" for i in range(25)] + ["  ", ""],
+        "basis": "主视图绘制双排 32 针",
+        "extra_junk": "should_be_dropped",
+    }
+    v1 = normalize_and_validate_reading_spec(raw, drawing)
+    vs = v1.get("variant_selection")
+    assert isinstance(vs, dict)
+    assert set(vs.keys()) == {"mode", "selected", "candidates", "basis"}
+    assert vs["mode"] == "auto"
+    assert vs["selected"] == "B200528F0-23211A101"
+    assert len(vs["candidates"]) == 20
+    assert vs["candidates"][0] == "CAND-00" and vs["candidates"][-1] == "CAND-19"
+    assert vs["basis"] == "主视图绘制双排 32 针"
+
+    v2 = apply_user_confirmation_to_reading_spec(v1, "确认按建模读数执行", {}, drawing=drawing)
+    assert v2.get("variant_selection") == vs
+
+    # 2. Invalid mode -> drop entire variant_selection
+    raw_bad = _valid_raw_spec()
+    raw_bad["variant_selection"] = {
+        "mode": "random_guess",
+        "selected": "X",
+        "candidates": ["X"],
+        "basis": "bad",
+    }
+    v_bad = normalize_and_validate_reading_spec(raw_bad, drawing)
+    assert "variant_selection" not in v_bad
+
+
+def test_confirmation_history_appended_on_v2():
+    from app.reading_spec import (
+        apply_user_confirmation_to_reading_spec,
+        format_reading_spec_for_modeling,
+        normalize_and_validate_reading_spec,
+    )
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    v1 = normalize_and_validate_reading_spec(
+        raw,
+        drawing,
+        confirmation_history=[{"round": 1, "question": "缺总高尺寸，请确认？", "answer": "总高 18.6mm"}],
+    )
+    assert v1["confirmation_history"] == [
+        {"round": 1, "question": "缺总高尺寸，请确认？", "answer": "总高 18.6mm"}
+    ]
+
+    v2 = apply_user_confirmation_to_reading_spec(
+        v1,
+        "D2=48.0",
+        {"dimensions": {"D2": {"value": 48.0}}},
+        drawing=drawing,
+        question="D2 存在分歧，请确认？",
+    )
+    assert v2["confirmation_history"] == [
+        {"round": 1, "question": "缺总高尺寸，请确认？", "answer": "总高 18.6mm"},
+        {"round": 2, "question": "D2 存在分歧，请确认？", "answer": "D2=48.0"},
+    ]
+
+    formatted = format_reading_spec_for_modeling(v2)
+    assert "- 人工确认 #1：问 缺总高尺寸，请确认？ / 答 总高 18.6mm" in formatted
+    assert "- 人工确认 #2：问 D2 存在分歧，请确认？ / 答 D2=48.0" in formatted
+    assert "人工确认裁决" not in formatted
+
+    # Backward compatibility: legacy spec with only confirmation_answer still formats cleanly
+    legacy_spec = normalize_and_validate_reading_spec(_valid_raw_spec(), drawing, confirmation_answer="旧格式答复")
+    assert "confirmation_history" not in legacy_spec
+    assert "旧格式答复" in format_reading_spec_for_modeling(legacy_spec)
+
+
+
 
 
 

@@ -241,8 +241,8 @@ _PN_WILDCARD_TOKEN_RE = re.compile(r"\*+|X{2,}|(?<=[0-9\-])X(?=[0-9\-])")
 
 
 def _matches_pn_template(concrete: str, template: str) -> str | None:
-    """Return `template` if `concrete` matches a bounded single-spec wildcard series template."""
-    if not concrete or not template or len(concrete) != len(template):
+    """Return `template` if `concrete` matches a bounded wildcard series template."""
+    if not concrete or not template:
         return None
     if "*" in concrete or re.search(r"X{2,}", concrete):
         return None
@@ -257,7 +257,8 @@ def _matches_pn_template(concrete: str, template: str) -> str | None:
         if lit:
             literal_chars.extend(lit)
             regex_parts.append(re.escape(lit))
-        regex_parts.append(f"[A-Z0-9]{{{m.end() - m.start()}}}")
+        run_len = m.end() - m.start()
+        regex_parts.append(f"[A-Z0-9]{{1,{run_len + 2}}}")
         pos = m.end()
     tail = template[pos:]
     if tail:
@@ -342,6 +343,7 @@ def compare_reading_and_review(
     reviewer_family: str,
     crop_keys: dict[str, str] | None = None,
     reviewer_error: str | None = None,
+    user_hint: str | None = None,
 ) -> dict[str, Any]:
     """Compare frozen modeling ReadingSpec against blind reviewer response (no voting)."""
     ckeys = crop_keys or {}
@@ -357,24 +359,30 @@ def compare_reading_and_review(
         r_status = str(r_pn.get("status") or "").strip().lower()
         r_val = str(r_pn.get("value") or "").strip() or None
         r_note = str(reviewer_error or r_pn.get("note") or "").strip()
-        if reviewer_error or review_json is None or r_status != "ok" or not r_val:
-            pn_status = "disputed"
-        elif _norm_pn(r_val) == _norm_pn(pn_expected):
-            pn_status = "consistent"
+        norm_hint = _norm_pn(user_hint)
+        norm_expected = _norm_pn(pn_expected)
+        if norm_hint and norm_expected and norm_hint == norm_expected:
+            pn_status = "user_specified"
+            pn_note = f"用户指定型号；评审读数 {r_val or '无'}"
         else:
-            matched_tpl = _is_template_part_number_match(pn_expected, r_val)
-            if matched_tpl:
-                pn_status = "consistent"
-                tpl_note = f"具体型号匹配图面通配模板 {matched_tpl}"
-                r_note = f"{r_note}；{tpl_note}" if r_note else tpl_note
-            else:
+            if reviewer_error or review_json is None or r_status != "ok" or not r_val:
                 pn_status = "disputed"
-        if reviewer_error:
-            pn_note = r_note or "评审响应解析失败"
-        elif not has_r_pn:
-            pn_note = r_note or "评审未返回该检查项"
-        else:
-            pn_note = r_note
+            elif _norm_pn(r_val) == norm_expected:
+                pn_status = "consistent"
+            else:
+                matched_tpl = _is_template_part_number_match(pn_expected, r_val)
+                if matched_tpl:
+                    pn_status = "consistent"
+                    tpl_note = f"具体型号匹配图面通配模板 {matched_tpl}"
+                    r_note = f"{r_note}；{tpl_note}" if r_note else tpl_note
+                else:
+                    pn_status = "disputed"
+            if reviewer_error:
+                pn_note = r_note or "评审响应解析失败"
+            elif not has_r_pn:
+                pn_note = r_note or "评审未返回该检查项"
+            else:
+                pn_note = r_note
         pn_diff = {
             "modeling_value": pn_expected,
             "reviewer_value": r_val,
@@ -499,6 +507,7 @@ def run_reviewer_crosscheck(
     *,
     client_factory=DeepSeekClient,
     max_items: int = 8,
+    user_hint: str | None = None,
 ) -> dict[str, Any]:
     """Invoke cross-family reviewer in single-turn JSON mode (with 1 JSON/missing-item retry)."""
     rev_family = detect_model_family(
@@ -602,6 +611,7 @@ def run_reviewer_crosscheck(
         reviewer_family=rev_family,
         crop_keys=payload["crop_keys"],
         reviewer_error=err_msg if parsed is None else None,
+        user_hint=user_hint,
     )
     return {
         "review_diff": review_diff,
