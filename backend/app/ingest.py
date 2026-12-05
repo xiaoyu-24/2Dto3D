@@ -8,6 +8,13 @@ from app.auth import require_member_access, require_owner_if_own, require_worksp
 from app.db import engine, one
 from app.drawing_input import detect_source_kind
 from app.model_config import resolve_and_validate_reviewer_selection
+from app.supplements import (
+    MAX_ATTACHMENTS_PER_TASK,
+    insert_attachments,
+    normalize_attachment_note,
+    normalize_user_notes,
+    validate_attachment,
+)
 
 MAX_PDF_BYTES = 32 * 1024 * 1024
 
@@ -59,12 +66,24 @@ def accept_file(
     body: bytes,
     workflow="m1",
     user_hint: str | None = None,
+    user_notes: str | None = None,
+    attachments: list[tuple[str, bytes, str | None]] | None = None,
     profile_id: int | None = None,
     reviewer_profile_id: int | None = None,
     disable_reviewer: bool = False,
 ):
     if len(body) > MAX_PDF_BYTES:
         raise HTTPException(413, "上传文件不能超过 32 MiB")
+    notes = normalize_user_notes(user_notes)
+    att_list = list(attachments or [])
+    if workflow != "dynamic" and (notes or att_list):
+        raise HTTPException(422, "仅动态转化工作流支持补充描述和附件")
+    if len(att_list) > MAX_ATTACHMENTS_PER_TASK:
+        raise HTTPException(422, f"每个任务最多附加 {MAX_ATTACHMENTS_PER_TASK} 个补充附件")
+    for att_name, att_body, att_note in att_list:
+        validate_attachment(att_body, att_name)
+        normalize_attachment_note(att_note)
+
     if workflow == "dynamic":
         try:
             source_kind = detect_source_kind(body)
@@ -78,6 +97,8 @@ def accept_file(
     hint = (user_hint or "").strip()[:1000] or None
     sha = hashlib.sha256(body).digest()
     initial_stage = "dynamic_convert" if workflow == "dynamic" else "pdf_extract"
+    supplements_ignored = False
+    attachment_count = 0
     with engine.begin() as conn:
         batch = one(conn, "SELECT project_id, user_id FROM upload_batch WHERE id=:id", id=batch_id)
         if not batch:
@@ -117,6 +138,8 @@ def accept_file(
             if source["sha"] != sha:
                 raise HTTPException(409, "文件键已用于另一份内容，请为新文件使用新的文件键")
             source_id = source["id"]
+            if notes or att_list:
+                supplements_ignored = True
         else:
             put_bytes(conn, body)
             selection = {"workflow": workflow} if workflow in ("m2", "dynamic") else {}
@@ -149,10 +172,10 @@ def accept_file(
                         """INSERT INTO dynamic_run
                            (task_id,project_id,profile_id,provider_name,
                             reviewer_profile_id,reviewer_provider_name,reviewer_model_protocol,reviewer_model_name,
-                            source_kind,user_hint,steps_json)
+                            source_kind,user_hint,user_notes,steps_json)
                            VALUES (:task,:project,:profile_id,:provider_name,
                                    :r_profile_id,:r_provider_name,:r_protocol,:r_model_name,
-                                   :kind,:hint,'[]')"""
+                                   :kind,:hint,:notes,'[]')"""
                     ),
                     {
                         "task": task_id,
@@ -165,8 +188,12 @@ def accept_file(
                         "r_model_name": reviewer_cfg.model_name if reviewer_cfg else None,
                         "kind": source_kind,
                         "hint": hint,
+                        "notes": notes,
                     },
                 )
+                if att_list:
+                    inserted = insert_attachments(conn, int(task_id), user_id, att_list)
+                    attachment_count = len(inserted)
             gen = "dynamic-v1" if workflow == "dynamic" else "pypdf-v1"
             idem = hashlib.sha256(f"{task_id}:{initial_stage}:{sha.hex()}:{gen}".encode()).digest()
             stage_id = conn.execute(
@@ -191,8 +218,15 @@ def accept_file(
                WHERE t.source_id=:source AND t.scope_key='file'""",
             source=source_id,
         )
+        if reused:
+            att_cnt_row = one(
+                conn,
+                "SELECT COUNT(*) AS cnt FROM dynamic_attachment WHERE task_id=:tid",
+                tid=task["task_id"],
+            )
+            attachment_count = int(att_cnt_row["cnt"] or 0) if att_cnt_row else 0
     # Leaving engine.begin() has committed; a failed commit never creates a receipt.
-    return {
+    receipt = {
         "status": "accepted",
         "message": "已接收",
         "batch_id": batch_id,
@@ -200,4 +234,8 @@ def accept_file(
         **dict(task),
         "sha256": sha.hex(),
         "reused": reused,
+        "attachment_count": attachment_count,
     }
+    if supplements_ignored:
+        receipt["supplements_ignored"] = True
+    return receipt

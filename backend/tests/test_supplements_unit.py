@@ -54,3 +54,14 @@ def test_validate_attachment_types_and_size_limits():
     with pytest.raises(HTTPException) as exc_big:
         validate_attachment(oversized, "huge.pdf")
     assert exc_big.value.status_code == 413
+
+
+def test_nginx_body_limit_fits_drawing_plus_attachments():
+    import re
+
+    nginx_conf = (Path(__file__).resolve().parents[2] / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+    m = re.search(r"client_max_body_size\s+(\d+)\s*([mMgG])\s*;", nginx_conf)
+    assert m is not None, "client_max_body_size missing from frontend/nginx.conf"
+    size_mb = int(m.group(1)) * (1024 if m.group(2).lower() == "g" else 1)
+    assert size_mb >= 200, f"client_max_body_size={size_mb}m < 200m"
+
