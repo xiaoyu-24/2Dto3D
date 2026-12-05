@@ -154,7 +154,30 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         )
         prev_reading_spec = _read_optional_json_blob(conn, row["reading_sha"])
         prev_review_diff = _read_optional_json_blob(conn, row["review_diff_sha"])
+        prev_confirm_event = one(
+            conn,
+            """SELECT detail FROM stage_event
+               WHERE stage_id=:sid AND kind='needs_confirmation'
+               ORDER BY id DESC LIMIT 1""",
+            sid=stage["id"],
+        )
         source_bytes = checked_blob(row["body"], row["sha"])
+
+    prev_question_text = ""
+    if prev_confirm_event and prev_confirm_event.get("detail") is not None:
+        raw_det = prev_confirm_event["detail"]
+        if isinstance(raw_det, dict):
+            prev_question_text = str(raw_det.get("question") or "").strip()
+        else:
+            try:
+                parsed_det = json.loads(raw_det)
+                if isinstance(parsed_det, dict):
+                    prev_question_text = str(parsed_det.get("question") or "").strip()
+            except (TypeError, ValueError):
+                prev_question_text = ""
+
+    answer_text_clean = str(row["answer_text"] or "").strip()
+    confirmation_used = bool(answer_text_clean)
 
     if not config:
         return fail_dynamic_stage(
@@ -287,13 +310,14 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
     fallback_to_legacy = pipeline_mode == "legacy"
 
     if not fallback_to_legacy:
-        if prev_reading_spec is not None and row["answer_text"]:
-            updates = parse_confirmation_updates(row["answer_text"], prev_reading_spec, review_diff=prev_review_diff)
+        if prev_reading_spec is not None and confirmation_used:
+            updates = parse_confirmation_updates(answer_text_clean, prev_reading_spec, review_diff=prev_review_diff)
             reading_spec = apply_user_confirmation_to_reading_spec(
                 prev_reading_spec,
-                row["answer_text"],
+                answer_text_clean,
                 updates,
                 drawing=drawing,
+                question=prev_question_text,
             )
             reading_version = int(reading_spec["version"])
             review_diff = prev_review_diff
@@ -314,7 +338,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 drawing=drawing,
                 client=client,
                 user_hint=row["user_hint"],
-                confirmation_answer=row["answer_text"],
+                confirmation_answer=answer_text_clean or None,
+                allow_confirmation=not confirmation_used,
                 max_steps=min(config.max_steps, 6),
                 on_step=on_step_for("reading"),
             )
@@ -340,6 +365,13 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 fallback_to_legacy = True
             else:
                 reading_spec = read_res["reading_spec"]
+                if confirmation_used:
+                    reading_spec = {
+                        **reading_spec,
+                        "confirmation_history": [
+                            {"round": 1, "question": prev_question_text, "answer": answer_text_clean}
+                        ],
+                    }
                 reading_version = int(reading_spec["version"])
                 phase_steps.append(read_res.get("steps") or [])
                 if reviewer_config is not None:
@@ -372,26 +404,36 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                     if all_conflicts or rev_bad:
                         if not all_conflicts:
                             all_conflicts = [{"id": "review", "desc": "评审模型返回异常", "detail": review_diff.get("status")}]
-                        first_crop = next((c.get("crop_image_key") for c in all_conflicts if c.get("crop_image_key")), None)
-                        if not first_crop or first_crop not in manifest["images"]:
-                            first_crop = next(iter(manifest["images"].keys()), "page-1")
-                        first_page = int((all_conflicts[0].get("page") if all_conflicts else 1) or 1)
-                        outcome = {
-                            "status": "needs_confirmation",
-                            "pending_question": {
-                                "kind": "reading_review_conflict",
-                                "question": f"读图自洽或评审交叉复核发现 {len(all_conflicts)} 项分歧，请核对图纸后输入确认值（例如 D1=848 或「确认按原图执行」）：",
-                                "page": first_page,
-                                "image_key": first_crop,
-                                "choices": ["确认按建模读数执行", "按评审读数修正"],
-                                "conflicts": all_conflicts,
-                            },
-                            "steps": _reindex_steps(phase_steps),
-                            "zooms": phase_zooms,
-                            "usage": combined_usage(),
-                            "actual_model": read_res.get("actual_model") or config.model_name,
-                            "job_code": None,
-                        }
+                        if confirmation_used:
+                            phase_steps.append([
+                                {
+                                    "index": 1,
+                                    "kind": "review_conflicts_unconfirmed",
+                                    "summary": f"本任务已用完人工确认次数：{len(all_conflicts)} 项分歧未经人工确认，按建模读数执行",
+                                    "elapsed_ms": 0,
+                                }
+                            ])
+                        else:
+                            first_crop = next((c.get("crop_image_key") for c in all_conflicts if c.get("crop_image_key")), None)
+                            if not first_crop or first_crop not in manifest["images"]:
+                                first_crop = next(iter(manifest["images"].keys()), "page-1")
+                            first_page = int((all_conflicts[0].get("page") if all_conflicts else 1) or 1)
+                            outcome = {
+                                "status": "needs_confirmation",
+                                "pending_question": {
+                                    "kind": "reading_review_conflict",
+                                    "question": f"读图自洽或评审交叉复核发现 {len(all_conflicts)} 项分歧，请核对图纸后输入确认值（例如 D1=848 或「确认按原图执行」）：",
+                                    "page": first_page,
+                                    "image_key": first_crop,
+                                    "choices": ["确认按建模读数执行", "按评审读数修正"],
+                                    "conflicts": all_conflicts,
+                                },
+                                "steps": _reindex_steps(phase_steps),
+                                "zooms": phase_zooms,
+                                "usage": combined_usage(),
+                                "actual_model": read_res.get("actual_model") or config.model_name,
+                                "job_code": None,
+                            }
 
         if outcome is None and not fallback_to_legacy and reading_spec is not None:
             mod_res = run_modeling_phase(
@@ -400,7 +442,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 client=client,
                 cad_executor=executor,
                 user_hint=row["user_hint"],
-                confirmation_answer=row["answer_text"],
+                confirmation_answer=answer_text_clean or None,
+                allow_confirmation=not confirmation_used,
                 existing_zooms={k: v for k, v in phase_zooms.items() if k.startswith("zoom-")},
                 independent_verify_mode=pipeline_mode,
                 max_steps=config.max_steps,
@@ -421,7 +464,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             client=client,
             cad_executor=executor,
             user_hint=row["user_hint"],
-            confirmation_answer=row["answer_text"],
+            confirmation_answer=answer_text_clean or None,
+            allow_confirmation=not confirmation_used,
             max_steps=config.max_steps,
             on_step=on_step_for("modeling"),
         )

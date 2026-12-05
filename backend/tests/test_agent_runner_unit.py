@@ -510,6 +510,282 @@ def test_modeling_prompt_no_multi_model_confirmation_trigger():
     assert "致命缺失尺寸" in SYSTEM_PROMPT
 
 
+def test_confirmation_tool_removed_when_budget_used():
+    from app.agent_runner import run_drawing_agent, run_modeling_phase, run_reading_phase
+    from app.deepseek_client import ModelTurn, ToolCall
+    from app.drawing_input import prepare_drawing
+
+    doc = prepare_drawing(_sample_png(300, 200), filename="budget.png", source_kind="image")
+    expected_line = "本任务已完成一次人工确认，不得再向用户提问；仍不确定之处请按最合理的工程值试建，并在 NOTES 中逐条写明「未经确认的试建假设：…」。"
+
+    def _intro_text(messages):
+        first = messages[0]["content"]
+        if isinstance(first, str):
+            return first
+        return "\n".join(str(b.get("text") or "") for b in first if isinstance(b, dict) and b.get("type") == "text")
+
+    def _fake_cad(code, **kwargs):
+        step, html = b"ISO-10303-21;\n", b"<html></html>"
+        return {
+            "ok": True,
+            "product": "B1",
+            "step_filename": "B1.step",
+            "html_filename": "B1.html",
+            "step_sha256": "1" * 64,
+            "html_sha256": "2" * 64,
+            "step_b64": base64.b64encode(step).decode(),
+            "html_b64": base64.b64encode(html).decode(),
+            "validation": {
+                "step": "B1.step",
+                "html": "B1.html",
+                "step_sha256": "1" * 64,
+                "solids": 1,
+                "part_labels": {"housing": "壳体"},
+                "triangles_by_part": {"housing": 10},
+                "checks": [{"label": "L", "expected": 10, "measured": 10.0, "tolerance": 0.1}],
+                "notes": [],
+            },
+            "elapsed_ms": 20,
+        }
+
+    # 1. Reading phase
+    read_calls = []
+
+    class _ReadClient:
+        def create_turn(self, **kwargs):
+            read_calls.append(kwargs)
+            return ModelTurn(
+                text="spec",
+                thinking="",
+                tool_calls=[
+                    ToolCall(
+                        id="rs1",
+                        name="submit_reading_spec",
+                        arguments={
+                            "part_number": {"value": "B1", "source": "drawing", "page": 1},
+                            "title": "测试件",
+                            "unit": "mm",
+                            "parts": [{"part_id": "housing", "label": "壳体", "role": "outer_shell", "expected_solids": 1}],
+                            "dimensions": [{"id": "D1", "desc": "长", "value": 10, "tol": 0.1, "measure": "extent", "rank": "max", "of": "housing"}],
+                        },
+                    )
+                ],
+                stop_reason="tool_use",
+                actual_model="gpt-6.2-astra",
+                request_id="r1",
+                response_id="r1",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": []},
+            )
+
+    res_read = run_reading_phase(drawing=doc, client=_ReadClient(), allow_confirmation=False)
+    assert res_read["status"] == "succeeded"
+    assert "request_user_confirmation" not in [t["name"] for t in read_calls[0]["tools"]]
+    assert expected_line in _intro_text(read_calls[0]["messages"])
+
+    # 2. Modeling phase
+    mod_calls = []
+
+    class _ModClient:
+        def create_turn(self, **kwargs):
+            mod_calls.append(kwargs)
+            return ModelTurn(
+                text="build",
+                thinking="",
+                tool_calls=[ToolCall(id="m1", name="build_and_verify_cad", arguments={"code": "OK", "part_number": "B1"})],
+                stop_reason="tool_use",
+                actual_model="gpt-6.2-astra",
+                request_id="m1",
+                response_id="m1",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": []},
+            )
+
+    res_mod = run_modeling_phase(
+        drawing=doc,
+        reading_spec=res_read["reading_spec"],
+        client=_ModClient(),
+        cad_executor=_fake_cad,
+        allow_confirmation=False,
+    )
+    assert res_mod["status"] == "succeeded"
+    assert "request_user_confirmation" not in [t["name"] for t in mod_calls[0]["tools"]]
+    assert expected_line in _intro_text(mod_calls[0]["messages"])
+
+    # 3. Legacy drawing agent
+    leg_calls = []
+
+    class _LegClient:
+        def create_turn(self, **kwargs):
+            leg_calls.append(kwargs)
+            return ModelTurn(
+                text="build",
+                thinking="",
+                tool_calls=[ToolCall(id="l1", name="build_and_verify_cad", arguments={"code": "OK", "part_number": "B1"})],
+                stop_reason="tool_use",
+                actual_model="gpt-6.2-astra",
+                request_id="l1",
+                response_id="l1",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": []},
+            )
+
+    res_leg = run_drawing_agent(drawing=doc, client=_LegClient(), cad_executor=_fake_cad, allow_confirmation=False)
+    assert res_leg["status"] == "succeeded"
+    assert "request_user_confirmation" not in [t["name"] for t in leg_calls[0]["tools"]]
+    assert expected_line in _intro_text(leg_calls[0]["messages"])
+
+
+def test_hallucinated_confirmation_call_does_not_suspend():
+    from app.agent_runner import run_modeling_phase, run_reading_phase
+    from app.deepseek_client import ModelTurn, ToolCall
+    from app.drawing_input import prepare_drawing
+
+    doc = prepare_drawing(_sample_png(300, 200), filename="halluc.png", source_kind="image")
+
+    # 1. Reading phase hallucination
+    read_seen = []
+    read_turns = iter([
+        ModelTurn(
+            text="想再问一次",
+            thinking="",
+            tool_calls=[ToolCall(id="hc1", name="request_user_confirmation", arguments={"question": "再问？", "choices": ["A", "B"]})],
+            stop_reason="tool_use",
+            actual_model="gpt-6.2-astra",
+            request_id="hr1",
+            response_id="hr1",
+            usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+            elapsed_ms=10,
+            raw_assistant={"role": "assistant", "content": [{"type": "tool_use", "id": "hc1", "name": "request_user_confirmation", "arguments": {"question": "再问？"}}]},
+        ),
+        ModelTurn(
+            text="直接提交",
+            thinking="",
+            tool_calls=[
+                ToolCall(
+                    id="hrs2",
+                    name="submit_reading_spec",
+                    arguments={
+                        "part_number": {"value": "H1", "source": "drawing", "page": 1},
+                        "title": "测试件",
+                        "unit": "mm",
+                        "parts": [{"part_id": "housing", "label": "壳体", "role": "outer_shell", "expected_solids": 1}],
+                        "dimensions": [{"id": "D1", "desc": "长", "value": 10, "tol": 0.1, "measure": "extent", "rank": "max", "of": "housing"}],
+                    },
+                )
+            ],
+            stop_reason="tool_use",
+            actual_model="gpt-6.2-astra",
+            request_id="hr2",
+            response_id="hr2",
+            usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+            elapsed_ms=10,
+            raw_assistant={"role": "assistant", "content": []},
+        ),
+    ])
+
+    class _ReadHallucClient:
+        def create_turn(self, **kwargs):
+            read_seen.append(list(kwargs["messages"]))
+            return next(read_turns)
+
+    res_read = run_reading_phase(drawing=doc, client=_ReadHallucClient(), allow_confirmation=False)
+    assert res_read["status"] == "succeeded"
+    assert len(read_seen) == 2
+    last_tool_res = read_seen[1][-1]["content"][0]
+    assert last_tool_res["is_error"] is True
+    assert "本任务确认次数已用完" in last_tool_res["content"]
+    assert "submit_reading_spec" in last_tool_res["content"]
+
+    # 2. Modeling phase hallucination
+    mod_seen = []
+    mod_turns = iter([
+        ModelTurn(
+            text="建模还想问",
+            thinking="",
+            tool_calls=[ToolCall(id="hm1", name="request_user_confirmation", arguments={"question": "还想问？", "choices": ["A", "B"]})],
+            stop_reason="tool_use",
+            actual_model="gpt-6.2-astra",
+            request_id="hm1",
+            response_id="hm1",
+            usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+            elapsed_ms=10,
+            raw_assistant={"role": "assistant", "content": [{"type": "tool_use", "id": "hm1", "name": "request_user_confirmation", "arguments": {"question": "还想问？"}}]},
+        ),
+        ModelTurn(
+            text="试建提交",
+            thinking="",
+            tool_calls=[ToolCall(id="hb2", name="build_and_verify_cad", arguments={"code": "OK", "part_number": "H1"})],
+            stop_reason="tool_use",
+            actual_model="gpt-6.2-astra",
+            request_id="hm2",
+            response_id="hm2",
+            usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+            elapsed_ms=10,
+            raw_assistant={"role": "assistant", "content": []},
+        ),
+    ])
+
+    class _ModHallucClient:
+        def create_turn(self, **kwargs):
+            mod_seen.append(list(kwargs["messages"]))
+            return next(mod_turns)
+
+    def _fake_cad(code, **kwargs):
+        step, html = b"ISO-10303-21;\n", b"<html></html>"
+        return {
+            "ok": True,
+            "product": "H1",
+            "step_filename": "H1.step",
+            "html_filename": "H1.html",
+            "step_sha256": "1" * 64,
+            "html_sha256": "2" * 64,
+            "step_b64": base64.b64encode(step).decode(),
+            "html_b64": base64.b64encode(html).decode(),
+            "validation": {
+                "step": "H1.step",
+                "html": "H1.html",
+                "step_sha256": "1" * 64,
+                "solids": 1,
+                "part_labels": {"housing": "壳体"},
+                "triangles_by_part": {"housing": 10},
+                "checks": [{"label": "L", "expected": 10, "measured": 10.0, "tolerance": 0.1}],
+                "notes": [],
+            },
+            "elapsed_ms": 20,
+        }
+
+    res_mod = run_modeling_phase(
+        drawing=doc,
+        reading_spec=res_read["reading_spec"],
+        client=_ModHallucClient(),
+        cad_executor=_fake_cad,
+        allow_confirmation=False,
+    )
+    assert res_mod["status"] == "succeeded"
+    assert len(mod_seen) == 2
+    mod_tool_res = mod_seen[1][-1]["content"][0]
+    assert mod_tool_res["is_error"] is True
+    assert "本任务确认次数已用完" in mod_tool_res["content"]
+    assert "build_and_verify_cad" in mod_tool_res["content"]
+
+
+def test_confirmation_choices_required_in_schema():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SYSTEM_PROMPT, TOOLS
+
+    confirm_tool = next(t for t in TOOLS if t["name"] == "request_user_confirmation")
+    schema = confirm_tool["input_schema"]
+    assert "choices" in schema["required"]
+    assert schema["properties"]["choices"]["minItems"] == 2
+    assert "可直接采用的完整答复" in schema["properties"]["choices"]["description"]
+    assert "choices" in READING_SYSTEM_PROMPT
+    assert "choices" in SYSTEM_PROMPT
+
+
+
 
 
 

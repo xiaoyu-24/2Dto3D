@@ -852,4 +852,269 @@ def test_version_drawing_allows_global_reader_and_isolates_own_operator(account,
         assert r_denied.status_code == 404
 
 
+def test_gate_budget_read_question_then_review_conflict_does_not_suspend_twice(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"bgt1-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "bgt1-1", "workflow": "dynamic"},
+        files={"file": ("bgt1.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    seen_tools: list[tuple[str, list[str]]] = []
+    ask_once = {"asked": False}
+
+    class _ReadAskThenConflictFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-3C-01", "page": 1, "note": "ok"},
+                                "items": [{"id": "D_BODY", "status": "ok", "value": 55.0, "present": None, "page": 1, "note": "conflict"}],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-b1", response_id="rev-b1", usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                            elapsed_ms=10, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    if "submit_reading_spec" in tool_names:
+                        seen_tools.append(("reading", tool_names))
+                        if not ask_once["asked"]:
+                            ask_once["asked"] = True
+                            return ModelTurn(
+                                text="缺总高", thinking="",
+                                tool_calls=[ToolCall(id="rq1", name="request_user_confirmation", arguments={
+                                    "question": "图纸缺总高尺寸，请确认？",
+                                    "page": 1,
+                                    "choices": ["总高 48.0mm", "总高 52.0mm"],
+                                })],
+                                stop_reason="tool_use", actual_model=cfg.model_name, request_id="rq1", response_id="rq1",
+                                usage={"input_tokens": 40, "output_tokens": 20, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                                raw_assistant={"role": "assistant", "content": []},
+                            )
+                        return ModelTurn(
+                            text="spec", thinking="",
+                            tool_calls=[ToolCall(id="rs-b1", name="submit_reading_spec", arguments=_sample_spec_args())],
+                            stop_reason="tool_use", actual_model=cfg.model_name, request_id="rs1", response_id="rs1",
+                            usage={"input_tokens": 60, "output_tokens": 30, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                            raw_assistant={"role": "assistant", "content": []},
+                        )
+                    seen_tools.append(("modeling", tool_names))
+                    return ModelTurn(
+                        text="build", thinking="",
+                        tool_calls=[ToolCall(id="mb1", name="build_and_verify_cad", arguments={
+                            "code": "PRODUCT='PN-3C-01'\nEXPECTED_SOLIDS=1\ndef build(): pass\ndef checks(p): pass",
+                            "part_number": "PN-3C-01",
+                            "title": "预算测试件",
+                        })],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="mb1", response_id="mb1",
+                        usage={"input_tokens": 80, "output_tokens": 40, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    st1 = claim("w-bgt1-1", stage_id=stage_id)
+    assert run_dynamic_stage(st1, client_factory=_ReadAskThenConflictFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    assert client.get(f"/api/tasks/{task_id}/dynamic").json()["state"] == "needs_confirmation"
+
+    assert client.post(f"/api/tasks/{task_id}/dynamic/confirm", json={"answer": "总高 48.0mm"}).status_code == 200
+    st2 = claim("w-bgt1-2", stage_id=stage_id)
+    assert run_dynamic_stage(st2, client_factory=_ReadAskThenConflictFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+
+    det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det["state"] == "published"
+    assert any(s["kind"] == "review_conflicts_unconfirmed" for s in det["steps"])
+    assert det["reading_spec"]["confirmation_history"] == [
+        {"round": 1, "question": "图纸缺总高尺寸，请确认？", "answer": "总高 48.0mm"}
+    ]
+    # Second reading & modeling calls must NOT carry request_user_confirmation
+    assert "request_user_confirmation" in seen_tools[0][1]
+    assert "request_user_confirmation" not in seen_tools[1][1]
+    assert "request_user_confirmation" not in seen_tools[2][1]
+    with engine.connect() as conn:
+        cnt = one(conn, "SELECT COUNT(*) AS c FROM stage_event WHERE stage_id=:sid AND kind='needs_confirmation'", sid=stage_id)["c"]
+        assert int(cnt) == 1
+
+
+def test_gate_budget_modeling_question_blocked_after_review_confirmation(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"bgt2-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "bgt2-1", "workflow": "dynamic"},
+        files={"file": ("bgt2.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    modeling_tools_seen: list[list[str]] = []
+
+    class _RevConflictThenModelFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-3C-01", "page": 1},
+                                "items": [{"id": "D_BODY", "status": "ok", "value": 52.0, "present": None, "page": 1}],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-b2", response_id="rev-b2", usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                            elapsed_ms=10, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    if "submit_reading_spec" in tool_names:
+                        return ModelTurn(
+                            text="spec", thinking="",
+                            tool_calls=[ToolCall(id="rs-b2", name="submit_reading_spec", arguments=_sample_spec_args())],
+                            stop_reason="tool_use", actual_model=cfg.model_name, request_id="rs2", response_id="rs2",
+                            usage={"input_tokens": 50, "output_tokens": 20, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                            raw_assistant={"role": "assistant", "content": []},
+                        )
+                    modeling_tools_seen.append(tool_names)
+                    return ModelTurn(
+                        text="build", thinking="",
+                        tool_calls=[ToolCall(id="mb2", name="build_and_verify_cad", arguments={
+                            "code": "PRODUCT='PN-3C-01'\nEXPECTED_SOLIDS=1\ndef build(): pass\ndef checks(p): pass",
+                            "part_number": "PN-3C-01",
+                            "title": "建模预算测试件",
+                        })],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="mb2", response_id="mb2",
+                        usage={"input_tokens": 80, "output_tokens": 40, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    st1 = claim("w-bgt2-1", stage_id=stage_id)
+    assert run_dynamic_stage(st1, client_factory=_RevConflictThenModelFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    assert client.get(f"/api/tasks/{task_id}/dynamic").json()["state"] == "needs_confirmation"
+
+    assert client.post(f"/api/tasks/{task_id}/dynamic/confirm", json={"answer": "确认按建模读数执行"}).status_code == 200
+    st2 = claim("w-bgt2-2", stage_id=stage_id)
+    assert run_dynamic_stage(st2, client_factory=_RevConflictThenModelFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+
+    det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det["state"] == "published"
+    assert modeling_tools_seen and "request_user_confirmation" not in modeling_tools_seen[0]
+    assert det["reading_spec"]["confirmation_history"][0]["answer"] == "确认按建模读数执行"
+    assert "分歧" in det["reading_spec"]["confirmation_history"][0]["question"]
+
+
+def test_gate_first_conflict_still_suspends(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"bgt3-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "bgt3-1", "workflow": "dynamic"},
+        files={"file": ("bgt3.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    class _FirstConflictFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    if cfg.model_name == "deepseek-flash":
+                        return ModelTurn(
+                            text=json.dumps({
+                                "part_number": {"status": "ok", "value": "PN-3C-01", "page": 1},
+                                "items": [{"id": "D_BODY", "status": "ok", "value": 60.0, "present": None, "page": 1}],
+                            }),
+                            thinking="", tool_calls=[], stop_reason="end_turn", actual_model="deepseek-flash",
+                            request_id="rev-b3", response_id="rev-b3", usage={"input_tokens": 20, "output_tokens": 10, "cache_read_input_tokens": 0},
+                            elapsed_ms=10, raw_assistant={"role": "assistant", "content": ""},
+                        )
+                    return ModelTurn(
+                        text="spec", thinking="",
+                        tool_calls=[ToolCall(id="rs-b3", name="submit_reading_spec", arguments=_sample_spec_args())],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="rs3", response_id="rs3",
+                        usage={"input_tokens": 50, "output_tokens": 20, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    st1 = claim("w-bgt3-1", stage_id=stage_id)
+    assert run_dynamic_stage(st1, client_factory=_FirstConflictFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    det = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det["state"] == "needs_confirmation"
+    assert det["pending_question"]["choices"] == ["确认按建模读数执行", "按评审读数修正"]
+
+
+def test_rerun_clears_answer_and_resets_budget(account, client, monkeypatch):
+    monkeypatch.setenv("READING_PIPELINE_MODE", "gate")
+    project_id = account["project"]
+    admin = _create_user_with_role(project_id, "admin")
+    with _login_client(admin["login"], admin["password"]) as ac:
+        p_mod, _ = _setup_cross_family_profiles(ac)
+
+    batch_id = client.post("/api/batches", json={"request_key": f"bgt4-{uuid.uuid4().hex[:6]}"}).json()["id"]
+    up = client.post(
+        f"/api/batches/{batch_id}/files",
+        data={"client_file_key": "bgt4-1", "workflow": "dynamic"},
+        files={"file": ("bgt4.png", _make_png(), "image/png")},
+    )
+    assert up.status_code == 202
+    task_id, stage_id = up.json()["task_id"], up.json()["stage_id"]
+
+    class _AlwaysAskInReadFactory:
+        def __call__(self, cfg):
+            class _C:
+                def create_turn(self_inner, **kwargs):
+                    tool_names = [t["name"] for t in (kwargs.get("tools") or [])]
+                    assert "request_user_confirmation" in tool_names
+                    return ModelTurn(
+                        text="请确认", thinking="",
+                        tool_calls=[ToolCall(id="rq-rr", name="request_user_confirmation", arguments={
+                            "question": "请确认缺失关键尺寸？",
+                            "page": 1,
+                            "choices": ["10mm", "12mm"],
+                        })],
+                        stop_reason="tool_use", actual_model=cfg.model_name, request_id="rq-rr", response_id="rq-rr",
+                        usage={"input_tokens": 30, "output_tokens": 15, "cache_read_input_tokens": 0}, elapsed_ms=10,
+                        raw_assistant={"role": "assistant", "content": []},
+                    )
+            return _C()
+
+    st1 = claim("w-bgt4-1", stage_id=stage_id)
+    assert run_dynamic_stage(st1, client_factory=_AlwaysAskInReadFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    assert client.post(f"/api/tasks/{task_id}/dynamic/confirm", json={"answer": "10mm"}).status_code == 200
+    assert client.get(f"/api/tasks/{task_id}/dynamic").json()["answer_text"] == "10mm"
+
+    # Rerun must clear answer_text / answered_by / answered_at and restore 1 confirmation budget
+    with _login_client(admin["login"], admin["password"]) as ac:
+        rr = ac.post(f"/api/tasks/{task_id}/dynamic/rerun", json={"profile_id": p_mod})
+        assert rr.status_code == 200
+
+    det_after = client.get(f"/api/tasks/{task_id}/dynamic").json()
+    assert det_after["answer_text"] is None
+    assert det_after["answered_by"] is None
+    assert det_after["answered_at"] is None
+
+    st2 = claim("w-bgt4-2", stage_id=stage_id)
+    assert run_dynamic_stage(st2, client_factory=_AlwaysAskInReadFactory(), cad_executor=lambda c, **kw: _fake_cad_payload("PN-3C-01", "gate")) is True
+    assert client.get(f"/api/tasks/{task_id}/dynamic").json()["state"] == "needs_confirmation"
+
+
+
 

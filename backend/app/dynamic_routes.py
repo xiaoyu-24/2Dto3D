@@ -192,6 +192,7 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User):
             reviewer_profile_id=:rpid, reviewer_provider_name=:rpname,
             reviewer_model_protocol=:rproto, reviewer_model_name=:rmodel,
             reading_sha=NULL, reading_version=0, review_diff_sha=NULL,
+            answer_text=NULL, answered_by=NULL, answered_at=NULL,
             user_hint=:hint, pending_question=NULL, error_text=NULL
             WHERE task_id=:task"""),
             {

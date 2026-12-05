@@ -325,6 +325,23 @@ def _normalize_variant_selection(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _normalize_confirmation_history(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw, 1):
+        if not isinstance(item, dict):
+            continue
+        ans = str(item.get("answer") or "").strip()
+        q = str(item.get("question") or "").strip()
+        if not ans and not q:
+            continue
+        raw_round = item.get("round")
+        rnd = int(raw_round) if _is_strict_int(raw_round) and raw_round >= 1 else idx
+        out.append({"round": rnd, "question": q, "answer": ans})
+    return out
+
+
 def normalize_and_validate_reading_spec(
     raw_spec: dict[str, Any],
     drawing: PreparedDrawing | None,
@@ -332,6 +349,7 @@ def normalize_and_validate_reading_spec(
     version: int = 1,
     revision_reason: str = "initial_read",
     confirmation_answer: str | None = None,
+    confirmation_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate structural ReadingSpec rules, auto-calibrate bboxes, and run consistency checks."""
     if not isinstance(raw_spec, dict):
@@ -605,6 +623,10 @@ def normalize_and_validate_reading_spec(
     }
     if confirmation_answer:
         out["confirmation_answer"] = confirmation_answer
+    raw_history = confirmation_history if confirmation_history is not None else raw_spec.get("confirmation_history")
+    norm_history = _normalize_confirmation_history(raw_history)
+    if norm_history:
+        out["confirmation_history"] = norm_history
     variant_selection = _normalize_variant_selection(raw_spec.get("variant_selection"))
     if variant_selection is not None:
         out["variant_selection"] = variant_selection
@@ -711,6 +733,7 @@ def apply_user_confirmation_to_reading_spec(
     resolved_updates: dict[str, Any] | None = None,
     *,
     drawing: PreparedDrawing | None = None,
+    question: str = "",
 ) -> dict[str, Any]:
     """Produce immutable version N+1 of a ReadingSpec with user-confirmed overrides."""
     updated = copy.deepcopy(prev_spec)
@@ -741,13 +764,26 @@ def apply_user_confirmation_to_reading_spec(
                     d["value"] = float(du)
                 d["source"] = "user_confirmed"
 
+    ans_clean = str(answer_text or "").strip()
+    prev_history = _normalize_confirmation_history(prev_spec.get("confirmation_history"))
+    next_history = list(prev_history)
+    if ans_clean:
+        next_history.append(
+            {
+                "round": len(prev_history) + 1,
+                "question": str(question or "").strip(),
+                "answer": ans_clean,
+            }
+        )
+
     next_ver = int(prev_spec.get("version") or 1) + 1
     return normalize_and_validate_reading_spec(
         updated,
         drawing,
         version=next_ver,
         revision_reason="user_confirmed",
-        confirmation_answer=str(answer_text or "").strip(),
+        confirmation_answer=ans_clean,
+        confirmation_history=next_history or None,
     )
 
 
@@ -779,6 +815,11 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
         lines.append("- 技术要求（需并在代码中核实工艺合理性，不计入自动包围盒通过数）：")
         for n in spec["technical_notes"]:
             lines.append(f"  - {n['id']}: {n['text']}")
-    if spec.get("confirmation_answer"):
+    history = _normalize_confirmation_history(spec.get("confirmation_history"))
+    if history:
+        for item in history:
+            q_txt = item["question"] or "（无记录）"
+            lines.append(f"- 人工确认 #{item['round']}：问 {q_txt} / 答 {item['answer']}")
+    elif spec.get("confirmation_answer"):
         lines.append(f"- 人工确认裁决（v{spec.get('version')}）：{spec['confirmation_answer']}")
     return "\n".join(lines)

@@ -12,6 +12,11 @@ from app.reading_spec import format_reading_spec_for_modeling, normalize_and_val
 
 MAX_ZOOMS = 4
 
+CONFIRMATION_BUDGET_EXHAUSTED_NOTICE = (
+    "本任务已完成一次人工确认，不得再向用户提问；仍不确定之处请按最合理的工程值试建，"
+    "并在 NOTES 中逐条写明「未经确认的试建假设：…」。"
+)
+
 
 def get_reading_pipeline_mode() -> str:
     mode = os.environ.get("READING_PIPELINE_MODE", "gate").strip().lower()
@@ -58,7 +63,7 @@ SYSTEM_PROMPT = (
 3. **自动排障与自修复**：
    - 若 `build_and_verify_cad` 返回报错（语法、OCCT 布尔失败、开放壳体、实体数不符或尺寸校验偏差），请认真阅读错误信息，定位原因并修正脚本后再次调用 `build_and_verify_cad`。
 4. **何时挂起待确认**：
-   - 仅当图纸存在无法合理试建的**致命缺失尺寸**时，才调用 `request_user_confirmation`。
+   - 仅当图纸存在无法合理试建的**致命缺失尺寸**时，才调用 `request_user_confirmation`；提问时须在 `choices` 中给出至少 2 个可直接采用的完整答复（含具体数值或型号），用户点击即提交。
    - 对非关键外观细节或标准倒角/键槽细节，可按工程常识试建并在 `NOTES` 中写明，直接完成转化交付。
 
 ## 3D 观看体验与工程建模规范（验收强门禁）
@@ -166,7 +171,7 @@ TOOLS = [
     },
     {
         "name": "request_user_confirmation",
-        "description": "仅当图纸缺失无法试建的关键尺寸或存在多型号选型歧义时，挂起任务并向用户发起确认问题。",
+        "description": "仅当图纸缺失无法试建的关键尺寸时，挂起任务并向用户发起确认问题。",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -182,10 +187,11 @@ TOOLS = [
                 "choices": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "可选，提供给用户的快捷选项列表",
+                    "minItems": 2,
+                    "description": "每个选项须是可直接采用的完整答复（含具体数值或型号），用户点击即提交",
                 },
             },
-            "required": ["question"],
+            "required": ["question", "choices"],
         },
     },
 ]
@@ -292,7 +298,7 @@ READING_SYSTEM_PROMPT = (
    - 复杂倒角/圆角/配合/孔径局部特征请设为 `manual`；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
 3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因）。
-4. 准备好后立即调用 `submit_reading_spec` 提交结构化规格；仅当遇到无法合理试建的**致命缺失尺寸**时才调用 `request_user_confirmation`。"""
+4. 准备好后立即调用 `submit_reading_spec` 提交结构化规格；仅当遇到无法合理试建的**致命缺失尺寸**时才调用 `request_user_confirmation`，且必须在 `choices` 中提供至少 2 个可直接采用的完整答复（含具体数值或型号），用户点击即提交。"""
 )
 
 
@@ -636,12 +642,19 @@ def _build_confirmation_result(
     }
 
 
+def _filter_tools_for_budget(tools: list[dict[str, Any]], allow_confirmation: bool) -> list[dict[str, Any]]:
+    if allow_confirmation:
+        return tools
+    return [t for t in tools if t.get("name") != "request_user_confirmation"]
+
+
 def run_reading_phase(
     *,
     drawing: PreparedDrawing,
     client: Any,
     user_hint: str | None = None,
     confirmation_answer: str | None = None,
+    allow_confirmation: bool = True,
     max_steps: int = 5,
     on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None = None,
 ) -> dict[str, Any]:
@@ -652,6 +665,7 @@ def run_reading_phase(
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
     actual_model: str | None = None
     capped_steps = max(2, min(int(max_steps), 6))
+    active_tools = _filter_tools_for_budget(READING_TOOLS, allow_confirmation)
 
     intro = [
         f"请阅读以下机械图纸并提交结构化读图规格（`submit_reading_spec`）。文件名：{drawing.filename}，共 {len(drawing.pages)} 页（格式：{drawing.source_kind}）。",
@@ -661,6 +675,8 @@ def run_reading_phase(
         intro.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
     if confirmation_answer and confirmation_answer.strip():
         intro.append(f"用户最新确认答复：{confirmation_answer.strip()}")
+    if not allow_confirmation:
+        intro.append(CONFIRMATION_BUDGET_EXHAUSTED_NOTICE)
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": _build_initial_content(drawing, intro)}]
 
@@ -679,7 +695,7 @@ def run_reading_phase(
 
     for step_idx in range(1, capped_steps + 1):
         try:
-            turn = client.create_turn(system=READING_SYSTEM_PROMPT, messages=messages, tools=READING_TOOLS, max_tokens=16384)
+            turn = client.create_turn(system=READING_SYSTEM_PROMPT, messages=messages, tools=active_tools, max_tokens=16384)
         except DeepSeekAPIError as error:
             record("model_error", f"读图阶段接口错误：{error}", step=step_idx)
             return {"status": "failed", "error": str(error), "steps": steps, "zooms": zooms, "usage": usage, "actual_model": actual_model}
@@ -757,6 +773,14 @@ def run_reading_phase(
                         "is_error": True,
                     })
             elif call.name == "request_user_confirmation":
+                if not allow_confirmation:
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_call_id": call.id,
+                        "content": "本任务确认次数已用完，请直接调用 `submit_reading_spec`",
+                        "is_error": True,
+                    })
+                    continue
                 return _build_confirmation_result(
                     drawing,
                     call,
@@ -795,6 +819,7 @@ def _run_modeling_loop(
     existing_zooms: dict[str, bytes] | None = None,
     reading_spec: dict[str, Any] | None = None,
     independent_verify_mode: str = "shadow",
+    allow_confirmation: bool = True,
 ) -> dict[str, Any]:
     started = time.monotonic()
     steps: list[dict[str, Any]] = []
@@ -952,6 +977,14 @@ def _run_modeling_loop(
                 tool_results.append({"type": "tool_result", "tool_call_id": call.id, "content": feedback, "is_error": True})
 
             elif call.name == "request_user_confirmation":
+                if not allow_confirmation:
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_call_id": call.id,
+                        "content": "本任务确认次数已用完，请按最合理值试建并调用 `build_and_verify_cad`",
+                        "is_error": True,
+                    })
+                    continue
                 return _build_confirmation_result(
                     drawing,
                     call,
@@ -995,6 +1028,7 @@ def run_modeling_phase(
     cad_executor: Callable[..., dict[str, Any]],
     user_hint: str | None = None,
     confirmation_answer: str | None = None,
+    allow_confirmation: bool = True,
     existing_zooms: dict[str, bytes] | None = None,
     independent_verify_mode: str = "shadow",
     max_steps: int = 8,
@@ -1010,18 +1044,21 @@ def run_modeling_phase(
         intro_lines.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
     if confirmation_answer and confirmation_answer.strip():
         intro_lines.append(f"用户最新确认裁决：{confirmation_answer.strip()}（已同步入读图规格 v{reading_spec.get('version', 1)}，请直接建模）。")
+    if not allow_confirmation:
+        intro_lines.append(CONFIRMATION_BUDGET_EXHAUSTED_NOTICE)
     return _run_modeling_loop(
         drawing=drawing,
         client=client,
         cad_executor=cad_executor,
         system_prompt=SYSTEM_PROMPT,
-        tools=MODELING_TOOLS,
+        tools=_filter_tools_for_budget(MODELING_TOOLS, allow_confirmation),
         intro_lines=intro_lines,
         max_steps=max_steps,
         on_step=on_step,
         existing_zooms=existing_zooms,
         reading_spec=reading_spec,
         independent_verify_mode=independent_verify_mode,
+        allow_confirmation=allow_confirmation,
     )
 
 
@@ -1032,6 +1069,7 @@ def run_drawing_agent(
     cad_executor: Callable[..., dict[str, Any]],
     user_hint: str | None = None,
     confirmation_answer: str | None = None,
+    allow_confirmation: bool = True,
     max_steps: int = 8,
     on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None = None,
 ) -> dict[str, Any]:
@@ -1043,13 +1081,16 @@ def run_drawing_agent(
         intro_lines.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
     if confirmation_answer and confirmation_answer.strip():
         intro_lines.append(f"用户针对此前待确认问题的最新答复：{confirmation_answer.strip()}（请直接采纳该答复完成建模，不要重复追问同一问题）。")
+    if not allow_confirmation:
+        intro_lines.append(CONFIRMATION_BUDGET_EXHAUSTED_NOTICE)
     return _run_modeling_loop(
         drawing=drawing,
         client=client,
         cad_executor=cad_executor,
         system_prompt=SYSTEM_PROMPT,
-        tools=TOOLS,
+        tools=_filter_tools_for_budget(TOOLS, allow_confirmation),
         intro_lines=intro_lines,
         max_steps=max_steps,
         on_step=on_step,
+        allow_confirmation=allow_confirmation,
     )

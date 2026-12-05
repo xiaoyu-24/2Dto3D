@@ -1050,6 +1050,48 @@ def test_variant_selection_normalized_and_preserved():
     assert "variant_selection" not in v_bad
 
 
+def test_confirmation_history_appended_on_v2():
+    from app.reading_spec import (
+        apply_user_confirmation_to_reading_spec,
+        format_reading_spec_for_modeling,
+        normalize_and_validate_reading_spec,
+    )
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    v1 = normalize_and_validate_reading_spec(
+        raw,
+        drawing,
+        confirmation_history=[{"round": 1, "question": "缺总高尺寸，请确认？", "answer": "总高 18.6mm"}],
+    )
+    assert v1["confirmation_history"] == [
+        {"round": 1, "question": "缺总高尺寸，请确认？", "answer": "总高 18.6mm"}
+    ]
+
+    v2 = apply_user_confirmation_to_reading_spec(
+        v1,
+        "D2=48.0",
+        {"dimensions": {"D2": {"value": 48.0}}},
+        drawing=drawing,
+        question="D2 存在分歧，请确认？",
+    )
+    assert v2["confirmation_history"] == [
+        {"round": 1, "question": "缺总高尺寸，请确认？", "answer": "总高 18.6mm"},
+        {"round": 2, "question": "D2 存在分歧，请确认？", "answer": "D2=48.0"},
+    ]
+
+    formatted = format_reading_spec_for_modeling(v2)
+    assert "- 人工确认 #1：问 缺总高尺寸，请确认？ / 答 总高 18.6mm" in formatted
+    assert "- 人工确认 #2：问 D2 存在分歧，请确认？ / 答 D2=48.0" in formatted
+    assert "人工确认裁决" not in formatted
+
+    # Backward compatibility: legacy spec with only confirmation_answer still formats cleanly
+    legacy_spec = normalize_and_validate_reading_spec(_valid_raw_spec(), drawing, confirmation_answer="旧格式答复")
+    assert "confirmation_history" not in legacy_spec
+    assert "旧格式答复" in format_reading_spec_for_modeling(legacy_spec)
+
+
+
 
 
 
