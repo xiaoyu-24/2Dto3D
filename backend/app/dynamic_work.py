@@ -348,6 +348,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                         drawing,
                         reading_spec,
                         client_factory=make_client,
+                        user_hint=row["user_hint"],
                     )
                     review_diff = rev_res["review_diff"]
                     phase_usage["review"] = {k: int((rev_res.get("usage") or {}).get(k) or 0) for k in phase_usage["review"]}

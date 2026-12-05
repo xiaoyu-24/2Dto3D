@@ -377,8 +377,14 @@ def render_acceptance_report(
             )
             pn_diff = review_diff.get("part_number_diff")
             if pn_diff:
+                pn_status = pn_diff.get("status")
+                pn_status_txt = (
+                    "用户指定型号（未参与双读判定）"
+                    if pn_status == "user_specified"
+                    else f"`{pn_status}`"
+                )
                 lines.append(
-                    f"- 料号双读：建模 `{pn_diff.get('modeling_value')}` vs 评审 `{pn_diff.get('reviewer_value')}` → `{pn_diff.get('status')}`"
+                    f"- 料号双读：建模 `{pn_diff.get('modeling_value')}` vs 评审 `{pn_diff.get('reviewer_value')}` → {pn_status_txt}"
                 )
             item_diffs = review_diff.get("item_diffs") or []
             if item_diffs:
