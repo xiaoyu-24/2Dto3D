@@ -2328,10 +2328,29 @@ td.num-col {
   gap: 8px;
 }
 
+.confirm-box-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .confirm-box-title {
   font-size: 13px;
   font-weight: 700;
   color: var(--warn-text);
+}
+
+.confirm-budget-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.confirm-question-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .confirm-box-question {
@@ -2339,6 +2358,83 @@ td.num-col {
   font-size: 13px;
   color: var(--text-primary);
   font-weight: 600;
+  user-select: text;
+  flex: 1 1 auto;
+}
+
+.confirm-copy-btn {
+  flex: 0 0 auto;
+}
+
+.confirm-selectable {
+  user-select: text;
+}
+
+.confirm-cell-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.confirm-choices-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.confirm-choice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+
+.confirm-choice-row.is-selected {
+  border-color: var(--brand-600);
+  background: var(--brand-50, #f5f7ff);
+}
+
+.confirm-choice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  user-select: text;
+  cursor: text;
+  word-break: break-word;
+}
+
+.confirm-choice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.detail-auto-variant-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.detail-auto-variant-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--brand-200, #c7d2fe);
+  background: var(--brand-50, #eef2ff);
+  color: var(--brand-700);
+  font-size: 11.5px;
+}
+
+.detail-auto-variant-badge b {
+  color: var(--brand-700);
 }
 
 .confirm-form {

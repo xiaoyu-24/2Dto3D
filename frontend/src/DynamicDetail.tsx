@@ -88,7 +88,17 @@ type DynamicDetailData = {
   answered_at: string | null;
   usage: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number } | null;
   reading_version?: number;
-  reading_spec?: { version?: number; revision_reason?: string } | null;
+  reading_spec?: {
+    version?: number;
+    revision_reason?: string;
+    variant_selection?: {
+      mode?: string;
+      selected?: string;
+      candidates?: string[];
+      basis?: string;
+    };
+    confirmation_history?: { round?: number; question?: string; answer?: string }[];
+  } | null;
   review_diff?: { status: string; reviewer_model?: string; reviewer_family?: string; conflicts?: ReviewConflict[] } | null;
   validation: {
     solids: number;
@@ -112,6 +122,7 @@ const stepLabels: Record<string, string> = {
   reading_revised: '确认修订规格',
   reading_validation_error: '读图规格修正',
   review_crosscheck: '阶段 2·评审盲读',
+  review_conflicts_unconfirmed: '未确认分歧·继续建模',
   model_turn: '模型推理',
   tool_text: '矢量文字',
   tool_zoom: '局部放大',
@@ -128,7 +139,12 @@ const stepLabels: Record<string, string> = {
 function stepTone(kind: string): string {
   if (kind === 'cad_succeeded') return 'is-ok';
   if (kind === 'cad_failed' || kind === 'failed' || kind === 'model_error') return 'is-err';
-  if (kind === 'needs_confirmation' || kind === 'truncated_retry' || kind === 'tool_zoom_capped') return 'is-warn';
+  if (
+    kind === 'needs_confirmation' ||
+    kind === 'truncated_retry' ||
+    kind === 'tool_zoom_capped' ||
+    kind === 'review_conflicts_unconfirmed'
+  ) return 'is-warn';
   return '';
 }
 
@@ -184,15 +200,18 @@ export function DynamicDetail({
   const [answer, setAnswer] = useState('');
   const [rerunProfileId, setRerunProfileId] = useState<string>('');
   const [rerunReviewerValue, setRerunReviewerValue] = useState<string>('');
+  const [rerunUserHint, setRerunUserHint] = useState<string>('');
   const [rerunOpen, setRerunOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedSha, setCopiedSha] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const initializedTaskRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const shaTimerRef = useRef<number | null>(null);
+  const copiedKeyTimerRef = useRef<number | null>(null);
   const confirmInputRef = useRef<HTMLInputElement | null>(null);
   const rerunPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -201,8 +220,10 @@ export function DynamicDetail({
     setActiveHighlight(null);
     setCopiedCode(false);
     setCopiedSha(false);
+    setCopiedKey(null);
     setRerunProfileId('');
     setRerunReviewerValue('');
+    setRerunUserHint('');
     setRerunOpen(false);
     setNotice('');
     setError('');
@@ -248,6 +269,7 @@ export function DynamicDetail({
     return () => {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       if (shaTimerRef.current !== null) window.clearTimeout(shaTimerRef.current);
+      if (copiedKeyTimerRef.current !== null) window.clearTimeout(copiedKeyTimerRef.current);
     };
   }, []);
 
@@ -280,16 +302,16 @@ export function DynamicDetail({
     };
   }, [rerunOpen]);
 
-  async function submitAnswer(event: React.FormEvent) {
-    event.preventDefault();
-    if (!answer.trim()) return;
+  async function submitAnswerText(rawText: string) {
+    const trimmed = rawText.trim();
+    if (!trimmed || busy) return;
     setBusy(true);
     setNotice('');
     setError('');
     try {
       await api(`/tasks/${taskId}/dynamic/confirm`, {
         method: 'POST',
-        body: JSON.stringify({ answer: answer.trim() }),
+        body: JSON.stringify({ answer: trimmed }),
       });
       setAnswer('');
       setNotice('已提交确认，后台正在继续转化。');
@@ -299,6 +321,11 @@ export function DynamicDetail({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function submitAnswer(event: React.FormEvent) {
+    event.preventDefault();
+    await submitAnswerText(answer);
   }
 
   const enabledProfiles = useMemo(() => profiles.filter((p) => p.enabled), [profiles]);
@@ -312,8 +339,21 @@ export function DynamicDetail({
     [effectiveRerunFamily, rerunReviewerValue, profiles, defaultReviewer],
   );
 
+  function openRerunPopover() {
+    setRerunUserHint(data?.user_hint ?? '');
+    setRerunOpen(true);
+  }
+
+  function toggleRerunPopover() {
+    if (!rerunOpen) {
+      openRerunPopover();
+    } else {
+      setRerunOpen(false);
+    }
+  }
+
   async function rerunWithModel() {
-    if (rerunConflict) {
+    if (profiles.length > 0 && rerunConflict) {
       setError(rerunConflict);
       return;
     }
@@ -321,25 +361,41 @@ export function DynamicDetail({
     setNotice('');
     setError('');
     try {
-      const payload: { profile_id?: number; reviewer_profile_id?: number; clear_reviewer?: boolean } = {};
-      if (rerunProfileId) payload.profile_id = Number(rerunProfileId);
-      if (rerunReviewerValue === 'none') {
-        payload.clear_reviewer = true;
-      } else if (rerunReviewerValue) {
-        payload.reviewer_profile_id = Number(rerunReviewerValue);
+      const payload: {
+        profile_id?: number;
+        reviewer_profile_id?: number;
+        clear_reviewer?: boolean;
+        user_hint?: string;
+      } = {
+        user_hint: rerunUserHint.trim(),
+      };
+      if (profiles.length > 0) {
+        if (rerunProfileId) payload.profile_id = Number(rerunProfileId);
+        if (rerunReviewerValue === 'none') {
+          payload.clear_reviewer = true;
+        } else if (rerunReviewerValue) {
+          payload.reviewer_profile_id = Number(rerunReviewerValue);
+        }
       }
       await api(`/tasks/${taskId}/dynamic/rerun`, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
       setRerunOpen(false);
-      setNotice('已切换模型并重新加入转化队列。');
+      setNotice('已重新加入转化队列。');
       setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleCopyKey(key: string, text: string) {
+    await copyText(text);
+    setCopiedKey(key);
+    if (copiedKeyTimerRef.current !== null) window.clearTimeout(copiedKeyTimerRef.current);
+    copiedKeyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 2000);
   }
 
   async function handleCopyCode(code: string) {
@@ -397,15 +453,40 @@ export function DynamicDetail({
     data.steps.reduce((sum, s) => sum + (Number(s.elapsed_ms) || 0), 0),
   );
 
-  const canRerun = canWrite && data.stage_state !== 'running' && profiles.length > 0;
+  const canRerunModels = canWrite && data.stage_state !== 'running' && profiles.length > 0;
+  const canRerunHint = canWrite && data.stage_state !== 'running';
+  const variantSelection = data.reading_spec?.variant_selection;
+  const isAutoVariant = variantSelection?.mode === 'auto';
+  const autoSelectedPn = (variantSelection?.selected || data.part_number || '').trim();
+  const autoCandidates = (variantSelection?.candidates || []).filter(Boolean);
+  const autoVariantTitle = [
+    variantSelection?.basis ? `依据：${variantSelection.basis}` : '',
+    autoCandidates.length > 0 ? `候选：${autoCandidates.join(' / ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('；') || '系列图自动选型';
+  const hasUnconfirmedConflicts = data.steps.some((s) => s.kind === 'review_conflicts_unconfirmed');
 
   return (
     <div className="dynamic-detail">
       {/* 1. 处理条：确认条在上，错误条在下 */}
       {data.pending_question && (
         <section className="confirm-box" aria-label="人工确认">
-          <div className="confirm-box-title">需要人工确认</div>
-          <p className="confirm-box-question">{data.pending_question.question}</p>
+          <div className="confirm-box-head">
+            <div className="confirm-box-title">需要人工确认</div>
+            <p className="confirm-budget-hint">本任务仅需确认这一次，提交后系统将自动完成后续步骤</p>
+          </div>
+          <div className="confirm-question-row">
+            <p className="confirm-box-question">{data.pending_question.question}</p>
+            <button
+              type="button"
+              className="secondary btn-sm confirm-copy-btn"
+              data-testid="copy-confirm-question"
+              onClick={() => void handleCopyKey('question', data.pending_question!.question)}
+            >
+              {copiedKey === 'question' ? '已复制' : '复制问题'}
+            </button>
+          </div>
           {data.pending_question.conflicts && data.pending_question.conflicts.length > 0 && (
             <div className="table-scroll" style={{ marginBottom: 10 }}>
               <table className="val-table confirm-conflicts-table">
@@ -418,32 +499,83 @@ export function DynamicDetail({
                   </tr>
                 </thead>
                 <tbody>
-                  {data.pending_question.conflicts.map((c, idx) => (
-                    <tr key={`${c.id}-${idx}`}>
-                      <td>
-                        <code className="mono">{c.id}</code> {c.desc || ''}
-                      </td>
-                      <td className="mono">{c.modeling_value !== undefined && c.modeling_value !== null ? String(c.modeling_value) : '—'}</td>
-                      <td className="mono">{c.reviewer_value !== undefined && c.reviewer_value !== null ? String(c.reviewer_value) : '—'}</td>
-                      <td>{c.note || c.detail || '—'}</td>
-                    </tr>
-                  ))}
+                  {data.pending_question.conflicts.map((c, idx) => {
+                    const modText =
+                      c.modeling_value !== undefined && c.modeling_value !== null ? String(c.modeling_value) : '—';
+                    const hasRevVal = c.reviewer_value !== undefined && c.reviewer_value !== null;
+                    const revText = hasRevVal ? String(c.reviewer_value) : '—';
+                    return (
+                      <tr key={`${c.id}-${idx}`}>
+                        <td>
+                          <code className="mono">{c.id}</code> {c.desc || ''}
+                        </td>
+                        <td className="mono confirm-selectable">{modText}</td>
+                        <td className="mono confirm-selectable">
+                          <span className="confirm-cell-val">
+                            <span>{revText}</span>
+                            {hasRevVal && (
+                              <button
+                                type="button"
+                                className="text-button sha-copy-btn"
+                                data-testid={`copy-conflict-rev-${idx}`}
+                                title="复制评审读数"
+                                aria-label={`复制 ${c.id} 评审读数`}
+                                onClick={() => void handleCopyKey(`conflict-rev-${idx}`, revText)}
+                              >
+                                {copiedKey === `conflict-rev-${idx}` ? '已复制' : '复制'}
+                              </button>
+                            )}
+                          </span>
+                        </td>
+                        <td>{c.note || c.detail || '—'}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
           {data.pending_question.choices.length > 0 && (
-            <div className="m1-regions">
-              {data.pending_question.choices.map((choice) => (
-                <button
-                  key={choice}
-                  type="button"
-                  className="secondary btn-sm"
-                  aria-pressed={answer === choice}
-                  onClick={() => setAnswer(choice)}
+            <div className="confirm-choices-list" role="list" aria-label="快捷选项">
+              {data.pending_question.choices.map((choice, idx) => (
+                <div
+                  key={`${choice}-${idx}`}
+                  className={`confirm-choice-row${answer === choice ? ' is-selected' : ''}`}
+                  role="listitem"
                 >
-                  {choice}
-                </button>
+                  <span
+                    className="confirm-choice-text"
+                    title={canWrite ? '点击填入下方输入框，也可拖选复制' : '可拖选复制'}
+                    onClick={() => {
+                      if (!canWrite) return;
+                      if (window.getSelection()?.toString()) return;
+                      setAnswer(choice);
+                    }}
+                  >
+                    {choice}
+                  </span>
+                  <div className="confirm-choice-actions">
+                    <button
+                      type="button"
+                      className="secondary btn-sm"
+                      data-testid={`confirm-choice-copy-${idx}`}
+                      onClick={() => void handleCopyKey(`choice-${idx}`, choice)}
+                    >
+                      {copiedKey === `choice-${idx}` ? '已复制' : '复制'}
+                    </button>
+                    {canWrite && (
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        data-testid={`confirm-choice-submit-${idx}`}
+                        disabled={busy}
+                        onClick={() => void submitAnswerText(choice)}
+                      >
+                        {busy ? '正在提交…' : '按此续跑'}
+                      </button>
+                    )}
+                  </div>
+                </div>
               ))}
             </div>
           )}
@@ -518,6 +650,7 @@ export function DynamicDetail({
                   ) : (
                     <span className="detail-read-pill is-warn">
                       双读存疑 {data.review_diff.conflicts?.length || 1} 项
+                      {hasUnconfirmedConflicts ? '（未经人工确认，按建模读数执行）' : ''}
                     </span>
                   )
                 ) : (
@@ -545,6 +678,23 @@ export function DynamicDetail({
                 提示 <b>{data.user_hint}</b>
               </span>
             )}
+            {isAutoVariant && autoSelectedPn && (
+              <span className="detail-auto-variant-wrap" title={autoVariantTitle}>
+                <span className="detail-auto-variant-badge" data-testid="auto-variant-badge">
+                  自动选型 <b>{autoSelectedPn}</b>
+                </span>
+                {canRerunHint && (
+                  <button
+                    type="button"
+                    className="text-button sha-copy-btn"
+                    data-testid="rerun-change-variant-btn"
+                    onClick={() => openRerunPopover()}
+                  >
+                    改选型号重跑
+                  </button>
+                )}
+              </span>
+            )}
           </div>
         </div>
 
@@ -559,54 +709,72 @@ export function DynamicDetail({
               <VersionFiles version={data.version} compact />
             </>
           )}
-          {canRerun && (
+          {(canRerunModels || (canRerunHint && (isAutoVariant || rerunOpen))) && (
             <div className="rerun-popover-wrap" ref={rerunPopoverRef}>
-              <button
-                type="button"
-                className="secondary btn-sm"
-                aria-expanded={rerunOpen}
-                onClick={() => setRerunOpen((v) => !v)}
-              >
-                换模型重跑 ▾
-              </button>
+              {canRerunModels && (
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  aria-expanded={rerunOpen}
+                  onClick={() => toggleRerunPopover()}
+                >
+                  换模型重跑 ▾
+                </button>
+              )}
               {rerunOpen && (
                 <div className="rerun-popover" role="dialog" aria-label="换模型重跑">
-                  <label>
-                    建模模型
-                    <select value={rerunProfileId} onChange={(e) => setRerunProfileId(e.target.value)} disabled={busy}>
-                      <option value="">使用当前默认供应商</option>
-                      {enabledProfiles.map((p) => (
-                        <option key={p.id} value={String(p.id)}>
-                          {p.name}（{p.model_name} · {p.model_family}）{p.is_default ? ' · 默认' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    评审模型（须与建模不同源）
-                    <select
-                      aria-label="重跑评审模型"
-                      value={rerunReviewerValue}
-                      onChange={(e) => setRerunReviewerValue(e.target.value)}
-                      disabled={busy}
-                    >
-                      <option value="">
-                        {defaultReviewer
-                          ? `跟随默认评审（${defaultReviewer.provider_name} · ${defaultReviewer.model_family}）`
-                          : '不使用评审模型（未设默认）'}
-                      </option>
-                      <option value="none">本次不指定评审模型</option>
-                      {enabledProfiles.map((p) => {
-                        const opt = evaluateReviewerOption(p, effectiveRerunFamily);
-                        return (
-                          <option key={p.id} value={String(p.id)} disabled={opt.disabled}>
-                            {p.name}（{p.model_name} · {p.model_family}）{opt.suffix}
+                  {canRerunModels && (
+                    <>
+                      <label>
+                        建模模型
+                        <select value={rerunProfileId} onChange={(e) => setRerunProfileId(e.target.value)} disabled={busy}>
+                          <option value="">使用当前默认供应商</option>
+                          {enabledProfiles.map((p) => (
+                            <option key={p.id} value={String(p.id)}>
+                              {p.name}（{p.model_name} · {p.model_family}）{p.is_default ? ' · 默认' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        评审模型（须与建模不同源）
+                        <select
+                          aria-label="重跑评审模型"
+                          value={rerunReviewerValue}
+                          onChange={(e) => setRerunReviewerValue(e.target.value)}
+                          disabled={busy}
+                        >
+                          <option value="">
+                            {defaultReviewer
+                              ? `跟随默认评审（${defaultReviewer.provider_name} · ${defaultReviewer.model_family}）`
+                              : '不使用评审模型（未设默认）'}
                           </option>
-                        );
-                      })}
-                    </select>
+                          <option value="none">本次不指定评审模型</option>
+                          {enabledProfiles.map((p) => {
+                            const opt = evaluateReviewerOption(p, effectiveRerunFamily);
+                            return (
+                              <option key={p.id} value={String(p.id)} disabled={opt.disabled}>
+                                {p.name}（{p.model_name} · {p.model_family}）{opt.suffix}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                  <label>
+                    目标型号提示（可选）
+                    <input
+                      type="text"
+                      data-testid="rerun-user-hint-input"
+                      value={rerunUserHint}
+                      onChange={(e) => setRerunUserHint(e.target.value)}
+                      placeholder="例如：WLU3F0-1811G1190（留空则自动选型）"
+                      maxLength={1000}
+                      disabled={busy}
+                    />
                   </label>
-                  {rerunConflict && (
+                  {canRerunModels && rerunConflict && (
                     <p className="rerun-error" role="alert">
                       {rerunConflict}
                     </p>
@@ -614,7 +782,8 @@ export function DynamicDetail({
                   <button
                     type="button"
                     className="btn-sm"
-                    disabled={busy || Boolean(rerunConflict)}
+                    data-testid="rerun-submit-btn"
+                    disabled={busy || Boolean(canRerunModels && rerunConflict)}
                     onClick={() => void rerunWithModel()}
                   >
                     {busy ? '正在提交…' : '确认重跑'}
