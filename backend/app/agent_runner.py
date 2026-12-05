@@ -352,6 +352,22 @@ def render_acceptance_report(
             f"- 读图规格：读图 v{reading_spec.get('version', 1)}（修订原因：`{reading_spec.get('revision_reason', 'initial_read')}`；"
             f"矢量坐标校准 {cal.get('vector_calibrated', 0)}/{cal.get('total', 0)}；尺寸出处 {src_txt}）"
         )
+        vs = reading_spec.get("variant_selection")
+        if isinstance(vs, dict) and vs.get("mode") == "auto":
+            sel = str(vs.get("selected") or (reading_spec.get("part_number") or {}).get("value") or part_number).strip()
+            basis = str(vs.get("basis") or "未说明").strip()
+            cands = [str(c).strip() for c in (vs.get("candidates") or []) if str(c or "").strip()]
+            cands_txt = " / ".join(cands) if cands else "无"
+            lines.append(
+                f"- 系列图自动选型：`{sel}`（依据：{basis}；候选：{cands_txt}）——模型推断，如需其他型号请在任务详情『改选型号重跑』"
+            )
+        conf_hist = [h for h in (reading_spec.get("confirmation_history") or []) if isinstance(h, dict)]
+        if conf_hist:
+            for idx, item in enumerate(conf_hist, 1):
+                rnd = int(item.get("round") or idx)
+                q_txt = str(item.get("question") or "").strip() or "（无记录）"
+                a_txt = str(item.get("answer") or "").strip()
+                lines.append(f"- 人工确认记录 #{rnd}：问 {q_txt} / 答 {a_txt}")
     if validation.get("engineering_checks"):
         lines.append("- 物理合理性校验：通过（无悬空部件、无严重实体互穿）")
     ia = validation.get("internal_audit") or {}
@@ -415,6 +431,36 @@ def render_acceptance_report(
                     lines.append(
                         f"| `{it['id']}` {it['desc']} | {it.get('modeling_value')} | {it.get('reviewer_value')} | `{it.get('status')}` |"
                     )
+            raw_conflicts = [c for c in (review_diff.get("conflicts") or []) if isinstance(c, dict)]
+            if raw_conflicts:
+                dims_by_id = {
+                    str(d.get("id")): d
+                    for d in ((reading_spec or {}).get("dimensions") or [])
+                    if isinstance(d, dict)
+                }
+                pn_confirmed = str(((reading_spec or {}).get("part_number") or {}).get("source") or "") == "user_confirmed"
+                unconfirmed_conflicts = []
+                for c in raw_conflicts:
+                    cid = str(c.get("id") or "")
+                    if cid == "part_number":
+                        if pn_confirmed:
+                            continue
+                    elif cid in dims_by_id and dims_by_id[cid].get("source") == "user_confirmed":
+                        continue
+                    unconfirmed_conflicts.append(c)
+                if unconfirmed_conflicts:
+                    lines.append("")
+                    lines.append(
+                        f"- 以下 {len(unconfirmed_conflicts)} 项双读分歧未经人工确认，按建模读数执行："
+                    )
+                    for c in unconfirmed_conflicts:
+                        cid = c.get("id") or "unknown"
+                        cdesc = c.get("desc") or ""
+                        mval = c.get("modeling_value")
+                        rval = c.get("reviewer_value")
+                        note = c.get("note") or c.get("detail") or ""
+                        suffix = f"（{note}）" if note else ""
+                        lines.append(f"  - `{cid}` {cdesc}：建模 `{mval}` vs 评审 `{rval}`{suffix}")
         else:
             lines.append("- 未绑定异家族评审模型，本次未执行二次盲读（仅单模型读图/建模）。")
 

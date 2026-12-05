@@ -785,6 +785,133 @@ def test_confirmation_choices_required_in_schema():
     assert "choices" in SYSTEM_PROMPT
 
 
+def test_acceptance_report_auto_variant_and_unconfirmed_conflicts():
+    from app.agent_runner import render_acceptance_report
+
+    base_val = {
+        "solids": 1,
+        "part_labels": {"housing": "壳体"},
+        "triangles_by_part": {"housing": 10},
+        "checks": [{"label": "L", "expected": 10, "measured": 10.0, "tolerance": 0.1}],
+        "notes": [],
+    }
+
+    # 1. Auto variant + unconfirmed review conflict + user_specified PN + confirmation_history
+    rep = render_acceptance_report(
+        part_number="B200528F0-23211A101",
+        title="双排母座",
+        filename="b200528f0.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation=base_val,
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+        reading_spec={
+            "version": 1,
+            "revision_reason": "initial_read",
+            "part_number": {"value": "B200528F0-23211A101", "source": "inferred"},
+            "calibration_summary": {"vector_calibrated": 1, "low_confidence_vision": 0, "not_applicable": 0, "total": 1},
+            "parts": [{"part_id": "housing", "source": "drawing"}],
+            "dimensions": [{"id": "D1", "desc": "总长", "source": "drawing"}],
+            "variant_selection": {
+                "mode": "auto",
+                "selected": "B200528F0-23211A101",
+                "candidates": ["B200528F0-23211A101", "B200528F0-21611A101"],
+                "basis": "主视图绘制双排 32 针",
+            },
+            "confirmation_history": [
+                {"round": 1, "question": "缺本体高度，请确认？", "answer": "本体高 2.8mm"}
+            ],
+        },
+        review_diff={
+            "status": "disputed",
+            "reviewer_model": "deepseek-flash",
+            "reviewer_family": "deepseek",
+            "part_number_diff": {
+                "modeling_value": "B200528F0-23211A101",
+                "reviewer_value": "B200528F0-2XX1XXX01",
+                "status": "user_specified",
+            },
+            "item_diffs": [
+                {"id": "D1", "desc": "总长", "modeling_value": 32.0, "reviewer_value": 34.0, "status": "disputed"}
+            ],
+            "conflicts": [
+                {"id": "D1", "desc": "总长", "modeling_value": 32.0, "reviewer_value": 34.0, "note": "读数差异"}
+            ],
+        },
+    ).decode("utf-8")
+    assert "系列图自动选型" in rep
+    assert "B200528F0-23211A101" in rep
+    assert "主视图绘制双排 32 针" in rep
+    assert "B200528F0-21611A101" in rep
+    assert "改选型号重跑" in rep
+    assert "用户指定型号（未参与双读判定）" in rep
+    assert "以下 1 项双读分歧未经人工确认，按建模读数执行" in rep
+    assert "D1" in rep
+    assert "缺本体高度，请确认？" in rep and "本体高 2.8mm" in rep
+
+    # 2. When conflict IS user_confirmed, do NOT claim unconfirmed
+    rep_confirmed = render_acceptance_report(
+        part_number="P-OK",
+        title="测试件",
+        filename="ok.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation=base_val,
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+        reading_spec={
+            "version": 2,
+            "revision_reason": "user_confirmed",
+            "part_number": {"value": "P-OK", "source": "drawing"},
+            "calibration_summary": {"vector_calibrated": 1, "low_confidence_vision": 0, "not_applicable": 0, "total": 1},
+            "parts": [{"part_id": "housing", "source": "drawing"}],
+            "dimensions": [{"id": "D1", "desc": "总长", "source": "user_confirmed"}],
+        },
+        review_diff={
+            "status": "disputed",
+            "reviewer_model": "deepseek-flash",
+            "reviewer_family": "deepseek",
+            "item_diffs": [
+                {"id": "D1", "desc": "总长", "modeling_value": 32.0, "reviewer_value": 34.0, "status": "disputed"}
+            ],
+            "conflicts": [
+                {"id": "D1", "desc": "总长", "modeling_value": 32.0, "reviewer_value": 34.0}
+            ],
+        },
+    ).decode("utf-8")
+    assert "未经人工确认" not in rep_confirmed
+
+    # 3. Negative regression: no reviewer still shows 未执行二次盲读
+    rep_no_rev = render_acceptance_report(
+        part_number="P-NOREV",
+        title="无评审件",
+        filename="norev.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation=base_val,
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+        reading_spec={
+            "version": 1,
+            "revision_reason": "initial_read",
+            "part_number": {"value": "P-NOREV", "source": "drawing"},
+            "calibration_summary": {"vector_calibrated": 1, "low_confidence_vision": 0, "not_applicable": 0, "total": 1},
+            "parts": [{"part_id": "housing", "source": "drawing"}],
+            "dimensions": [{"id": "D1", "desc": "总长", "source": "drawing"}],
+        },
+        review_diff=None,
+    ).decode("utf-8")
+    assert "未执行二次盲读" in rep_no_rev
+
+
+
 
 
 
