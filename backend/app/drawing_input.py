@@ -522,3 +522,118 @@ def prepare_drawing(source_bytes: bytes, *, filename: str, source_kind: str | No
         pages=pages,
         page_images=page_images,
     )
+
+
+MAX_ATTACHMENT_PDF_PAGES = 4
+MAX_ATTACHMENT_TEXT_CHARS = 6000
+
+
+@dataclass
+class PreparedAttachment:
+    index: int
+    attachment_id: int
+    filename: str
+    note: str | None
+    page_images: dict[str, bytes]
+    text: str
+    truncated_pages: int
+
+
+def prepare_attachments(
+    items: list[dict[str, Any]],
+    bodies: dict[bytes, bytes],
+    *,
+    skipped: list[dict[str, Any]] | None = None,
+    max_pdf_pages: int = MAX_ATTACHMENT_PDF_PAGES,
+) -> list[PreparedAttachment]:
+    """Render supplementary attachments (PDF first N pages / resized images); skip corrupt ones safely."""
+    prepared: list[PreparedAttachment] = []
+    for idx, item in enumerate(items or [], 1):
+        att_id = int(item.get("id") or 0)
+        filename = str(item.get("filename") or f"attachment-{idx}")
+        note_raw = item.get("note")
+        note = str(note_raw).strip() if note_raw is not None and str(note_raw).strip() else None
+        sha = item.get("sha")
+        sha_key = bytes(sha) if isinstance(sha, (bytes, bytearray)) else None
+        raw_bytes = bodies.get(sha_key) if sha_key is not None else None
+        if not raw_bytes:
+            if skipped is not None:
+                skipped.append({"index": idx, "attachment_id": att_id, "filename": filename, "reason": "附件字节内容缺失"})
+            continue
+
+        try:
+            source_kind = str(item.get("source_kind") or "").strip().lower()
+            is_pdf = source_kind == "pdf" or raw_bytes.startswith(b"%PDF-")
+            if is_pdf:
+                from app.pdf import extract_pdf
+
+                checkpoint = extract_pdf(raw_bytes)
+                all_pages = checkpoint.get("pages") or []
+                kept_pages = all_pages[: max(1, int(max_pdf_pages))]
+                truncated = max(0, len(all_pages) - len(kept_pages))
+                page_images: dict[str, bytes] = {}
+                text_parts: list[str] = []
+                with TemporaryDirectory(prefix="prep-att-pdf-") as tmp:
+                    pdf_path = Path(tmp, "attachment.pdf")
+                    pdf_path.write_bytes(raw_bytes)
+                    for page_entry in kept_pages:
+                        pnum = int(page_entry["number"])
+                        raw_png = subprocess.run(
+                            [
+                                "pdftoppm",
+                                "-f",
+                                str(pnum),
+                                "-l",
+                                str(pnum),
+                                "-cropbox",
+                                "-singlefile",
+                                "-r",
+                                "180",
+                                "-png",
+                                str(pdf_path),
+                            ],
+                            check=True,
+                            capture_output=True,
+                            timeout=45,
+                        ).stdout
+                        overview, _, _ = _resize_png(raw_png, MAX_OVERVIEW_EDGE)
+                        page_images[f"att-{idx}-p{pnum}"] = overview
+                        ptxt = str(page_entry.get("text") or "").strip()
+                        if ptxt:
+                            text_parts.append(ptxt)
+                if not page_images:
+                    raise ValueError("PDF 附件未能渲染出页面")
+                combined_text = "\n\n".join(text_parts)[:MAX_ATTACHMENT_TEXT_CHARS]
+                prepared.append(
+                    PreparedAttachment(
+                        index=idx,
+                        attachment_id=att_id,
+                        filename=filename,
+                        note=note,
+                        page_images=page_images,
+                        text=combined_text,
+                        truncated_pages=truncated,
+                    )
+                )
+            else:
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    img.verify()
+                overview, _, _ = _resize_png(raw_bytes, MAX_OVERVIEW_EDGE)
+                prepared.append(
+                    PreparedAttachment(
+                        index=idx,
+                        attachment_id=att_id,
+                        filename=filename,
+                        note=note,
+                        page_images={f"att-{idx}-p1": overview},
+                        text="",
+                        truncated_pages=0,
+                    )
+                )
+        except Exception as exc:
+            if skipped is not None:
+                skipped.append({"index": idx, "attachment_id": att_id, "filename": filename, "reason": str(exc)[:300]})
+            continue
+
+    return prepared
+
