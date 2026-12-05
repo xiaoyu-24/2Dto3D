@@ -4,7 +4,7 @@ export type DrawingImageItem = {
   key: string;
   label: string;
   shortLabel: string;
-  kind: 'page' | 'zoom';
+  kind: 'page' | 'zoom' | 'attachment';
   url: string;
 };
 
@@ -240,7 +240,9 @@ export function DrawingViewer({
           <button
             key={item.key}
             type="button"
-            className={`dv-thumb ${activeItem.key === item.key ? 'is-active' : ''}`}
+            className={`dv-thumb ${activeItem.key === item.key ? 'is-active' : ''} ${item.kind === 'attachment' ? 'is-attachment' : ''}`}
+            data-image-key={item.key}
+            data-image-kind={item.kind}
             title={item.label}
             aria-pressed={activeItem.key === item.key}
             onClick={() => onSelect(item.key)}

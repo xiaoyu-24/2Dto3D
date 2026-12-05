@@ -4964,6 +4964,12 @@ pre {
   color: #047857;
 }
 
+.detail-source-badge.is-user_supplied {
+  background: #f3e8ff;
+  border-color: #7c3aed;
+  color: #6d28d9;
+}
+
 .detail-source-badge.is-inferred {
   background: #fffbeb;
   border: 1px dashed #d97706;
@@ -4986,6 +4992,12 @@ pre {
   background: rgba(16, 185, 129, 0.18);
   border-color: #34d399;
   color: #6ee7b7;
+}
+
+.preview-dark-backdrop .detail-source-badge.is-user_supplied {
+  background: rgba(139, 92, 246, 0.22);
+  border-color: #a78bfa;
+  color: #ddd6fe;
 }
 
 .preview-dark-backdrop .detail-source-badge.is-inferred {
@@ -5023,4 +5035,179 @@ pre {
 
 .preview-actions {
   flex-wrap: wrap;
+}
+
+/* Task detail supplements card */
+.supplements-card {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.supplements-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.supplements-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.supplements-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.supplements-running-notice {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid #fcd34d;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12px;
+}
+
+.supplements-sub-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.supplements-notes-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.supplements-notes-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.supplements-notes-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 68px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.supplements-notes-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.supplements-att-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.supplements-att-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+}
+
+.supplements-att-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.supplements-att-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.supplements-att-note {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.supplements-att-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.supplements-add-att-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.supplements-add-att-row input[type='text'] {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.supplements-add-att-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.supplements-add-att-btn.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
+.dv-thumb.is-attachment {
+  border-color: #c4b5fd;
+}
+
+.dv-thumb.is-attachment .dv-thumb-label {
+  color: #6d28d9;
+}
+
+.drawing-viewer.is-dark .dv-thumb.is-attachment .dv-thumb-label {
+  color: #ddd6fe;
 }

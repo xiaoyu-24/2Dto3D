@@ -12,6 +12,7 @@ import {
   formatNum,
   getSourceBadgeMeta,
   normalizeBbox,
+  parseAttachmentRef,
   VERIFY_STATUS_META,
   type IndependentVerification,
   type IndependentVerifyItem,
@@ -50,6 +51,16 @@ type ReviewConflict = {
   crop_image_key?: string | null;
 };
 
+type AttachmentMeta = {
+  id: number;
+  filename: string;
+  source_kind: string;
+  byte_size: number;
+  note: string | null;
+  sha256: string;
+  created_at: string | null;
+};
+
 type DynamicDetailData = {
   task_id: number;
   filename: string;
@@ -59,6 +70,8 @@ type DynamicDetailData = {
   stage_state: string;
   attempts: number;
   user_hint: string | null;
+  user_notes: string | null;
+  attachments: AttachmentMeta[];
   part_number: string | null;
   title: string | null;
   profile_id: number | null;
@@ -115,8 +128,28 @@ type DynamicDetailData = {
 
 type DetailTab = 'images' | 'validation' | 'steps' | 'code';
 
+const MAX_DETAIL_ATTACHMENTS = 5;
+const MAX_DETAIL_ATTACHMENT_BYTES = 32 * 1024 * 1024;
+const MAX_DETAIL_NOTES_LEN = 4000;
+const MAX_DETAIL_ATT_NOTE_LEN = 200;
+const ALLOWED_ATT_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
+const ALLOWED_ATT_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
+
+function formatBytesCompact(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function isSupportedAttachmentFile(file: File): boolean {
+  const idx = file.name.lastIndexOf('.');
+  const ext = idx >= 0 ? file.name.slice(idx + 1).toLowerCase() : '';
+  return ALLOWED_ATT_EXTS.has(ext) || ALLOWED_ATT_MIMES.has(file.type);
+}
+
 const stepLabels: Record<string, string> = {
   prepared: '预处理',
+  attachment_skipped: '附件跳过',
   reading_started: '阶段 1·读图',
   reading_frozen: '读图规格冻结',
   reading_revised: '确认修订规格',
@@ -143,17 +176,28 @@ function stepTone(kind: string): string {
     kind === 'needs_confirmation' ||
     kind === 'truncated_retry' ||
     kind === 'tool_zoom_capped' ||
-    kind === 'review_conflicts_unconfirmed'
+    kind === 'review_conflicts_unconfirmed' ||
+    kind === 'attachment_skipped'
   ) return 'is-warn';
   return '';
 }
 
 function imageTitle(key: string): string {
-  return key.startsWith('page-') ? `原图第 ${key.slice(5)} 页` : `局部放大 ${key}`;
+  if (key.startsWith('page-')) return `原图第 ${key.slice(5)} 页`;
+  if (key.startsWith('att-')) {
+    const m = /^att-(\d+)-p(\d+)$/.exec(key);
+    return m ? `附件 ${m[1]} 第 ${m[2]} 页` : `附件 ${key}`;
+  }
+  return `局部放大 ${key}`;
 }
 
 function imageThumbLabel(key: string): string {
-  return key.startsWith('page-') ? `P${key.slice(5)}` : key.replace(/^zoom-/, 'Z');
+  if (key.startsWith('page-')) return `P${key.slice(5)}`;
+  if (key.startsWith('att-')) {
+    const m = /^att-(\d+)-p(\d+)$/.exec(key);
+    return m ? `附${m[1]}-P${m[2]}` : key.slice(0, 8);
+  }
+  return key.replace(/^zoom-/, 'Z');
 }
 
 async function copyText(text: string) {
@@ -208,6 +252,11 @@ export function DynamicDetail({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [editingNotes, setEditingNotes] = useState(false);
+  const [notesDraft, setNotesDraft] = useState('');
+  const [attNewNote, setAttNewNote] = useState('');
+  const [suppBusy, setSuppBusy] = useState(false);
+  const [suppError, setSuppError] = useState('');
   const initializedTaskRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const shaTimerRef = useRef<number | null>(null);
@@ -227,6 +276,11 @@ export function DynamicDetail({
     setRerunOpen(false);
     setNotice('');
     setError('');
+    setEditingNotes(false);
+    setNotesDraft('');
+    setAttNewNote('');
+    setSuppBusy(false);
+    setSuppError('');
     initializedTaskRef.current = null;
 
     let alive = true;
@@ -412,13 +466,107 @@ export function DynamicDetail({
     shaTimerRef.current = window.setTimeout(() => setCopiedSha(false), 2000);
   }
 
+  async function saveNotesOnly() {
+    if (suppBusy || !data || data.stage_state === 'running') return;
+    setSuppBusy(true);
+    setSuppError('');
+    setNotice('');
+    try {
+      await api(`/tasks/${taskId}/dynamic/notes`, {
+        method: 'PUT',
+        body: JSON.stringify({ user_notes: notesDraft }),
+      });
+      setEditingNotes(false);
+      setNotice('补充描述已保存，将在下次运行生效。');
+      setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
+    } catch (err) {
+      setSuppError((err as Error).message);
+    } finally {
+      setSuppBusy(false);
+    }
+  }
+
+  async function handleUploadAttachment(file: File | null) {
+    if (!file || suppBusy || !data || data.stage_state === 'running') return;
+    setSuppError('');
+    setNotice('');
+    const currentCount = data.attachments?.length ?? 0;
+    if (currentCount >= MAX_DETAIL_ATTACHMENTS) {
+      setSuppError(`单份图纸最多上传 ${MAX_DETAIL_ATTACHMENTS} 个补充附件`);
+      return;
+    }
+    if (!isSupportedAttachmentFile(file)) {
+      setSuppError(`不支持的附件格式：${file.name}（仅支持 PDF / PNG / JPG / WEBP）`);
+      return;
+    }
+    if (file.size > MAX_DETAIL_ATTACHMENT_BYTES) {
+      setSuppError(`单个补充附件不能超过 32 MiB：${file.name}`);
+      return;
+    }
+    setSuppBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      if (attNewNote.trim()) fd.append('note', attNewNote.trim());
+      await api(`/tasks/${taskId}/attachments`, {
+        method: 'POST',
+        body: fd,
+      });
+      setAttNewNote('');
+      setNotice('补充附件已保存，将在下次运行生效。');
+      setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
+    } catch (err) {
+      setSuppError((err as Error).message);
+    } finally {
+      setSuppBusy(false);
+    }
+  }
+
+  async function handleDeleteAttachment(attId: number) {
+    if (suppBusy || !data || data.stage_state === 'running') return;
+    setSuppBusy(true);
+    setSuppError('');
+    setNotice('');
+    try {
+      await api(`/tasks/${taskId}/attachments/${attId}`, { method: 'DELETE' });
+      setNotice('补充附件已移除，将在下次运行生效。');
+      setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
+    } catch (err) {
+      setSuppError((err as Error).message);
+    } finally {
+      setSuppBusy(false);
+    }
+  }
+
+  async function saveAndRerunWithSupplements() {
+    if (suppBusy || !data || data.stage_state === 'running') return;
+    setSuppBusy(true);
+    setSuppError('');
+    setError('');
+    setNotice('');
+    try {
+      const nextNotes = editingNotes ? notesDraft : (data.user_notes ?? '');
+      await api(`/tasks/${taskId}/dynamic/rerun`, {
+        method: 'POST',
+        body: JSON.stringify({ user_notes: nextNotes }),
+      });
+      setEditingNotes(false);
+      setNotice('已保存新补充资料并重新加入转化队列。');
+      setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
+    } catch (err) {
+      setSuppError((err as Error).message);
+    } finally {
+      setSuppBusy(false);
+    }
+  }
+
   const drawingItems: DrawingImageItem[] = useMemo(
     () =>
       (data?.image_keys ?? []).map((key) => ({
         key,
         label: imageTitle(key),
         shortLabel: imageThumbLabel(key),
-        kind: key.startsWith('page-') ? 'page' : 'zoom',
+        kind: key.startsWith('page-') ? 'page' : key.startsWith('att-') ? 'attachment' : 'zoom',
         url: `/api/tasks/${taskId}/dynamic/images/${key}`,
       })),
     [data?.image_keys, taskId],
@@ -795,6 +943,211 @@ export function DynamicDetail({
         </div>
       </div>
 
+      {/* 2.5 补充资料卡片 */}
+      <section className="supplements-card" aria-label="补充资料" data-testid="supplements-card">
+        <div className="supplements-card-head">
+          <div className="supplements-card-title-row">
+            <strong>补充资料</strong>
+            <span className="muted num">
+              附件 {data.attachments?.length ?? 0}/{MAX_DETAIL_ATTACHMENTS}
+            </span>
+          </div>
+          {canWrite && (
+            <div className="supplements-card-actions">
+              {!editingNotes && (
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  data-testid="supplements-edit-notes-btn"
+                  disabled={data.stage_state === 'running' || suppBusy}
+                  onClick={() => {
+                    setNotesDraft(data.user_notes ?? '');
+                    setEditingNotes(true);
+                    setSuppError('');
+                  }}
+                >
+                  编辑描述
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-sm"
+                data-testid="supplements-save-rerun-btn"
+                disabled={data.stage_state === 'running' || suppBusy}
+                onClick={() => void saveAndRerunWithSupplements()}
+              >
+                {suppBusy ? '正在提交…' : '保存并按新资料重跑'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {canWrite && data.stage_state === 'running' && (
+          <p className="supplements-running-notice" data-testid="supplements-running-notice" role="status">
+            任务执行中，修改将在下次运行生效，请等待本轮结束
+          </p>
+        )}
+
+        {suppError && (
+          <p className="error detail-banner" data-testid="supplements-error" role="alert">
+            {suppError}
+          </p>
+        )}
+
+        <div className="supplements-notes-block">
+          <div className="supplements-sub-label">用户描述</div>
+          {editingNotes && canWrite ? (
+            <div className="supplements-notes-editor">
+              <textarea
+                rows={3}
+                data-testid="supplements-notes-textarea"
+                value={notesDraft}
+                onChange={(e) => setNotesDraft(e.target.value)}
+                maxLength={MAX_DETAIL_NOTES_LEN}
+                placeholder="例如：法兰宽度以 12.5 为准；外被为黑色 PVC；只生成 4 针版……"
+                disabled={data.stage_state === 'running' || suppBusy}
+              />
+              <div className="supplements-notes-editor-foot">
+                <span className="draft-char-count num">
+                  {notesDraft.length} / {MAX_DETAIL_NOTES_LEN}
+                </span>
+                <div className="supplements-card-actions">
+                  <button
+                    type="button"
+                    className="secondary btn-sm"
+                    disabled={suppBusy}
+                    onClick={() => {
+                      setEditingNotes(false);
+                      setSuppError('');
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary btn-sm"
+                    data-testid="supplements-save-notes-btn"
+                    disabled={data.stage_state === 'running' || suppBusy}
+                    onClick={() => void saveNotesOnly()}
+                  >
+                    {suppBusy ? '正在保存…' : '保存描述'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <p
+              className={`supplements-notes-text ${data.user_notes ? '' : 'muted'}`}
+              data-testid="supplements-notes-display"
+            >
+              {data.user_notes || '暂无补充描述'}
+            </p>
+          )}
+        </div>
+
+        <div className="supplements-att-block">
+          <div className="supplements-sub-label">补充附件</div>
+          {data.attachments && data.attachments.length > 0 ? (
+            <ul className="supplements-att-list" data-testid="detail-att-list">
+              {data.attachments.map((att) => {
+                const contentUrl = `/api/tasks/${taskId}/attachments/${att.id}/content`;
+                const isPdf = att.source_kind === 'pdf';
+                return (
+                  <li key={att.id} className="supplements-att-item" data-testid={`detail-att-item-${att.id}`}>
+                    {isPdf ? (
+                      <span className="att-pdf-badge">PDF</span>
+                    ) : (
+                      <img className="att-thumb" src={contentUrl} alt={att.filename} loading="lazy" />
+                    )}
+                    <div className="supplements-att-info">
+                      <div className="supplements-att-name-row">
+                        <span className="draft-att-name" title={att.filename}>
+                          {att.filename}
+                        </span>
+                        <span className="file-queue-size">{formatBytesCompact(att.byte_size)}</span>
+                      </div>
+                      <div className={`supplements-att-note ${att.note ? '' : 'muted'}`}>
+                        {att.note || '无说明'}
+                      </div>
+                    </div>
+                    <div className="supplements-att-actions">
+                      <a
+                        className="action-chip"
+                        href={contentUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        data-testid={`detail-att-preview-${att.id}`}
+                      >
+                        预览
+                      </a>
+                      {canWrite && (
+                        <button
+                          type="button"
+                          className="secondary btn-sm"
+                          data-testid={`detail-att-delete-${att.id}`}
+                          disabled={data.stage_state === 'running' || suppBusy}
+                          onClick={() => void handleDeleteAttachment(att.id)}
+                        >
+                          删除
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="supplements-notes-text muted">暂无补充附件</p>
+          )}
+
+          {canWrite && (
+            <div className="supplements-add-att-row">
+              <input
+                type="text"
+                className="draft-att-note-input"
+                data-testid="detail-att-new-note"
+                value={attNewNote}
+                onChange={(e) => setAttNewNote(e.target.value)}
+                placeholder="新增附件说明（可选，≤200 字）"
+                maxLength={MAX_DETAIL_ATT_NOTE_LEN}
+                disabled={
+                  data.stage_state === 'running' ||
+                  suppBusy ||
+                  (data.attachments?.length ?? 0) >= MAX_DETAIL_ATTACHMENTS
+                }
+              />
+              <label
+                className={`secondary btn-sm supplements-add-att-btn ${
+                  data.stage_state === 'running' ||
+                  suppBusy ||
+                  (data.attachments?.length ?? 0) >= MAX_DETAIL_ATTACHMENTS
+                    ? 'is-disabled'
+                    : ''
+                }`}
+              >
+                <span>添加附件</span>
+                <input
+                  className="sr-only"
+                  type="file"
+                  data-testid="detail-att-file-input"
+                  accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                  disabled={
+                    data.stage_state === 'running' ||
+                    suppBusy ||
+                    (data.attachments?.length ?? 0) >= MAX_DETAIL_ATTACHMENTS
+                  }
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0] ?? null;
+                    e.target.value = '';
+                    void handleUploadAttachment(picked);
+                  }}
+                />
+              </label>
+            </div>
+          )}
+        </div>
+      </section>
+
       {/* 3. Sticky 页签栏 */}
       <div className="detail-tabs" role="tablist" aria-label="任务详情分区">
         <button
@@ -866,6 +1219,24 @@ export function DynamicDetail({
               const checkedPct = (iv.auto_checked_rate * 100).toFixed(1);
               const passPct = iv.auto_pass_rate !== null ? `${(iv.auto_pass_rate * 100).toFixed(1)}%` : 'N/A';
               const handleLocateOnDrawing = (it: IndependentVerifyItem) => {
+                if (String(it.source || '').trim().toLowerCase() === 'user_supplied') {
+                  setActiveHighlight(null);
+                  const attNo = parseAttachmentRef(it.ref);
+                  if (attNo !== null) {
+                    const attKey = `att-${attNo}-p1`;
+                    const targetKey = data.image_keys.includes(attKey)
+                      ? attKey
+                      : data.image_keys.find((k) => k.startsWith(`att-${attNo}-`));
+                    if (targetKey) {
+                      setNotice('');
+                      setActiveImage(targetKey);
+                      setActiveTab('images');
+                      return;
+                    }
+                  }
+                  setNotice('该项来自用户描述，无原图位置');
+                  return;
+                }
                 const pageNum = it.page || 1;
                 const pageKey = `page-${pageNum}`;
                 if (data.image_keys.includes(pageKey)) {
@@ -918,7 +1289,14 @@ export function DynamicDetail({
                           const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
                           const targetTxt = Array.isArray(it.of) ? it.of.join(', ') : (it.of || '无可靠零件对应');
                           const reasonText = (it.detail || it.reason || '').trim();
-                          const confLabel = it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测';
+                          const confLabel =
+                            srcMeta.kind === 'user_supplied'
+                              ? it.ref === 'notes'
+                                ? '用户描述'
+                                : it.ref?.startsWith('attachment:')
+                                  ? `附件 ${it.ref.slice('attachment:'.length)}`
+                                  : '用户资料'
+                              : `P${it.page || 1} · ${it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测'}`;
                           return (
                             <tr key={it.id} className={it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}>
                               <td>
@@ -933,7 +1311,7 @@ export function DynamicDetail({
                                 </span>
                               </td>
                               <td className="mono">
-                                P{it.page || 1} · {confLabel}
+                                {confLabel}
                               </td>
                               <td className={it.of ? 'mono' : 'muted'}>{targetTxt}</td>
                               <td className="num-col mono">{formatExpectedWithTol(it.expected, it.tol)}</td>
@@ -952,7 +1330,7 @@ export function DynamicDetail({
                                     type="button"
                                     className="secondary btn-sm"
                                     data-testid={`detail-locate-${it.id}`}
-                                    disabled={!hasImages}
+                                    disabled={!hasImages && srcMeta.kind !== 'user_supplied'}
                                     onClick={() => handleLocateOnDrawing(it)}
                                   >
                                     定位原图
