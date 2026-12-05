@@ -55,7 +55,7 @@ type AttachmentMeta = {
   id: number;
   filename: string;
   source_kind: string;
-  byte_size: number;
+  byte_count?: number | null;
   note: string | null;
   sha256: string;
   created_at: string | null;
@@ -135,10 +135,12 @@ const MAX_DETAIL_ATT_NOTE_LEN = 200;
 const ALLOWED_ATT_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
 const ALLOWED_ATT_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 
-function formatBytesCompact(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+function formatBytesCompact(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return '';
+  const n = Number(bytes);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
 function isSupportedAttachmentFile(file: File): boolean {
@@ -1064,7 +1066,9 @@ export function DynamicDetail({
                         <span className="draft-att-name" title={att.filename}>
                           {att.filename}
                         </span>
-                        <span className="file-queue-size">{formatBytesCompact(att.byte_size)}</span>
+                        {att.byte_count != null && (
+                          <span className="file-queue-size">{formatBytesCompact(att.byte_count)}</span>
+                        )}
                       </div>
                       <div className={`supplements-att-note ${att.note ? '' : 'muted'}`}>
                         {att.note || '无说明'}

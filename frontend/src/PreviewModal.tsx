@@ -605,7 +605,7 @@ export function PreviewModal({
                   </span>
                 ) : (
                   <span className="preview-linkage-ok">
-                    已联动 P{selectedItem.page} · 3D 高亮{' '}
+                    {linkageNotice ? '3D 高亮 ' : `已联动 P${selectedItem.page} · 3D 高亮 `}
                     <code className="mono">
                       {(lastHighlightResult?.matched?.length
                         ? lastHighlightResult.matched
