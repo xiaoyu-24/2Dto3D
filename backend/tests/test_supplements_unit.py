@@ -59,7 +59,10 @@ def test_validate_attachment_types_and_size_limits():
 def test_nginx_body_limit_fits_drawing_plus_attachments():
     import re
 
-    nginx_conf = (Path(__file__).resolve().parents[2] / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+    nginx_path = Path(__file__).resolve().parents[2] / "frontend" / "nginx.conf"
+    if not nginx_path.is_file():
+        pytest.skip("frontend/nginx.conf not mounted in backend-only test container")
+    nginx_conf = nginx_path.read_text(encoding="utf-8")
     m = re.search(r"client_max_body_size\s+(\d+)\s*([mMgG])\s*;", nginx_conf)
     assert m is not None, "client_max_body_size missing from frontend/nginx.conf"
     size_mb = int(m.group(1)) * (1024 if m.group(2).lower() == "g" else 1)
