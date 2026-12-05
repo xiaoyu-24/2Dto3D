@@ -1,7 +1,7 @@
 # 提案与实施方案：阶段 3A —— 零件身份约定（Part Identity Contract）
 
 - **日期**：2026-12-02
-- **状态**：待审批开工（路线第 3 步首个独立子阶段）
+- **状态**：已完成并合入 `origin/dev`（`f61914b`，`20261202-190339-convert` `part_manifest` 20/20 合规）
 - **变更类型**：CAD 作业契约与沙箱校验增强 + 建模提示词与验收报告升级 + 评测打分精确 ID 匹配升级（不改数据库、不改业务 API 路由、不改前端、不改权限）
 - **前置基础**：阶段 0（单工作区合并）、阶段 1（冻结测试集与基线）、阶段 2A（通用几何内部自查与 `/build` 阻塞门禁，`20261202-165144-convert`：20/20 发布、图纸未示项 80%、图纸标注项 94%、未匹配 3 项）
 - **关联文档**：[2d-to-3d-accuracy-roadmap.md](../../2d-to-3d-accuracy-roadmap.md)、[2026-12-02-accuracy-roadmap-implementation.md](2026-12-02-accuracy-roadmap-implementation.md)

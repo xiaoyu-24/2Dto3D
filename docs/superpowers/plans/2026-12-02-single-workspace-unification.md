@@ -1,7 +1,7 @@
 # 提案与实施方案：取消多项目，合并为单一全局工作区
 
 - **日期**：2026-12-02
-- **状态**：待实施审批（用户已确认核心方案：方案 A + 全局三角色 + 评测批次 `is_eval` 轻量标记）
+- **状态**：已完成并合入 `origin/dev`（`f61914b`，迁移 `012_single_workspace` 已同步上线）
 - **变更类型**：数据库迁移 + 后端权限/路由重构 + 前端界面去项目化 + 评测采集脚本适配
 - **定位**：作为准确性改进路线第 1 步 `convert` 续跑的**前置重构**；完成后，原项目 1 中已配置的 `公司的GPT`（`gpt-6.2-astra`）直接成为全局模型供应商，第 1 步可立即接续跑完 20 张图纸的全流程对照基线。
 - **关联文档**：[2d-to-3d-accuracy-roadmap.md](../../2d-to-3d-accuracy-roadmap.md)、[2026-12-02-accuracy-roadmap-implementation.md](2026-12-02-accuracy-roadmap-implementation.md)

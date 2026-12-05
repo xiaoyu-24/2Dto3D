@@ -1,13 +1,20 @@
-# 机械图纸批量转 3D 平台（DeepSeek + CadQuery）
+# 机械图纸批量转 3D 平台（多模态大模型 + CadQuery）
 
-基于 `drawing-to-html` 技能与 DeepSeek 多模态视觉+工具推理的批量机械图纸转 3D Web 平台。支持批量上传 **PDF / PNG / JPG / WEBP** 机械图纸，由后台 Worker 自动驱动 DeepSeek 读图、局部放大核对、动态编写 CadQuery 2.8.0 实体脚本，在无外网隔离容器中导出封闭实体 **STEP**、独立回读校验尺寸，并生成可离线交互的单文件 **3D HTML** 与 **验收报告**。
+基于 `drawing-to-html` 技能、读写分离双读校验与无外网 CadQuery 2.8.0 隔离执行器的批量机械图纸转 3D Web 平台。支持批量上传 **PDF / PNG / JPG / WEBP** 机械图纸，经过矢量坐标校准读图、跨家族评审模型零泄漏二次盲读、人工确认修订、动态实体建模与平台独立 STEP 验收，最终交付可离线交互的单文件 **3D HTML**、封闭实体 **STEP** 与溯源 **验收报告**（FCStd 不纳入交付、验收或发布范围）。
+
+> **后续开发速览**：完整模块地图、领域契约与下一步扩展前提请先阅读 [平台架构与开发交接指南](docs/architecture-and-handoff.md)；历次准确率演进与实测数据见 [准确性改进六步方案](docs/2d-to-3d-accuracy-roadmap.md)；评测脚本用法见 [eval/README.md](eval/README.md)。
 
 ## 核心特性
 
-1. **网页端 DeepSeek 模型配置（仅项目管理员 `admin`）**：支持在页面配置 Anthropic 兼容（`/v1/messages`）或 OpenAI 兼容（`/v1/chat/completions`）协议、Base URL、模型名、API Key（服务端对称加密存储、仅脱敏回显）、思考模式与最大自修复步数，并内置一键多模态连通性探针测试。
-2. **任意图纸动态建模闭环**：不再依赖写死模板；DeepSeek 通过受控工具（`get_drawing_text`、`zoom_region`、`build_and_verify_cad`、`request_user_confirmation`）自主精读图纸、编写建模代码并在校验报错时自动迭代修复。
-3. **无网隔离 CAD 执行器（`cad-runner`）**：内置 `cadquery==2.8.0` 与 `drawing-to-html` 的 `build_cad.py` 及离线 Three.js 查看器，运行在 `internal: true` 无外网 Docker 网络、只读根文件系统和非 root（UID 65534）沙箱中，无需宿主机手工另启 CAD 进程。
-4. **批量任务管理与在线 3D 预览**：支持多图批量上传、批次幂等防重、失败项局部重试、缺尺寸人工确认续跑、网页内安全沙箱 3D 交互预览，以及单件（HTML / STEP / 验收报告）与批量 ZIP 下载。
+1. **单一全局工作区与三角色权限**：取消多项目隔离（旧 `/api/projects*` 接口返回 `410 Gone`），统一为全局 `admin` / `operator` / `reader` 三角色与 `own`/`all` 数据范围；评测批次自动标记 `is_eval=TRUE` 并在日常工作台与成品库默认隐藏。
+2. **多模型供应商与按次跨家族评审校验（仅全局 `admin` 可见）**：支持配置多套 OpenAI 兼容或 Anthropic 兼容协议供应商（密钥对称加密存储、脱敏回显、连通性探针），可分别指定全局默认建模模型与不同家族的默认评审模型，并在前端、API（HTTP 422）与 Worker 三级拦截同源盲读。
+3. **读写分离、零泄漏盲读与平台独立门禁（默认 `READING_PIPELINE_MODE=gate`）**：
+   - 预处理利用 `pdftotext` 提取矢量坐标并与旋转渲染页对齐；
+   - 阶段 1 建模模型先冻结带出处的 `reading_spec`（含自洽校验与矢量坐标校准）；
+   - 阶段 2 不同源评审模型仅看脱敏描述与红框裁切盲读关键项，出现分歧或自洽冲突进入人工确认升版 `v2`；
+   - 阶段 3 建模只读消费冻结规格并声明 `PART_MANIFEST`（13 个规范角色与实体数契约）；
+   - 阶段 4 在无网 `cad-runner` 中依次执行 STEP 回读、零件清单校验、2A 通用几何内部自查（防悬空/插针脱芯/严重穿插）与 3C 平台独立 5 态校验（未通过直接退回自修；可在 `.env` 中设 `READING_PIPELINE_MODE=shadow` 一键回退旁路模式）。
+4. **审核页面尺寸、原图与 3D 双向联动**：在分屏预览与任务详情中并列呈现四类出处徽章（`图纸事实` / `已审核规则` / `人工确认` / `模型推断`）、期望/公差/实测与原因；点击检查项同步跨页定位原图 `bbox` 并高亮 3D 对应零件，一键切换「外观 / 内部视图」（隐藏外包覆或剖切透视），无可靠零件对应时明确标记、绝不猜测高亮；离线导出 HTML 保持 `default-src 'none'` 零外网请求。
 
 ## 本地运行
 
@@ -19,29 +26,50 @@ docker compose ps
 ```
 
 访问 <http://localhost:8080>，使用 `.env` 中的管理员账号登录：
-1. 进入左侧 **「模型配置」** 填写并测试 DeepSeek API Key / 模型名（若已在 `.env` 中配置 `DEEPSEEK_API_KEY` 则自动作为回退可用）。
-2. 进入 **「批量转化任务」** 批量上传 PDF 或图片图纸，等待后台自动转化完成后即可在页面 **「预览 3D」** 或下载 `.html` / `.step` / `.md` 验收报告与批量 ZIP。
+1. 进入左侧 **「模型配置」** 配置并测试默认建模供应商；如需启用跨家族二次盲读，再新增 1 个不同家族供应商并设为 **「默认评审」**。
+2. 进入 **「工作台」** 批量上传 PDF 或图片图纸，转化完成后即可在分屏中 **「预览 3D / 审核联动」**，或下载离线 `.html` / `.step` / `.md` 验收报告与批量 ZIP。
 
 ## 主要接口
 
-所有写操作（`POST` / `PUT` / `PATCH` / `DELETE`）均要求同源会话 Cookie 与 `X-Requested-With: drawing-web`。
+所有写操作（`POST` / `PUT` / `PATCH` / `DELETE`）均要求同源会话 Cookie 与 `X-Requested-With: drawing-web`。原 `/api/projects*` 多项目路由已统一下线返回 `410 Gone`。
 
 | 接口 | 权限 | 用途 |
 |---|---|---|
-| `GET /api/projects/{id}/model-profiles` | 项目成员 | 查看项目已配置的多套模型供应商（仅 `admin` 可见地址与脱敏密钥） |
-| `POST / PUT / DELETE /api/projects/{id}/model-profiles` | 仅 `admin` | 新增、编辑、删除多套模型供应商（支持 OpenAI 兼容与 Anthropic 兼容协议） |
-| `POST /api/projects/{id}/model-profiles/{pid}/activate` | 仅 `admin` | 一键切换项目默认激活供应商 |
-| `POST /api/projects/{id}/model-profiles/test` | 仅 `admin` | 执行多模态视觉+工具连通性实测探针 |
-| `POST /api/batches/{id}/files` | `operator` / `admin` | 批量上传图纸（`workflow=dynamic` 支持 PDF/PNG/JPG/WEBP、可选 `profile_id` 与 `user_hint`） |
-| `GET /api/tasks/{id}/dynamic` | 项目成员 | 查询动态转化步骤轨迹、局部放大图、STEP 回读校验表与生成源码 |
-| `POST /api/tasks/{id}/dynamic/confirm` | `operator` / `admin` | 回答缺尺寸/多型号待确认问题并自动续跑 |
-| `POST /api/tasks/{id}/dynamic/rerun` | `operator` / `admin` | 切换另一套已配置的模型供应商重新生成 3D（用于横向对比） |
-| `GET /api/artifacts/{id}-html/preview` | 项目成员 | 在线安全沙箱预览离线单文件 3D HTML（`connect-src 'none'`） |
-| `GET /api/artifacts/{id}/download` / `POST /api/projects/{id}/zip` | 项目成员 | 下载离线 HTML / STEP / 验收报告或批量打包 ZIP |
+| `GET /api/model-profiles` | 全局成员 | 查询已配置模型供应商列表（非管理员隐藏配置导航与密钥/地址） |
+| `POST / PUT / DELETE /api/model-profiles` | 仅 `admin` | 新增、编辑、删除全局模型供应商（OpenAI / Anthropic 兼容协议） |
+| `POST /api/model-profiles/{pid}/activate` | 仅 `admin` | 切换全局默认建模供应商 |
+| `POST /api/model-profiles/{pid}/activate-reviewer` / `DELETE /api/model-profiles/default-reviewer` | 仅 `admin` | 设置或清除全局默认评审供应商 |
+| `POST /api/model-profiles/test` | 仅 `admin` | 执行多模态视觉+工具连通性实测探针 |
+| `GET / POST / PATCH /api/admin/users` | 仅 `admin` | 全局成员账号、角色（`admin`/`operator`/`reader`）与范围（`own`/`all`）管理 |
+| `POST /api/batches` & `POST /api/batches/{id}/files` | `operator` / `admin` | 创建批次并批量上传图纸（支持 `workflow=dynamic`、`profile_id`、`reviewer_profile_id`、`user_hint`、`is_eval`） |
+| `GET /api/tasks/{id}/dynamic` | 全局成员（受 `own`/`all` 约束） | 查询转化轨迹、读图规格版本、双读差异、独立校验 5 态表与建模源码 |
+| `POST /api/tasks/{id}/dynamic/confirm` / `rerun` | `operator` / `admin` | 人工确认冲突升版 `v2` 续跑，或切换建模/评审模型重新生成 |
+| `GET /api/versions` & `GET /api/versions/{id}/drawing` | 全局成员（受 `own`/`all` 约束） | 查询成品库与分屏审核所需的原图页、`part_manifest`、`independent_verification` 与双读元数据 |
+| `GET /api/artifacts/{id}-html/preview` | 全局成员（受 `own`/`all` 约束） | 安全沙箱预览离线单文件 3D HTML（支持 `cad3d:` 被动联动协议） |
+| `GET /api/artifacts/{id}/download` & `POST /api/zip` | 全局成员（受 `own`/`all` 约束） | 下载离线 HTML / STEP / 验收报告或批量打包 ZIP |
 
 ## 自动化测试
 
 ```powershell
-$env:M12_PDF_PATH = 'D:/desktop/测试文件.pdf'
-docker compose -f compose.yaml -f compose.test.yaml run --rm tests python -m pytest --ignore=tests/test_cad_runner_unit.py -v
+# 1. 宿主机 CAD / 评测 / 读图单测（需本地 CadQuery 环境）
+$env:PYTHONPATH = "backend"
+python -m pytest --noconftest --basetemp=output/tmp-pytest `
+  backend/tests/test_cad_runner_unit.py `
+  backend/tests/test_internal_audit_unit.py `
+  backend/tests/test_independent_verify_unit.py `
+  backend/tests/test_agent_runner_unit.py `
+  backend/tests/test_eval_score_unit.py `
+  backend/tests/test_reading_spec_and_review_unit.py -v
+
+# 2. 容器后端全量集成测试
+$env:M12_PDF_PATH = "D:/desktop/测试文件.pdf"
+docker compose -f compose.yaml -f compose.test.yaml run --rm tests `
+  python -m pytest -v -p no:cacheprovider `
+  --ignore=tests/test_cad_runner_unit.py `
+  --ignore=tests/test_eval_score_unit.py `
+  --ignore=tests/test_internal_audit_unit.py `
+  --ignore=tests/test_independent_verify_unit.py
+
+# 3. 前端类型检查与生产构建
+npm --prefix frontend run build
 ```

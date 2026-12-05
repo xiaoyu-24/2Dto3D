@@ -1,7 +1,7 @@
 # 提案与实施方案：阶段 6（路线第 6 步）—— 审核页面尺寸、原图与 3D 联动
 
 - **日期**：2026-12-04
-- **状态**：已完成（2026-12-04；前置本地保底提交 `51f4a2b` 已落盘，阶段 6 4 项最小改动全部落地，宿主机 `65 passed`、容器 `120 passed, 10 skipped`、前端构建 `0`、Microsoft Edge 6 场景 E2E 全通过，改动留在 `feat/eval-testset` 待授权提交）
+- **状态**：已完成并合入 `origin/dev` 且同步上线（`d002a63`；宿主机 `65 passed`、容器 `120 passed, 10 skipped`、前端构建 `0`、Microsoft Edge 6 场景 E2E 全通过）
 - **变更类型**：
   - 离线 3D 查看器新增被动 `postMessage` 联动桥与无条件零件索引（[cad_runner/assets/viewer.html](../../../cad_runner/assets/viewer.html)）
   - 版本图纸接口增量返回独立校验、零件清单与读图/盲审元数据（[backend/app/m2_versions.py](../../../backend/app/m2_versions.py)）

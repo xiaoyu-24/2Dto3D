@@ -1,7 +1,7 @@
 # 提案与实施方案：阶段 3C-Gate —— 收口最后两项误杀/假分歧并正式启用 `READING_PIPELINE_MODE=gate`
 
 - **日期**：2026-12-04
-- **状态**：已完成（2026-12-04；TDD 全部 3 项最小改动落地，宿主机 `63 passed`、容器 `118 passed, 10 skipped`、前端构建 `0`、Edge 4 场景全通过、20 图默认 `gate` 实测见 [gate_3c_report.md](../../../output/eval/20261204-220351-convert/gate_3c_report.md)，本地待统一提交）
+- **状态**：已完成并合入 `origin/dev` 且同步上线（`51f4a2b`；宿主机 `63 passed`、容器 `118 passed, 10 skipped`、前端构建 `0`、Edge 4 场景全通过、20 图默认 `gate` 实测见 [gate_3c_report.md](../../../output/eval/20261204-220351-convert/gate_3c_report.md)）
 - **变更类型**：CAD 省略视图角色感知与主缆段径向修正（`harness_view.py` + `build_cad.py`）+ 盲审 ID 大小写归一与缺项补全重试（`reading_review.py`）+ 默认门禁开关切换 `shadow → gate`（`compose.yaml` + `agent_runner.py`）；**不改数据库结构**（仍为 `014_reading_spec_verify`）、**不改外部 API 路径与前端交互**
 - **前置基础**：本地保底提交 `f61914b`（阶段 0–3C-Shadow）+ 阶段 3C-v2 收敛实测 [shadow_3c_report.md](../../../output/eval/20261203-092902-convert/shadow_3c_report.md)（独立 STEP 校验已实现 `verified_fail=0`、`unmatched=0`、`missing_drawing_parts=0`、`63/63=100%`；料号跨家族盲审 `20/20=100%`、`reviewer_error=0`；容器 `113 passed`、宿主机 `55 passed`）
 - **关联文档**：[2d-to-3d-accuracy-roadmap.md](../../2d-to-3d-accuracy-roadmap.md)、[2026-12-03-reading-spec-v2-convergence.md](2026-12-03-reading-spec-v2-convergence.md)

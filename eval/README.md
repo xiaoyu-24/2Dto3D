@@ -7,7 +7,10 @@
 | 路径 | 内容 | 进仓库 |
 |---|---|---|
 | `eval/score.py` | 打分脚本，用 CadQuery 2.8 环境运行 | 是 |
-| `eval/run.py` | 收集转换结果，然后调用打分脚本 | 是 |
+| `eval/run.py` | 收集转换结果（支持双模型 `--profile` / `--reviewer-profile`），然后调用打分脚本 | 是 |
+| `eval/crosscheck.py` | 跨家族评审模型盲读核对标准答案草稿 | 是 |
+| `eval/audit_internal.py` | 阶段 2A 通用几何内部自查离线批跑脚本 | 是 |
+| `eval/make_negatives.py` | 构造 5 类注入故障 STEP 的负例回归脚本 | 是 |
 | `eval/cases/<用例>.json` | 标准答案 | 否，只存本地 |
 | `eval/drawings/<sha256>.<pdf 或 png>` | 图纸原件 | 否，只存本地 |
 | `output/eval/<时间>-<模式>/` | 每次运行的结果、`results.json` 和 `report.md` | 否 |
@@ -25,8 +28,8 @@ python eval/run.py existing
 把全部图纸重新上传到全局工作区转换后打分。这一步会消耗模型 token，20 张图纸一轮约 120 万输入 token。系统已合并为单一全局工作区（见[单工作区合并提案](../docs/superpowers/plans/2026-12-02-single-workspace-unification.md)）：`convert` 模式可按 `--profile <id>` 或 `--profile-name <名称>`（未传时取全局默认启用配置）直接选用全局模型供应商，上传前先执行跨家族前置校验，批次自动标为 `is_eval=TRUE`（日常工作台与成品库默认隐藏，勾选「显示评测记录」可查看）：
 
 ```powershell
-python eval/run.py convert --profile <全局模型配置id> --strict-cross-family
-# 或按名称指定：
+python eval/run.py convert --profile <全局建模模型id> --reviewer-profile <不同家族评审模型id> --strict-cross-family
+# 或按名称指定建模模型（省略 --reviewer-profile 时使用全局默认评审或无盲读）：
 python eval/run.py convert --profile-name 公司的GPT --strict-cross-family
 ```
 

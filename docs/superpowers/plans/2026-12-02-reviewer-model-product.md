@@ -1,7 +1,7 @@
 # 提案与实施方案：阶段 3B —— 产品内评审模型配置与逐次不同源校验
 
 - **日期**：2026-12-02
-- **状态**：已完成本地实现与全量验证（2026-12-02，未提交；路线第 3 步第二个独立子阶段）
+- **状态**：已完成并合入 `origin/dev`（`f61914b`，迁移 `013_reviewer_model` 已同步上线）
 - **变更类型**：数据库迁移（`013_reviewer_model`）+ 后端模型家族公共模块与供应商/上传/重跑 API 扩展 + 前端管理员侧双模型选择与展示（不改动现有 CAD 建模主循环，评审模型二次盲读在阶段 3C 接入）
 - **前置基础**：阶段 0（单工作区合并，`012_single_workspace`）、阶段 1（冻结测试集与基线）、阶段 2A（几何内部自查门禁）、阶段 3A（零件身份约定，`20261202-190339-convert`：20/20 发布、`part_manifest` 100%、图纸标注 99%、未匹配 0）
 - **关联文档**：[2d-to-3d-accuracy-roadmap.md](../../2d-to-3d-accuracy-roadmap.md)、[2026-12-02-accuracy-roadmap-implementation.md](2026-12-02-accuracy-roadmap-implementation.md)

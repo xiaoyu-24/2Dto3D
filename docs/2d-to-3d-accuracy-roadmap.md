@@ -1,6 +1,6 @@
 # 2D 图纸转 3D：准确性改进六步方案
 
-**进度快照：2026-12-04。前置阶段 0（单工作区合并）、第 1 步（`20261202-122412-convert` 基线）、第 2 步 2A 通用几何内部自查及 `/build` 阻塞门禁（`20261202-165144-convert`）、第 3 步全部子阶段（3A、3B、3C-Shadow 已本地提交 `f61914b`；3C-v2 + 3C-Gate 默认启用 `READING_PIPELINE_MODE=gate` 已本地保底提交 `51f4a2b`，未推送、未部署线上），以及第 6 步 **审核页面尺寸、原图与 3D 联动**（后端版本图纸接口增量返回独立校验/清单/读图元数据、离线 3D 查看器安全被动 `cad3d:` `postMessage` 桥与无条件零件索引、原图跨页像素锁定 `bbox` 高亮、外观/内部视图一键切换、四类出处徽章与 `DynamicDetail` ↔ `PreviewModal` 双向联动；宿主机 `65 passed`、容器 `120 passed, 10 skipped`、`npm run build` 0、Microsoft Edge 6 场景 E2E 全通过）均已完成实施与全量验证。阶段 6 改动留在分支 `feat/eval-testset` 工作区（未提交、未推送、未部署线上），待用户审查；第 2B 步投影比对及第 4、5 步未开工。** 本文保存整体方案和恢复工作的入口，不代表后续功能已获实施审批。本文只描述方案，执行由实施方按各步验收条件进行；详细架构、数据结构、文件改动清单与验收门禁见[总体实施方案](superpowers/plans/2026-12-02-accuracy-roadmap-implementation.md)。
+**进度快照：2026-12-05。前置阶段 0（单工作区合并，`012_single_workspace`）、第 1 步（`20261202-122412-convert` 基线）、第 2 步 2A 通用几何内部自查及 `/build` 阻塞门禁（`20261202-165144-convert`）、第 3 步全部子阶段（3A、3B `013_reviewer_model`、3C-Shadow `014_reading_spec_verify`、3C-v2 与 3C-Gate 默认启用 `READING_PIPELINE_MODE=gate`）以及第 6 步 **审核页面尺寸、原图与 3D 联动**（宿主机 `65 passed`、容器 `120 passed, 10 skipped`、`npm run build` 0、Microsoft Edge 6 场景 E2E 全通过）已全部完成、合并并推送至 `origin/dev`（提交 `f61914b`、`51f4a2b`、`d002a63`），且已同步部署至线上演示环境（迁移至 `014_reading_spec_verify`，默认 `READING_PIPELINE_MODE=gate`）。后续开发速览与现行模块地图见[平台架构与开发交接指南](architecture-and-handoff.md)；第 2B 步投影比对及第 4、5 步未开工。** 本文保存整体方案和历史验证轨迹，不代表后续未开工功能已获实施审批；详细架构蓝图见[总体实施方案](superpowers/plans/2026-12-02-accuracy-roadmap-implementation.md)。
 
 ## 方案评审决定（2026-12-02）
 
@@ -78,13 +78,13 @@ flowchart LR
 
 | 步骤 | 交付目标 | 当前状态 |
 |---|---|---|
-| 0. 取消多项目、合并为单一全局工作区（前置） | 合并现有项目与模型供应商、统一全局三角色、评测批次 `is_eval` 默认隐藏 | 已完成并本地提交 `f61914b`（`012_single_workspace`、全局三角色与路由、`410 Gone` 下线多项目、前端开关与徽标、`eval/run.py`、`msedge` E2E 全部通过；未推送） |
-| 1. 测试集和准确率指标 | 评审模型交叉核对的答案、可重复评分、含负例的可比较基线 | 已完成并本地提交 `f61914b`（11 项单测 + 5 类负例回归 + 20 份答案 `deepseek-flash` 盲读冻结 + `20261202-existing-crosschecked` 重算 + `20261202-122412-convert` 全流程 20/20 `gpt-6.2-astra` 基线） |
-| 2. 内部自查和投影比对 | 几何检查发现悬空、漏件和穿插；投影辅助发现缺特征和方向错误 | **2A 通用内部自查 + `/build` 阻塞门禁已完成并本地提交 `f61914b`**（[internal_audit.py](../cad_runner/scripts/internal_audit.py)、[build_cad.py](../cad_runner/scripts/build_cad.py)、[agent_runner.py](../backend/app/agent_runner.py)、[audit_internal.py](../eval/audit_internal.py)；宿主机 37 项单测与容器 90 项回归全通过；接入 `/build` 后 `20261202-165144-convert` 实测 `20/20` 通过、图纸未示项 `2/8 (25%) → 8/10 (80%)`；未推送）；2B 暂未开工 |
-| 3. 零件身份约定、带出处读图、自动校验和覆盖检查 | 零件 ID 贯穿读图到交付；关键尺寸和结构从原图到验收可追溯 | **全部子阶段（3A/3B/3C-Shadow `f61914b`；3C-v2 + 3C-Gate `51f4a2b`）已完成本地保底提交并默认启用 `READING_PIPELINE_MODE=gate`**（[3C-Gate 提案](superpowers/plans/2026-12-04-stage-3c-gate-readiness.md)；20 图实测 [gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)：`17 published / 2 nc / 1 fail`、盲审 `19/20` 一致、尺寸项 `71/71=100%`、缺项假分歧 `0/20`、独立 STEP 校验 `66/66=100%` (`verified_fail=0`, `unmatched=0`)；保留 `.env` 一键回退 `shadow`；未推送） |
-| 4. 规则库和修正闭环 | 经审核的纠正可复用，冲突可追踪 | 推迟，样本量足够后再启动 |
-| 5. 常见系列参数化生成器 | 同系列不同合法型号稳定生成，未知系列仍动态建模 | 未开工 |
-| 6. 审核页面尺寸与 3D 联动 | 在原图、实测值和对应零件之间定位 | **已完成实施与全量验证（待审阅提交）**（[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)；宿主机 `65 passed`、容器 `120 passed, 10 skipped`、`npm run build` 0、Microsoft Edge `channel="msedge"` 6 场景 E2E 全通过；改动留在 `feat/eval-testset` 未提交/推送/部署） |
+| 0. 取消多项目、合并为单一全局工作区（前置） | 合并现有项目与模型供应商、统一全局三角色、评测批次 `is_eval` 默认隐藏 | 已完成并合入 `origin/dev`（`f61914b`、`012_single_workspace`、全局三角色与路由、`410 Gone` 下线多项目、前端开关与徽标、`eval/run.py`、`msedge` E2E 全部通过） |
+| 1. 测试集和准确率指标 | 评审模型交叉核对的答案、可重复评分、含负例的可比较基线 | 已完成并合入 `origin/dev`（`f61914b`；11 项单测 + 5 类负例回归 + 20 份答案 `deepseek-flash` 盲读冻结 + `20261202-existing-crosschecked` 重算 + `20261202-122412-convert` 全流程 20/20 `gpt-6.2-astra` 基线） |
+| 2. 内部自查和投影比对 | 几何检查发现悬空、漏件和穿插；投影辅助发现缺特征和方向错误 | **2A 通用内部自查 + `/build` 阻塞门禁已完成并合入 `origin/dev`**（`f61914b`；[internal_audit.py](../cad_runner/scripts/internal_audit.py)、[build_cad.py](../cad_runner/scripts/build_cad.py)、[agent_runner.py](../backend/app/agent_runner.py)、[audit_internal.py](../eval/audit_internal.py)；`20261202-165144-convert` 实测 `20/20` 通过、图纸未示项 `2/8 (25%) → 8/10 (80%)`）；2B 暂未开工 |
+| 3. 零件身份约定、带出处读图、自动校验和覆盖检查 | 零件 ID 贯穿读图到交付；关键尺寸和结构从原图到验收可追溯 | **全部子阶段（3A/3B/3C-Shadow `f61914b`；3C-v2 + 3C-Gate `51f4a2b`）已完成、合入 `origin/dev` 并同步上线，默认启用 `READING_PIPELINE_MODE=gate`**（[3C-Gate 提案](superpowers/plans/2026-12-04-stage-3c-gate-readiness.md)；20 图实测 [gate_3c_report.md](../output/eval/20261204-220351-convert/gate_3c_report.md)：`17 published / 2 nc / 1 fail`、盲审 `19/20` 一致、尺寸项 `71/71=100%`、缺项假分歧 `0/20`、独立 STEP 校验 `66/66=100%` (`verified_fail=0`, `unmatched=0`)；保留 `.env` 一键回退 `shadow`） |
+| 4. 规则库和修正闭环 | 经审核的纠正可复用，冲突可追踪 | 推迟，待线上积累足够真实审核纠正样本后再启动 |
+| 5. 常见系列参数化生成器 | 同系列不同合法型号稳定生成，未知系列仍动态建模 | 未开工，待选定高频系列并补充 3–5 份完整选型表图纸后启动 |
+| 6. 审核页面尺寸与 3D 联动 | 在原图、实测值和对应零件之间定位 | **已完成、合入 `origin/dev` 并同步上线（`d002a63`）**（[阶段 6 提案](superpowers/plans/2026-12-04-stage-6-review-linkage.md)；宿主机 `65 passed`、容器 `120 passed, 10 skipped`、`npm run build` 0、Microsoft Edge `channel="msedge"` 6 场景 E2E 全通过） |
 
 ### 1. 测试集和准确率指标
 
@@ -293,5 +293,5 @@ flowchart LR
 
 - **顺序：** 先完成前置 0 步（取消多项目并合并为单一全局工作区），随即将第 1 步剩余的 `convert` 对照基线跑完；第 2 步先做几何自查旁路试验；第 3 步先提零件身份约定，再把评审模型与证据、独立校验接入流程；之后第 5、6 步，第 4 步待样本足够后再做。不用看到的少数样本直接定全局规则。
 - **风险与成本：** 投影比对能定位疑点，不能证明尺寸；目前包围盒、计数和组级接触也不能替代所有特征或接线检查。token 不设上限，但仍须记录每步的耗时、token、漏报、误报和人工复核量，作为是否启用到产品的依据。保留已知负例回归，避免靠缩小分母（包括把项标为存疑或未匹配）提高通过率。
-- **待确认事项：** 阶段 3C-v2 + 3C-Gate 已在 `feat/eval-testset` 本地保底提交（`51f4a2b`）；阶段 6（审核页面尺寸、原图与 3D 联动）已完成实现、全量测试与 Microsoft Edge 6 场景 E2E 验收，全部改动留在本地工作区等待用户审查后授权提交。阶段 5 参数化生成器（待选定高频系列并补充完整选型表图纸）、阶段 4 规则库（待样本量足够）、阶段 2B 投影定性比对试验（可选）与线上 GCP 部署均待后续另行授权。
-- **进度维护：** 每阶段完成或中断时更新本文的日期、状态表、验证命令与退出结果、未验证范围及可复跑产物位置。当前已完成前置 0、第 1、2A、3（3A/3B/3C-Gate）与第 6 步，等待用户审阅阶段 6 验收结果并决定提交与下一阶段计划。
+- **待确认事项：** 前置 0 步、第 1、2A、3（3A/3B/3C-Gate）与第 6 步已全部合并推送至 `origin/dev`（`d002a63`）并同步部署至线上演示环境（数据库迁移至 `014_reading_spec_verify`，默认 `READING_PIPELINE_MODE=gate`；如需开启线上跨家族二次盲读，管理员在模型配置中新增不同家族供应商并设为默认评审即可）。后续待按业务积累择机启动：第 5 步参数化生成器（需选定高频系列并补充 3–5 份带完整选型编码表的图纸）、第 4 步规则库（需积累足够真实审核纠正样本）及可选的第 2B 步投影定性比对试验；系统全貌与开发交接见[平台架构与开发交接指南](architecture-and-handoff.md)。
+- **进度维护：** 每阶段完成或中断时更新本文的日期、状态表、验证命令与退出结果、未验证范围及可复跑产物位置。本轮核心工程闭环（0 / 1 / 2A / 3 / 6）已完整收口上线，待后续业务反馈开启下一轮迭代。
