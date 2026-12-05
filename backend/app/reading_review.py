@@ -15,7 +15,7 @@ from app.model_family import detect_model_family
 PAREN_RE = re.compile(r"([（(])([^（）()]*?)([）)])")
 TOL_EXPR_RE = re.compile(r"(?:±|\+/-|\+\s*\d+(?:\.\d+)?\s*/\s*-\s*\d+(?:\.\d+)?)\s*\d*(?:\.\d+)?\s*(?:mm|MM|cm|m|°)?")
 NUMBER_UNIT_RE = re.compile(r"(?<![A-Za-z0-9._-])\d+(?:\.\d+)?\s*(?:mm|MM|cm|m|PCS|pcs|PIN|pin|芯|针|根)?(?![A-Za-z0-9._-])")
-PROVENANCE_RE = re.compile(r"\b(?:user_confirmed|drawing|inferred)\b", re.IGNORECASE)
+PROVENANCE_RE = re.compile(r"\b(?:user_confirmed|user_supplied|drawing|inferred)\b", re.IGNORECASE)
 
 REVIEWER_SYSTEM_PROMPT = """你是一位独立的机械图纸盲读评审专家。
 请**只根据**附图（整页图纸与标红框的局部放大图 `review-crop-*`）中可见的真实图面标注，独立读取料号与关键几何指标，严禁猜测或编造。
@@ -32,7 +32,7 @@ REVIEWER_SYSTEM_PROMPT = """你是一位独立的机械图纸盲读评审专家�
 def select_key_review_items(reading_spec: dict[str, Any], *, max_items: int = 8) -> dict[str, Any]:
     """Select part_number + up to `max_items` high-value verifiable dimensions for blind review."""
     pn = reading_spec.get("part_number") or {}
-    include_pn = bool(str(pn.get("value") or "").strip())
+    include_pn = bool(str(pn.get("value") or "").strip()) and pn.get("source") != "user_supplied"
 
     eligible = [
         d

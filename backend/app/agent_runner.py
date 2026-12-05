@@ -336,6 +336,8 @@ def render_acceptance_report(
     reading_spec: dict[str, Any] | None = None,
     review_diff: dict[str, Any] | None = None,
     reviewer_model_name: str | None = None,
+    user_notes: str | None = None,
+    attachments: list[Any] | None = None,
 ) -> bytes:
     lines = [
         f"# 3D 转化验收报告 · {part_number}",
@@ -408,6 +410,68 @@ def render_acceptance_report(
                 for w in warnings[:5]
             )
             lines.append(f"- 几何重叠预警（未阻断）：{warn_desc}")
+
+    notes_clean = str(user_notes or "").strip()
+    att_list = list(attachments or [])
+    user_supplied_items: list[tuple[str, str, str | None]] = []
+    if isinstance(reading_spec, dict):
+        pn_obj = reading_spec.get("part_number")
+        if isinstance(pn_obj, dict) and pn_obj.get("source") == "user_supplied" and str(pn_obj.get("value") or "").strip():
+            user_supplied_items.append(
+                ("part_number", f"图号/料号 `{str(pn_obj['value']).strip()}`", pn_obj.get("ref"))
+            )
+        for p in reading_spec.get("parts") or []:
+            if isinstance(p, dict) and p.get("source") == "user_supplied":
+                user_supplied_items.append(
+                    (
+                        str(p.get("part_id") or "part"),
+                        f"部件 {p.get('label') or p.get('part_id')}（expected_solids={p.get('expected_solids', '—')}）",
+                        p.get("ref"),
+                    )
+                )
+        for d in reading_spec.get("dimensions") or []:
+            if isinstance(d, dict) and d.get("source") == "user_supplied":
+                desc = str(d.get("desc") or d.get("id") or "")
+                val = d.get("value")
+                unit = str(d.get("unit") or "").strip()
+                val_txt = f"（期望 {val:g} {unit}）".replace(" ）", "）") if isinstance(val, (int, float)) else ""
+                user_supplied_items.append((str(d.get("id") or "D"), f"{desc}{val_txt}", d.get("ref")))
+
+    if notes_clean or att_list or user_supplied_items:
+        lines += ["", "## 用户补充资料", ""]
+        if notes_clean:
+            summary_txt = notes_clean[:300] + ("…" if len(notes_clean) > 300 else "")
+            lines.append(f"- 用户描述摘要：{summary_txt}")
+        else:
+            lines.append("- 用户描述：无")
+        if att_list:
+            lines += [
+                "",
+                "| # | 文件名 | 说明 | 页数 | 被忽略页数 |",
+                "|---:|---|---|---:|---:|",
+            ]
+            for idx, att in enumerate(att_list, 1):
+                if isinstance(att, dict):
+                    fname = str(att.get("filename") or f"attachment-{idx}")
+                    anote = str(att.get("note") or "").strip() or "—"
+                    pcount = int(att.get("page_count") if att.get("page_count") is not None else len(att.get("page_images") or {}))
+                    trunc = int(att.get("truncated_pages") or 0)
+                else:
+                    fname = str(getattr(att, "filename", f"attachment-{idx}"))
+                    anote = str(getattr(att, "note", None) or "").strip() or "—"
+                    pcount = len(getattr(att, "page_images", None) or {})
+                    trunc = int(getattr(att, "truncated_pages", 0) or 0)
+                lines.append(f"| {idx} | `{fname}` | {anote} | {pcount} | {trunc} |")
+        else:
+            lines.append("- 补充附件：无")
+        if user_supplied_items:
+            lines.append("")
+            lines.append(f"- 以下 {len(user_supplied_items)} 项来自用户资料，未参与盲读：")
+            for item_id, item_desc, item_ref in user_supplied_items:
+                ref_label = f"来源 `{item_ref}`" if item_ref else "来源 `user_supplied`"
+                lines.append(f"  - `{item_id}` {item_desc}（{ref_label}）")
+        else:
+            lines.append("- 未检出标注为 `user_supplied` 的规格项。")
 
     iv = validation.get("independent_verification")
     if reading_spec is not None or review_diff is not None or iv is not None:

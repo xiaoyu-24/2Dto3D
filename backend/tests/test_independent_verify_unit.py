@@ -449,3 +449,82 @@ def checks(parts):
     assert short_gate["ok"] is False
     assert "D_PIN_LEN" in (short_gate["error"] + short_gate.get("stderr", ""))
 
+
+def test_user_supplied_dimension_is_measured_like_drawing():
+    from cad_runner.scripts.independent_verify import verify_against_reading_spec
+
+    # 1. Missing user_supplied part & unmatched user_supplied dim block just like drawing
+    spec_missing = _sample_reading_spec(body_len=48.0)
+    spec_missing["parts"] = [
+        {
+            "part_id": "flange",
+            "label": "安装法兰",
+            "role": "plate",
+            "expected_solids": 1,
+            "source": "user_supplied",
+            "ref": "notes",
+            "page": 1,
+            "bbox": None,
+            "bbox_confidence": "not_applicable",
+        }
+    ]
+    spec_missing["dimensions"] = [
+        {
+            "id": "D_FLANGE_W",
+            "desc": "法兰短边总宽",
+            "value": 12.5,
+            "tol": [-0.2, 0.2],
+            "measure": "extent",
+            "rank": "mid",
+            "of": "flange",
+            "source": "user_supplied",
+            "ref": "notes",
+            "page": 1,
+            "bbox": None,
+            "bbox_confidence": "not_applicable",
+        }
+    ]
+    spec_missing["technical_notes"] = []
+    res_missing = verify_against_reading_spec({}, spec_missing, mode="gate")
+    assert "flange" in res_missing["part_manifest_diff"]["missing_drawing_parts"]
+    assert res_missing["blocking_failures"] >= 2
+    assert res_missing["items"][0]["source"] == "user_supplied"
+    assert res_missing["items"][0]["ref"] == "notes"
+
+    # 2. Real CadQuery geometry measurement for user_supplied dim (pass and fail + ref preserved)
+    if CAD_PYTHON.is_file():
+        from cad_runner.sandbox import run_cad_job
+
+        spec_real = _sample_reading_spec(body_len=48.0)
+        spec_real["parts"][0]["source"] = "user_supplied"
+        spec_real["parts"][0]["ref"] = "attachment:1"
+        spec_real["dimensions"][0]["source"] = "user_supplied"
+        spec_real["dimensions"][0]["ref"] = "notes"
+        spec_real["dimensions"][0]["value"] = 48.0
+
+        pass_res = run_cad_job(
+            _job_source(body_len=48.0, add_extra_inferred=False),
+            python_executable=str(CAD_PYTHON),
+            timeout_seconds=90,
+            require_part_manifest=True,
+            reading_spec=spec_real,
+            independent_verify_mode="gate",
+        )
+        assert pass_res["ok"] is True, pass_res
+        d_ext = next(i for i in pass_res["validation"]["independent_verification"]["items"] if i["id"] == "D_EXT")
+        assert d_ext["status"] == "verified_pass"
+        assert d_ext["source"] == "user_supplied"
+        assert d_ext["ref"] == "notes"
+
+        fail_res = run_cad_job(
+            _job_source(body_len=40.0, add_extra_inferred=False),
+            python_executable=str(CAD_PYTHON),
+            timeout_seconds=90,
+            require_part_manifest=True,
+            reading_spec=spec_real,
+            independent_verify_mode="gate",
+        )
+        assert fail_res["ok"] is False
+        assert "D_EXT" in (fail_res["error"] + fail_res.get("stderr", ""))
+
+

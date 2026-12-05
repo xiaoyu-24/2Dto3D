@@ -18,10 +18,11 @@ def test_build_drawing_items_from_dynamic_manifest():
             "page-2": "bb" * 32,
             "zoom-1": "cc" * 32,
             "confirm-1": "dd" * 32,
+            "att-1-p1": "ee" * 32,
         },
     }
     items = _drawing_items_from_dynamic(42, manifest)
-    assert [i["key"] for i in items] == ["page-1", "page-2", "zoom-1", "confirm-1"]
+    assert [i["key"] for i in items] == ["page-1", "page-2", "zoom-1", "confirm-1", "att-1-p1"]
     assert items[0] == {
         "key": "page-1",
         "label": "原图第 1 页",
@@ -33,6 +34,13 @@ def test_build_drawing_items_from_dynamic_manifest():
     assert items[2]["short_label"] == "Z1"
     assert items[2]["url"] == "/api/tasks/42/dynamic/images/zoom-1"
     assert items[3]["kind"] == "zoom"
+    assert items[4] == {
+        "key": "att-1-p1",
+        "label": "附件 1 第 1 页",
+        "short_label": "附1-P1",
+        "kind": "attachment",
+        "url": "/api/tasks/42/dynamic/images/att-1-p1",
+    }
 
 
 def test_build_drawing_items_from_legacy_evidence():

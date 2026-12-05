@@ -1050,6 +1050,74 @@ def test_modeling_phase_receives_supplements_with_reference_only_prefix():
     assert sum(1 for b in first_content if isinstance(b, dict) and b.get("type") == "image") == 2
 
 
+def test_acceptance_report_lists_supplements_and_unreviewed_user_items():
+    from app.agent_runner import render_acceptance_report
+    from app.drawing_input import PreparedAttachment
+
+    base_val = {
+        "solids": 1,
+        "part_labels": {"housing": "壳体"},
+        "triangles_by_part": {"housing": 10},
+        "checks": [{"label": "L", "expected": 10, "measured": 10.0, "tolerance": 0.1}],
+        "notes": [],
+    }
+    long_note = "安装法兰短边总宽按 12.5 mm 建模（图纸 1.25 为笔误）。" + ("补充说明" * 90)
+    att_pdf = PreparedAttachment(
+        index=1,
+        attachment_id=101,
+        filename="spec_table.pdf",
+        note="订购编码表",
+        page_images={f"att-1-p{i}": b"png" for i in range(1, 5)},
+        text="code table",
+        truncated_pages=2,
+    )
+    reading_spec = {
+        "version": 1,
+        "revision_reason": "initial_read",
+        "part_number": {"value": "WLDBF0-1561G1208", "source": "drawing"},
+        "calibration_summary": {"vector_calibrated": 1, "low_confidence_vision": 0, "not_applicable": 1, "total": 2},
+        "parts": [
+            {"part_id": "housing", "label": "本体", "expected_solids": 1, "source": "drawing"},
+            {"part_id": "flange_bracket", "label": "附加法兰", "expected_solids": 1, "source": "user_supplied", "ref": "attachment:1"},
+        ],
+        "dimensions": [
+            {"id": "D1", "desc": "法兰短边总宽", "value": 12.5, "unit": "mm", "source": "user_supplied", "ref": "notes"},
+            {"id": "D2", "desc": "本体长度", "value": 48.0, "unit": "mm", "source": "drawing"},
+        ],
+    }
+
+    rep = render_acceptance_report(
+        part_number="WLDBF0-1561G1208",
+        title="连接器",
+        filename="sample.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation=base_val,
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+        reading_spec=reading_spec,
+        review_diff=None,
+        reviewer_model_name=None,
+        user_notes=long_note,
+        attachments=[att_pdf],
+    ).decode("utf-8")
+
+    assert "## 用户补充资料" in rep
+    assert "安装法兰短边总宽按 12.5 mm 建模" in rep
+    assert len(long_note) > 300 and (long_note[:300] + "…") in rep
+    assert "spec_table.pdf" in rep
+    assert "订购编码表" in rep
+    assert "| 4 | 2 |" in rep
+    assert "以下 2 项来自用户资料，未参与盲读" in rep
+    assert "flange_bracket" in rep and "attachment:1" in rep
+    assert "D1" in rep and "notes" in rep
+    # Negative regression: unconfigured reviewer still states 未执行二次盲读
+    assert "未执行二次盲读" in rep
+
+
+
 
 
 

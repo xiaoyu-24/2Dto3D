@@ -568,6 +568,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         reading_spec=reading_spec,
         review_diff=review_diff,
         reviewer_model_name=reviewer_config.model_name if reviewer_config else None,
+        user_notes=row["user_notes"],
+        attachments=prepared_attachments,
     )
     report_sha_hex = hashlib.sha256(report_bytes).hexdigest()
 

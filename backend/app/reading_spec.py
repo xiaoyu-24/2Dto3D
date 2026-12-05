@@ -30,7 +30,8 @@ VALID_PART_ROLES = frozenset(
     }
 )
 
-VALID_SOURCES = frozenset({"drawing", "user_confirmed", "inferred", "rule"})
+VALID_SOURCES = frozenset({"drawing", "user_confirmed", "user_supplied", "inferred", "rule"})
+_USER_REF_RE = re.compile(r"^(?:notes|attachment:[1-9]\d*)$")
 VALID_MEASURES = frozenset(
     {"extent", "single_solid_extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"}
 )
@@ -75,6 +76,15 @@ def _validate_source(raw: Any, default: str = "drawing", ctx: str = "字段") ->
     return val
 
 
+def _normalize_user_ref(raw: Any, source: str) -> str | None:
+    if source != "user_supplied" or raw is None:
+        return None
+    val = str(raw).strip()
+    if not val or not _USER_REF_RE.fullmatch(val):
+        return None
+    return val
+
+
 def _page_info(drawing: PreparedDrawing | None, page: int) -> dict[str, Any]:
     if drawing is None or not drawing.pages:
         return {}
@@ -90,6 +100,8 @@ def _calibrate_entry(
     source: str,
     drawing: PreparedDrawing | None,
 ) -> tuple[list[float] | None, str, str | None]:
+    if source == "user_supplied":
+        return None, "not_applicable", None
     norm_approx = _normalize_bbox(approx_bbox)
     if source == "inferred" and norm_approx is None:
         return None, "not_applicable", None
@@ -370,7 +382,7 @@ def normalize_and_validate_reading_spec(
     pn_page = max(1, min(max_page, int(pn_obj.get("page") or 1)))
     pn_box, pn_conf, pn_matched = _calibrate_entry(pn_val or None, pn_obj.get("bbox"), pn_page, pn_src, drawing)
     if not pn_val:
-        pn_conf = "not_applicable" if pn_src == "inferred" else "low_confidence_vision"
+        pn_conf = "not_applicable" if pn_src in ("inferred", "user_supplied") else "low_confidence_vision"
     part_number = {
         "value": pn_val,
         "source": pn_src,
@@ -379,6 +391,9 @@ def normalize_and_validate_reading_spec(
         "bbox_confidence": pn_conf,
         "matched_text": pn_matched,
     }
+    pn_ref = _normalize_user_ref(pn_obj.get("ref"), pn_src)
+    if pn_ref is not None:
+        part_number["ref"] = pn_ref
 
     title = str(raw_spec.get("title") or "").strip()
     unit = str(raw_spec.get("unit") or "mm").strip() or "mm"
@@ -436,6 +451,9 @@ def normalize_and_validate_reading_spec(
             "bbox_confidence": pconf,
             "matched_text": pmatched,
         }
+        p_ref = _normalize_user_ref(rp.get("ref"), src)
+        if p_ref is not None:
+            entry["ref"] = p_ref
         parts.append(entry)
         parts_by_id[pid] = entry
 
@@ -569,6 +587,9 @@ def normalize_and_validate_reading_spec(
         }
         if rd.get("reason"):
             entry["reason"] = str(rd["reason"]).strip()
+        d_ref = _normalize_user_ref(rd.get("ref"), src)
+        if d_ref is not None:
+            entry["ref"] = d_ref
         dimensions.append(entry)
 
     # technical_notes
@@ -797,9 +818,10 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
         "- 部件清单（建模 PART_MANIFEST 须覆盖所有 source=drawing/user_confirmed/user_supplied 部件，并补充必要的内部线芯/绝缘层等 inferred 部件）：",
     ]
     for p in spec.get("parts") or []:
+        ref_txt = f" | ref={p['ref']}" if p.get("ref") else ""
         lines.append(
             f"  - `{p['part_id']}`: label={p['label']} | role={p['role']} | "
-            f"expected_solids={p['expected_solids']} | source={p['source']}"
+            f"expected_solids={p['expected_solids']} | source={p['source']}{ref_txt}"
         )
     lines.append("- 尺寸与几何约束清单：")
     for d in spec.get("dimensions") or []:
@@ -807,9 +829,10 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
         val_txt = f"{d['value']:g} [{tol[0]:+g}, {tol[1]:+g}]" if d.get("value") is not None else "（存在/接触约束）"
         to_txt = f" -> {d['to']}" if d.get("to") else ""
         rank_txt = f" ({d['rank']})" if d.get("rank") else ""
+        ref_txt = f" | ref={d['ref']}" if d.get("ref") else ""
         lines.append(
             f"  - {d['id']}: {d['desc']} | measure={d['measure']}{rank_txt} | of={d.get('of')}{to_txt} | "
-            f"value={val_txt} | source={d['source']} | bbox_conf={d.get('bbox_confidence')}"
+            f"value={val_txt} | source={d['source']}{ref_txt} | bbox_conf={d.get('bbox_confidence')}"
         )
     if spec.get("technical_notes"):
         lines.append("- 技术要求（需并在代码中核实工艺合理性，不计入自动包围盒通过数）：")

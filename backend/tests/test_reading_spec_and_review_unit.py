@@ -1091,6 +1091,142 @@ def test_confirmation_history_appended_on_v2():
     assert "旧格式答复" in format_reading_spec_for_modeling(legacy_spec)
 
 
+def test_user_supplied_source_valid_with_ref_and_no_vector_calibration():
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"] = {
+        "value": "WL-B21-672",
+        "source": "user_supplied",
+        "ref": "attachment:1",
+        "page": 1,
+        "bbox": [0.60, 0.84, 0.70, 0.88],
+    }
+    raw["parts"][0]["source"] = "user_supplied"
+    raw["parts"][0]["ref"] = "attachment:2"
+    raw["dimensions"][0]["source"] = "user_supplied"
+    raw["dimensions"][0]["ref"] = "notes"
+    raw["dimensions"][1]["source"] = "user_supplied"
+    raw["dimensions"][1]["ref"] = "attachment:1"
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    assert spec["part_number"]["source"] == "user_supplied"
+    assert spec["part_number"]["ref"] == "attachment:1"
+    assert spec["part_number"]["bbox"] is None
+    assert spec["part_number"]["bbox_confidence"] == "not_applicable"
+    assert spec["part_number"]["matched_text"] is None
+
+    assert spec["parts"][0]["source"] == "user_supplied"
+    assert spec["parts"][0]["ref"] == "attachment:2"
+    assert spec["parts"][0]["bbox"] is None
+    assert spec["parts"][0]["bbox_confidence"] == "not_applicable"
+
+    d1 = next(d for d in spec["dimensions"] if d["id"] == "D1")
+    d2 = next(d for d in spec["dimensions"] if d["id"] == "D2")
+    assert d1["source"] == "user_supplied"
+    assert d1["ref"] == "notes"
+    assert d1["bbox"] is None
+    assert d1["bbox_confidence"] == "not_applicable"
+    assert d1["matched_text"] is None
+    assert d2["source"] == "user_supplied"
+    assert d2["ref"] == "attachment:1"
+    assert d2["bbox"] is None
+    assert d2["bbox_confidence"] == "not_applicable"
+
+
+def test_invalid_ref_dropped_and_ref_ignored_for_non_user_supplied():
+    from app.reading_spec import apply_user_confirmation_to_reading_spec, normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    # Invalid ref values on user_supplied must be dropped
+    raw["part_number"]["source"] = "user_supplied"
+    raw["part_number"]["ref"] = "attachment:0"
+    raw["parts"][0]["source"] = "user_supplied"
+    raw["parts"][0]["ref"] = "invalid_ref"
+    raw["dimensions"][0]["source"] = "user_supplied"
+    raw["dimensions"][0]["ref"] = "attachment:-1"
+    # Valid ref syntax on non-user_supplied must be ignored/dropped
+    raw["dimensions"][1]["source"] = "drawing"
+    raw["dimensions"][1]["ref"] = "notes"
+    raw["parts"][2]["source"] = "inferred"
+    raw["parts"][2]["ref"] = "attachment:1"
+    # Valid user_supplied item to verify confirmation drops ref when promoted to user_confirmed
+    raw["dimensions"][2]["source"] = "user_supplied"
+    raw["dimensions"][2]["ref"] = "notes"
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    assert "ref" not in spec["part_number"]
+    assert "ref" not in spec["parts"][0]
+    assert "ref" not in spec["parts"][2]
+    d1 = next(d for d in spec["dimensions"] if d["id"] == "D1")
+    d2 = next(d for d in spec["dimensions"] if d["id"] == "D2")
+    d3 = next(d for d in spec["dimensions"] if d["id"] == "D3")
+    assert "ref" not in d1
+    assert "ref" not in d2
+    assert d3["ref"] == "notes"
+
+    v2 = apply_user_confirmation_to_reading_spec(
+        spec,
+        "确认 D3=805",
+        {"dimensions": {"D3": {"value": 805.0}}},
+        drawing=drawing,
+    )
+    d3_v2 = next(d for d in v2["dimensions"] if d["id"] == "D3")
+    assert d3_v2["source"] == "user_confirmed"
+    assert "ref" not in d3_v2
+
+
+def test_blind_review_excludes_user_supplied_items():
+    from app.reading_review import select_key_review_items
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["part_number"]["source"] = "user_supplied"
+    raw["part_number"]["ref"] = "notes"
+    raw["dimensions"][0]["source"] = "user_supplied"
+    raw["dimensions"][0]["ref"] = "notes"
+    raw["dimensions"][3]["source"] = "user_supplied"
+    raw["dimensions"][3]["ref"] = "attachment:1"
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = select_key_review_items(spec, max_items=8)
+    assert key_items["include_part_number"] is False
+    assert key_items["part_number"] is None
+    selected_ids = [it["id"] for it in key_items["items"]]
+    assert "D1" not in selected_ids
+    assert "D4" not in selected_ids
+    assert "D2" in selected_ids
+    assert "D6" in selected_ids
+
+
+def test_blind_payload_contains_no_notes_or_attachment_keys():
+    from app.reading_review import build_blind_review_payload, sanitize_review_desc, select_key_review_items
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    # Simulate an attachment image accidentally present in drawing.page_images
+    drawing.page_images["att-1-p1"] = drawing.page_images["page-1"]
+    raw = _valid_raw_spec()
+    raw["dimensions"][1]["desc"] = "胶壳长度 user_supplied 48.00mm"
+    raw["dimensions"][0]["source"] = "user_supplied"
+    raw["dimensions"][0]["ref"] = "notes"
+    raw["dimensions"][0]["desc"] = "来自用户描述的法兰总宽 12.5mm SECRET_USER_NOTE"
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    key_items = select_key_review_items(spec, max_items=8)
+    payload = build_blind_review_payload(drawing, spec, key_items)
+
+    assert "user_supplied" not in sanitize_review_desc("长度 user_supplied 标注")
+    assert "SECRET_USER_NOTE" not in payload["user_text"]
+    assert "user_supplied" not in payload["user_text"].lower()
+    assert all(not k.startswith("att-") for k in payload["page_keys"])
+    assert all(not k.startswith("att-") for k in payload["crop_images"])
+
+
+
 
 
 
