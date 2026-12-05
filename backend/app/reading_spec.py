@@ -794,7 +794,7 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
         f"## 已冻结读图规格 v{spec.get('version', 1)}（只读事实契约，建模与 PART_MANIFEST 须严格遵守）",
         f"- 图号/料号：{pn}（出处：{(spec.get('part_number') or {}).get('source', 'drawing')}）",
         f"- 图纸标题：{spec.get('title') or '（未标明）'} | 单位：{spec.get('unit', 'mm')}",
-        "- 部件清单（建模 PART_MANIFEST 须覆盖所有 source=drawing/user_confirmed 部件，并补充必要的内部线芯/绝缘层等 inferred 部件）：",
+        "- 部件清单（建模 PART_MANIFEST 须覆盖所有 source=drawing/user_confirmed/user_supplied 部件，并补充必要的内部线芯/绝缘层等 inferred 部件）：",
     ]
     for p in spec.get("parts") or []:
         lines.append(

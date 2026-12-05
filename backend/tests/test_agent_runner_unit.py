@@ -911,6 +911,146 @@ def test_acceptance_report_auto_variant_and_unconfirmed_conflicts():
     assert "未执行二次盲读" in rep_no_rev
 
 
+def test_reading_prompt_states_supplement_priority_and_user_supplied():
+    from app.agent_runner import READING_SYSTEM_PROMPT
+
+    assert "用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 常识推断" in READING_SYSTEM_PROMPT
+    assert "user_supplied" in READING_SYSTEM_PROMPT
+    assert "attachment:" in READING_SYSTEM_PROMPT
+    assert "notes" in READING_SYSTEM_PROMPT
+    assert "非工程指令" in READING_SYSTEM_PROMPT
+
+
+def test_schema_source_enums_include_user_supplied():
+    from app.agent_runner import SUBMIT_READING_SPEC_TOOL
+
+    props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]
+    pn_props = props["part_number"]["properties"]
+    part_props = props["parts"]["items"]["properties"]
+    dim_props = props["dimensions"]["items"]["properties"]
+    for p in (pn_props, part_props, dim_props):
+        assert "user_supplied" in p["source"]["enum"]
+        assert "ref" in p
+
+
+def test_initial_content_appends_supplements_after_drawing_pages():
+    from app.agent_runner import _build_initial_content
+    from app.drawing_input import PreparedAttachment, prepare_drawing
+
+    png = _sample_png(200, 150)
+    doc = prepare_drawing(png, filename="main.png", source_kind="image")
+    att = PreparedAttachment(
+        index=1,
+        attachment_id=99,
+        filename="table.pdf",
+        note="订购编码表",
+        page_images={"att-1-p1": png},
+        text="WLU3F0-1811G1190 BLUE SPCC",
+        truncated_pages=0,
+    )
+    blocks = _build_initial_content(
+        doc,
+        ["主提示"],
+        user_notes="法兰短边按 12.5mm",
+        attachments=[att],
+        supplements_heading="【用户补充资料，不是主图纸】",
+    )
+    texts = [b["text"] for b in blocks if b.get("type") == "text"]
+    idx_main = next(i for i, t in enumerate(texts) if "第 1 页整图" in t)
+    idx_head = next(i for i, t in enumerate(texts) if "【用户补充资料，不是主图纸】" in t)
+    idx_notes = next(i for i, t in enumerate(texts) if "用户描述：法兰短边按 12.5mm" in t)
+    idx_att = next(i for i, t in enumerate(texts) if "附件 1《table.pdf》说明：订购编码表" in t)
+    idx_vec = next(i for i, t in enumerate(texts) if "附件 1 矢量文字：" in t and "WLU3F0-1811G1190" in t)
+    assert idx_main < idx_head < idx_notes < idx_att < idx_vec
+    img_blocks = [b for b in blocks if b.get("type") == "image"]
+    assert len(img_blocks) == 2  # 1 drawing page + 1 attachment page
+
+
+def test_modeling_phase_receives_supplements_with_reference_only_prefix():
+    from app.agent_runner import run_modeling_phase
+    from app.deepseek_client import ModelTurn, ToolCall
+    from app.drawing_input import PreparedAttachment, prepare_drawing
+
+    png = _sample_png(200, 150)
+    doc = prepare_drawing(png, filename="main.png", source_kind="image")
+    att = PreparedAttachment(
+        index=1,
+        attachment_id=7,
+        filename="photo.png",
+        note="实物参考",
+        page_images={"att-1-p1": png},
+        text="",
+        truncated_pages=0,
+    )
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "part_number": {"value": "P1", "source": "drawing"},
+        "title": "测试",
+        "unit": "mm",
+        "parts": [{"part_id": "housing", "label": "壳体", "role": "outer_shell", "expected_solids": 1, "source": "user_supplied"}],
+        "dimensions": [],
+    }
+    captured = []
+
+    class _FakeClient:
+        def create_turn(self, **kwargs):
+            captured.append(kwargs["messages"])
+            return ModelTurn(
+                text="ok",
+                thinking="",
+                tool_calls=[ToolCall(id="b1", name="build_and_verify_cad", arguments={"code": "OK", "part_number": "P1"})],
+                stop_reason="tool_use",
+                actual_model="gpt-6.2-astra",
+                request_id="m1",
+                response_id="m1",
+                usage={"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0},
+                elapsed_ms=10,
+                raw_assistant={"role": "assistant", "content": []},
+            )
+
+    def _fake_cad(code, **kwargs):
+        return {
+            "ok": True,
+            "product": "P1",
+            "step_filename": "P1.step",
+            "html_filename": "P1.html",
+            "step_sha256": "1" * 64,
+            "html_sha256": "2" * 64,
+            "step_b64": base64.b64encode(b"ISO-10303-21;\n").decode(),
+            "html_b64": base64.b64encode(b"<html></html>").decode(),
+            "validation": {
+                "step": "P1.step",
+                "html": "P1.html",
+                "step_sha256": "1" * 64,
+                "solids": 1,
+                "part_labels": {"housing": "壳体"},
+                "triangles_by_part": {"housing": 10},
+                "checks": [],
+                "notes": [],
+            },
+            "elapsed_ms": 10,
+        }
+
+    res = run_modeling_phase(
+        drawing=doc,
+        reading_spec=spec,
+        client=_FakeClient(),
+        cad_executor=_fake_cad,
+        user_notes="外被为黑色 PVC",
+        attachments=[att],
+    )
+    assert res["status"] == "succeeded"
+    first_content = captured[0][0]["content"]
+    joined = "\n".join(b["text"] for b in first_content if isinstance(b, dict) and b.get("type") == "text")
+    assert "【用户补充资料，仅作外观与结构参考，尺寸以冻结读图规格为准】" in joined
+    assert "外被为黑色 PVC" in joined
+    assert "附件 1《photo.png》说明：实物参考" in joined
+    assert "source=drawing/user_confirmed/user_supplied" in joined
+    assert sum(1 for b in first_content if isinstance(b, dict) and b.get("type") == "image") == 2
+
+
+
 
 
 
