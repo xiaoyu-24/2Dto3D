@@ -1,7 +1,7 @@
 # 平台架构、本轮升级汇总与开发交接指南
 
-- **更新日期**：2026-12-05
-- **基准代码**：`dev` / `origin/dev` 已合并至 **`d002a63`**（对应 `3b3cd1c..d002a63` 三笔里程碑提交：`f61914b`、`51f4a2b`、`d002a63`，共 77 个文件变更；线上演示环境已同步至同版本与 `014_reading_spec_verify` 迁移）
+- **更新日期**：2026-12-06
+- **基准代码**：`dev` / `origin/dev` 已涵盖核心闭环（前置 0 + 第 1、2A、3、6 步）、「减少不必要的人工确认」（`fb940b7`）以及「逐文件描述与补充附件」（迁移 `015_task_supplements`）
 - **定位**：面向后续开发者与 AI 代理的**唯一现行真相入口**，汇总当前系统架构、核心模块地图、不可违背的领域契约、测试/评测命令与下一阶段扩展入口。历史各阶段详细提案见 `docs/superpowers/plans/`，历次 20 图实测数据演进见 [2d-to-3d-accuracy-roadmap.md](2d-to-3d-accuracy-roadmap.md)。
 
 ---
@@ -50,14 +50,15 @@ flowchart LR
 | `backend/app/auth.py` & `admin_routes.py` | 全局三角色鉴权（`admin` / `operator` / `reader`）、`view_scope`（`own` / `all`）、`require_workspace_access` / `require_owner_if_own`、用户管理 `/api/admin/users*`、强制首次改密 `/api/me/password` |
 | `backend/app/model_family.py` | 模型家族归一化检测（`detect_model_family`）与跨家族断言（`assert_cross_family`），后端与评测共用同一口径 |
 | `backend/app/model_config.py` | 全局模型供应商 CRUD `/api/model-profiles*`、默认建模激活、默认评审激活（`activate-reviewer` / `DELETE /default-reviewer`）、密钥对称加密与连通性探针 |
-| `backend/app/drawing_input.py` | `pdftotext -bbox-layout -cropbox -r 72` 矢量文字与坐标提取（兼容 `/Rotate 90/270`）、页类型判定（`vector` / `raster_or_outlined`）、`calibrate_bbox()` 矢量校准与红框裁切 |
-| `backend/app/reading_spec.py` | `reading-spec-v1` 校验、公差规范化、`_OF_WHOLE_ALIASES` 归一、4 类自洽校验、不可变人工确认升版 `apply_user_confirmation_to_reading_spec()` 与快捷按钮解析 `parse_confirmation_updates()` |
-| `backend/app/reading_review.py` | 零泄漏盲读提示词构造 + `find_leaked_tokens()` 防泄露守卫、用户指定料号 `user_specified` 与通配系列料号不等长受控匹配（`1..n+2`）、大小写/字典兼容 `_extract_review_items_map()`、缺项 1 次零泄漏补全重试与 `review-diff-v1` 比对 |
-| `backend/app/agent_runner.py` | 三阶段编排（`READING_PIPELINE_MODE` 默认 `gate`，支持 `shadow` / `legacy`）、读图多规格自动选型（`variant_selection`）、每任务最多 1 次人工确认预算与幻觉调用防御、共用词表 `STANDARD_PART_ID_VOCABULARY`、冻结规格/答复历史注入建模上下文与溯源验收报告生成 |
-| `backend/app/dynamic_work.py` & `dynamic_routes.py` | Worker 消费、三阶段状态持久化（`reading_sha`/`reading_version`/`review_diff_sha`）、人工确认续跑 `/confirm` 与重跑 `/rerun`（重跑清空旧读图字段） |
-| `backend/app/m2_versions.py` | 成品版本列表/详情 `/api/versions*`、审核分屏图纸与校验元数据 `/api/versions/{id}/drawing`、HTML 预览 `/api/artifacts/{id}-html/preview`、单件下载与全局 ZIP `/api/zip` |
-| `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha` 与 `review_diff_sha` 引用计数检查） |
-| `backend/migrations/versions/011`～`014` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify`（均不支持自动 `downgrade`，升迁前须备份库） |
+| `backend/app/drawing_input.py` | `pdftotext -bbox-layout -cropbox -r 72` 矢量文字与坐标提取（兼容 `/Rotate 90/270`）、页类型判定（`vector` / `raster_or_outlined`）、`calibrate_bbox()` 矢量校准、红框裁切与补充附件渲染 `prepare_attachments()`（PDF 前 4 页、坏件跳过） |
+| `backend/app/supplements.py` | 逐文件描述与补充附件校验、规范化与序列化（PDF/PNG/JPG/WEBP、≤5 个、≤32 MiB/个），供上传入口、详情 CRUD 与 Worker 共用 |
+| `backend/app/reading_spec.py` | `reading-spec-v1` 校验、公差规范化、`_OF_WHOLE_ALIASES` 归一、4 类自洽校验、`user_supplied` 出处与 `ref` 校验（跳过主图矢量校准）、不可变人工确认升版 `apply_user_confirmation_to_reading_spec()` 与快捷按钮解析 `parse_confirmation_updates()` |
+| `backend/app/reading_review.py` | 零泄漏盲读提示词构造 + `find_leaked_tokens()` 防泄露守卫（`user_supplied` 项与补充资料永不进入盲读）、用户指定料号 `user_specified` 与通配系列料号不等长受控匹配（`1..n+2`）、大小写/字典兼容 `_extract_review_items_map()`、缺项 1 次零泄漏补全重试与 `review-diff-v1` 比对 |
+| `backend/app/agent_runner.py` | 三阶段编排（`READING_PIPELINE_MODE` 默认 `gate`，支持 `shadow` / `legacy`）、读图多规格自动选型（`variant_selection`）、补充资料注入读图与建模上下文（优先级：用户描述 > 主图纸标注 > 补充附件 > 常识推断）、每任务最多 1 次人工确认预算与幻觉调用防御、共用词表 `STANDARD_PART_ID_VOCABULARY`、冻结规格/答复历史注入建模上下文与溯源验收报告生成（含「用户补充资料」及未参与盲读清单） |
+| `backend/app/dynamic_work.py` & `dynamic_routes.py` | Worker 消费、附件预处理并入 `manifest["images"]`（`att-*`）、三阶段状态持久化（`reading_sha`/`reading_version`/`review_diff_sha`）、描述与附件 CRUD 接口（`/dynamic/notes`、`/attachments*`）、人工确认续跑 `/confirm` 与重跑 `/rerun`（重跑清空旧读图字段并重置确认预算） |
+| `backend/app/m2_versions.py` | 成品版本列表/详情 `/api/versions*`、审核分屏图纸（含 `att-*` 附件页分类）与校验元数据 `/api/versions/{id}/drawing`、HTML 预览 `/api/artifacts/{id}-html/preview`、单件下载与全局 ZIP `/api/zip`（附件不进入交付包） |
+| `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha`、`review_diff_sha` 与 `dynamic_attachment.sha` 引用计数检查） |
+| `backend/migrations/versions/011`～`015` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements`（新增 `dynamic_run.user_notes` 与 `dynamic_attachment` 表；均不支持自动 `downgrade`，升迁前须备份库） |
 
 ### 3.2 无网隔离 CAD 执行器（`cad_runner/`）
 
@@ -66,7 +67,7 @@ flowchart LR
 | `cad_runner/server.py` & `sandbox.py` | 无外网沙箱 HTTP 服务（`/health`、`/build`），透传 `reading_spec`、`independent_verify_mode` 与 `require_part_manifest` |
 | `cad_runner/scripts/part_contract.py` | `PART_MANIFEST` 规范化与强校验（13 个规范 `role`、小写蛇形 `part_id`、`expected_solids` 核验） |
 | `cad_runner/scripts/internal_audit.py` | 阶段 2A 通用几何内部自查（孤立悬空实体、插针-导体脱芯检测、严重穿插检测） |
-| `cad_runner/scripts/independent_verify.py` | 阶段 3C 平台派生独立 STEP 5 态校验（`extent`、`single_solid_extent`、`count`、`pitch`、`exists`、`touch`、`manual`、`not_applicable`） |
+| `cad_runner/scripts/independent_verify.py` | 阶段 3C 平台派生独立 STEP 5 态校验（`extent`、`single_solid_extent`、`count`、`pitch`、`exists`、`touch`、`manual`、`not_applicable`；对 `drawing` / `user_confirmed` / `user_supplied` 均执行实测并透传 `ref`） |
 | `cad_runner/scripts/harness_view.py` | 线束省略视图生成；按 `z ∈ [0, span]` 截段计算真实主缆半径并结合 `part_manifest` 角色精确拦截端头假贴片 |
 | `cad_runner/scripts/build_cad.py` | STEP 导出与回读、2A/3A/3C 门禁串联、离线 HTML 生成（向 `data.parts` 写入 `stepPart` 与 `partRole`）与 `refresh_html` |
 | `cad_runner/assets/viewer.html` | 离线单文件 Three.js 查看器：无条件 `meshes` 索引、CSP `default-src 'none'` 零外网，被动 `cad3d:` `postMessage` 联动桥（`ping`/`highlight`/`internalView`/`reset`） |
@@ -75,12 +76,12 @@ flowchart LR
 
 | 文件 | 核心职责 |
 |---|---|
-| `frontend/src/reviewLinkage.ts` | 审核联动单一逻辑源：四类出处徽章（`图纸事实`/`已审核规则`/`人工确认`/`模型推断`）、严格不猜测 `resolveItemPartIds()`、`normalizeBbox()`、`formatExpectedWithTol()` |
-| `frontend/src/DrawingViewer.tsx` | 原图查看器：平移/缩放/90° 旋转、像素锁定 `.dv-stage-layer` `bbox` 叠层（实线钴蓝「矢量精准」/ 虚线琥珀「视觉估测」）与跨页居中缩放 |
-| `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、5 态可点选审核抽屉与「无可靠零件对应」显式提示 |
-| `frontend/src/DynamicDetail.tsx` | 任务详情页：双读徽标、冲突对照表（含「按评审读数修正」/「确认按建模读数执行」）、5 态独立校验表每行提供「定位原图」与「3D 联动」直达入口 |
+| `frontend/src/reviewLinkage.ts` | 审核联动单一逻辑源：五类出处徽章（`图纸事实`/`已审核规则`/`人工确认`/`用户资料`/`模型推断`）、`parseAttachmentRef()`、严格不猜测 `resolveItemPartIds()`、`normalizeBbox()`、`formatExpectedWithTol()` |
+| `frontend/src/DrawingViewer.tsx` | 原图与附件查看器：平移/缩放/90° 旋转、像素锁定 `.dv-stage-layer` `bbox` 叠层（实线钴蓝「矢量精准」/ 虚线琥珀「视觉估测」）、附件页（`att-*`）无框展示与跨页居中缩放 |
+| `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、5 态可点选审核抽屉、`user_supplied` 附件切换/无原图提示与「无可靠零件对应」显式提示 |
+| `frontend/src/DynamicDetail.tsx` | 任务详情页：确认框、「补充资料」卡片（描述编辑、附件增删预览、保存并重跑、运行中禁用、`reader` 只读）、双读徽标、冲突对照表、5 态独立校验表每行提供「定位原图」与「3D 联动」直达入口 |
 | `frontend/src/ModelConfigPanel.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置（仅 `admin` 可见）、全局成员三角色与范围管理 |
-| `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
+| `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、逐文件草稿上传面板（目标型号 / 描述 / 最多 5 个补充附件 + 统一描述批量填入）、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
 
 ### 3.4 离线评测套件（`eval/`）
 
@@ -108,6 +109,11 @@ flowchart LR
    - 所有浏览器自动化与人工验证统一使用 **Microsoft Edge**（Playwright 显式指定 `channel="msedge"`）。
 6. **保密与运维边界**：线上演示环境连接与运维命令以本机忽略文件 `docs/gcp-server.local.md` 为准，**严禁**将其内容、服务器 IP、用户名或任何凭据写入受 Git 跟踪的文档或代码。
 7. **每任务最多 1 次人工确认**：覆盖读图提问、评审分歧门禁与建模提问三个入口总和；预算用尽后未确认分歧须在报告和界面中如实标注；重跑重置预算。
+8. **用户补充资料与五类出处契约**：
+   - 出处徽章固定为五类：`图纸事实`（`drawing`）、`已审核规则`（`rule`）、`人工确认`（`user_confirmed`）、`用户资料`（`user_supplied`）、`模型推断`（`inferred`）；
+   - 信息冲突优先级严格为：**用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 常识推断**；
+   - **用户资料不参与盲读，必须单独标注**：`user_notes` 与补充附件仅注入建模模型的读图与建模阶段，绝不传给跨家族评审模型；`user_supplied` 条目不进入 `select_key_review_items`，且验收报告必须单列「用户补充资料」与「以下 N 项来自用户资料，未参与盲读」；
+   - **附件不进入交付包**：离线 3D HTML、STEP 与批量 ZIP 不包含用户补充附件，交付物范围不变。
 
 ---
 
@@ -117,7 +123,7 @@ flowchart LR
 # 1. 启动/重建本地全栈（默认 READING_PIPELINE_MODE=gate）
 docker compose up -d --build mysql migrate api worker cad-runner web
 
-# 2. 宿主机 CAD / 评测 / 读图单测（当前 65 passed）
+# 2. 宿主机 CAD / 评测 / 读图 / 补充资料单测（当前 92 passed）
 $env:PYTHONPATH = "backend"
 python -m pytest --noconftest --basetemp=output/tmp-pytest `
   backend/tests/test_cad_runner_unit.py `
@@ -125,9 +131,10 @@ python -m pytest --noconftest --basetemp=output/tmp-pytest `
   backend/tests/test_independent_verify_unit.py `
   backend/tests/test_agent_runner_unit.py `
   backend/tests/test_eval_score_unit.py `
-  backend/tests/test_reading_spec_and_review_unit.py -v
+  backend/tests/test_reading_spec_and_review_unit.py `
+  backend/tests/test_supplements_unit.py -v
 
-# 3. 容器后端全量集成测试（当前 120 passed, 10 skipped）
+# 3. 容器后端全量集成测试（当前 156 passed, 11 skipped）
 $env:M12_PDF_PATH = "D:/desktop/测试文件.pdf"
 docker compose -f compose.yaml -f compose.test.yaml run --rm tests `
   python -m pytest -v -p no:cacheprovider `

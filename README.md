@@ -14,7 +14,7 @@
    - 阶段 2 不同源评审模型仅看脱敏描述与红框裁切盲读关键项，出现分歧或自洽冲突进入人工确认升版 `v2`；
    - 阶段 3 建模只读消费冻结规格并声明 `PART_MANIFEST`（13 个规范角色与实体数契约）；
    - 阶段 4 在无网 `cad-runner` 中依次执行 STEP 回读、零件清单校验、2A 通用几何内部自查（防悬空/插针脱芯/严重穿插）与 3C 平台独立 5 态校验（未通过直接退回自修；可在 `.env` 中设 `READING_PIPELINE_MODE=shadow` 一键回退旁路模式）。
-4. **审核页面尺寸、原图与 3D 双向联动**：在分屏预览与任务详情中并列呈现四类出处徽章（`图纸事实` / `已审核规则` / `人工确认` / `模型推断`）、期望/公差/实测与原因；点击检查项同步跨页定位原图 `bbox` 并高亮 3D 对应零件，一键切换「外观 / 内部视图」（隐藏外包覆或剖切透视），无可靠零件对应时明确标记、绝不猜测高亮；离线导出 HTML 保持 `default-src 'none'` 零外网请求。
+4. **逐文件补充资料与五类出处双向审核联动**：上传批次支持按图纸逐份填写目标型号、补充描述（≤4000 字）与最多 5 个补充附件（PDF/PNG/JPG/WEBP，≤32 MiB/个），任务详情支持编辑资料后按新资料重跑；补充资料不参与跨家族盲读并在验收报告中单独列出。在分屏预览与任务详情中并列呈现五类出处徽章（`图纸事实` / `已审核规则` / `人工确认` / `用户资料` / `模型推断`）、期望/公差/实测与原因；点击检查项同步跨页定位原图 `bbox`（用户资料附件项切换至附件页且不画框，描述项提示无原图位置）并高亮 3D 对应零件，一键切换「外观 / 内部视图」，无可靠零件对应时明确标记、绝不猜测高亮；离线导出 HTML 保持 `default-src 'none'` 零外网请求。
 
 ## 本地运行
 
@@ -41,9 +41,11 @@ docker compose ps
 | `POST /api/model-profiles/{pid}/activate-reviewer` / `DELETE /api/model-profiles/default-reviewer` | 仅 `admin` | 设置或清除全局默认评审供应商 |
 | `POST /api/model-profiles/test` | 仅 `admin` | 执行多模态视觉+工具连通性实测探针 |
 | `GET / POST / PATCH /api/admin/users` | 仅 `admin` | 全局成员账号、角色（`admin`/`operator`/`reader`）与范围（`own`/`all`）管理 |
-| `POST /api/batches` & `POST /api/batches/{id}/files` | `operator` / `admin` | 创建批次并批量上传图纸（支持 `workflow=dynamic`、`profile_id`、`reviewer_profile_id`、`user_hint`、`is_eval`） |
-| `GET /api/tasks/{id}/dynamic` | 全局成员（受 `own`/`all` 约束） | 查询转化轨迹、读图规格版本、双读差异、独立校验 5 态表与建模源码 |
-| `POST /api/tasks/{id}/dynamic/confirm` / `rerun` | `operator` / `admin` | 人工确认冲突升版 `v2` 续跑，或切换建模/评审模型重新生成 |
+| `POST /api/batches` & `POST /api/batches/{id}/files` | `operator` / `admin` | 创建批次并批量上传图纸（支持 `workflow=dynamic`、`profile_id`、`reviewer_profile_id`、`user_hint`、`user_notes`、`attachments`、`attachment_notes`、`is_eval`） |
+| `GET /api/tasks/{id}/dynamic` | 全局成员（受 `own`/`all` 约束） | 查询转化轨迹、用户描述与附件清单、读图规格版本、双读差异、独立校验 5 态表与建模源码 |
+| `PUT /api/tasks/{id}/dynamic/notes` | `operator` / `admin` | 更新任务补充描述（运行中返回 `409`，下次运行生效） |
+| `GET / POST / DELETE /api/tasks/{id}/attachments*` & `GET .../content` | 读：全局成员 / 写：`operator`、`admin` | 查询、新增、删除与预览任务补充附件（最多 5 个、单文件 ≤32 MiB，运行中写操作返回 `409`） |
+| `POST /api/tasks/{id}/dynamic/confirm` / `rerun` | `operator` / `admin` | 人工确认冲突升版 `v2` 续跑，或切换建模/评审模型、更新目标型号/描述重新生成 |
 | `GET /api/versions` & `GET /api/versions/{id}/drawing` | 全局成员（受 `own`/`all` 约束） | 查询成品库与分屏审核所需的原图页、`part_manifest`、`independent_verification` 与双读元数据 |
 | `GET /api/artifacts/{id}-html/preview` | 全局成员（受 `own`/`all` 约束） | 安全沙箱预览离线单文件 3D HTML（支持 `cad3d:` 被动联动协议） |
 | `GET /api/artifacts/{id}/download` & `POST /api/zip` | 全局成员（受 `own`/`all` 约束） | 下载离线 HTML / STEP / 验收报告或批量打包 ZIP |
@@ -59,7 +61,8 @@ python -m pytest --noconftest --basetemp=output/tmp-pytest `
   backend/tests/test_independent_verify_unit.py `
   backend/tests/test_agent_runner_unit.py `
   backend/tests/test_eval_score_unit.py `
-  backend/tests/test_reading_spec_and_review_unit.py -v
+  backend/tests/test_reading_spec_and_review_unit.py `
+  backend/tests/test_supplements_unit.py -v
 
 # 2. 容器后端全量集成测试
 $env:M12_PDF_PATH = "D:/desktop/测试文件.pdf"
