@@ -3,13 +3,19 @@ import { DynamicDetail } from './DynamicDetail';
 import type { PreviewOpenOptions } from './reviewLinkage';
 import { M1Evidence, m1States, m1Source } from './M1Evidence';
 import { M2Evidence, m2States } from './M2Evidence';
-import {
-  evaluateReviewerOption,
-  resolveReviewerValidationError,
-  type ModelConfigState,
-  type ModelProfile,
-} from './ModelConfigPanel';
+import type { ModelConfigState, ModelProfile } from './ModelConfigPanel';
 import { formatBatchTime, formatFullTime, type Version } from './Versions';
+export {
+  fileExt,
+  formatFileSize,
+  isImageFile,
+  MAX_ATTACHMENT_NOTE_LEN,
+  MAX_ATTACHMENTS,
+  MAX_FILE_BYTES,
+  MAX_USER_NOTES_LEN,
+  type DraftAttachment,
+  type DraftFile,
+} from './UploadStudio';
 
 export type BatchRef = { id: number; created_at: string; is_eval?: boolean };
 export type Progress = { task_id: number; state: string; stage_state: string; error_text: string | null };
@@ -47,32 +53,6 @@ export type DeleteTarget = {
   stage_state: string;
 };
 
-export type DraftAttachment = {
-  file: File;
-  note: string;
-  previewUrl?: string;
-};
-
-export type DraftFile = {
-  file: File;
-  targetModel: string;
-  notes: string;
-  attachments: DraftAttachment[];
-  expanded: boolean;
-  attachmentError?: string;
-};
-
-export const MAX_FILE_BYTES = 32 * 1024 * 1024;
-export const MAX_ATTACHMENTS = 5;
-export const MAX_USER_NOTES_LEN = 4000;
-export const MAX_ATTACHMENT_NOTE_LEN = 200;
-
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp']);
-
-export function isImageFile(file: File): boolean {
-  return file.type.startsWith('image/') || IMAGE_EXTS.has(fileExt(file.name));
-}
-
 export const states: Record<string, string> = {
   queued: '等待队列',
   processing: '正在预处理',
@@ -82,17 +62,6 @@ export const states: Record<string, string> = {
   ...m1States,
   ...m2States,
 };
-
-export function fileExt(name: string): string {
-  const idx = name.lastIndexOf('.');
-  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : '';
-}
-
-export function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-}
 
 export function classifyJob(job: Progress): 'published' | 'failed' | 'confirm' | 'active' {
   if (job.state === 'published' || job.state === 'basis_frozen' || job.state === 'version_deleted') {
@@ -144,97 +113,44 @@ function summarizeBatch(batch: Batch) {
   return { total: jobs.length, done, confirm, failed };
 }
 
-export function BatchRail({
-  canWrite,
-  newBatchOpen,
-  onToggleNewBatch,
+export function HistoryBatchRail({
   batches,
   batchesMap,
   progressScope,
-  sidebarActiveCount,
-  includeEval,
-  onChangeIncludeEval,
   onSelectScope,
   railOpenMobile,
   onCloseMobile,
 }: {
-  canWrite: boolean;
-  newBatchOpen: boolean;
-  onToggleNewBatch: () => void;
   batches: BatchRef[];
   batchesMap: Record<number, Batch>;
   progressScope: 'active' | number;
-  sidebarActiveCount: number;
-  includeEval: boolean;
-  onChangeIncludeEval: (next: boolean) => void;
   onSelectScope: (scope: 'active' | number) => void;
   railOpenMobile: boolean;
   onCloseMobile: () => void;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
-  const scopeKeys: Array<'active' | number> = ['active', ...batches.map((b) => b.id)];
+  const batchIds = batches.map((b) => b.id);
 
   function handleListKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
     event.preventDefault();
     event.stopPropagation();
-    const idx = scopeKeys.findIndex((k) => k === progressScope);
+    const idx = typeof progressScope === 'number' ? batchIds.indexOf(progressScope) : -1;
     if (idx < 0) return;
     const nextIdx =
       event.key === 'ArrowDown'
-        ? Math.min(scopeKeys.length - 1, idx + 1)
+        ? Math.min(batchIds.length - 1, idx + 1)
         : Math.max(0, idx - 1);
     if (nextIdx !== idx) {
-      onSelectScope(scopeKeys[nextIdx]);
+      onSelectScope(batchIds[nextIdx]);
     }
   }
 
   return (
-    <aside className={`batch-rail ${railOpenMobile ? 'is-mobile-open' : ''}`} aria-label="批次栏">
-      <div className="batch-rail-top">
-        {canWrite ? (
-          <button
-            type="button"
-            className={`batch-new-btn ${newBatchOpen ? 'is-open' : ''}`}
-            onClick={onToggleNewBatch}
-            aria-expanded={newBatchOpen}
-          >
-            <span>＋ 新建批次</span>
-            <kbd className="kbd-hint">N</kbd>
-          </button>
-        ) : (
-          <div className="batch-readonly-note">只读权限 · 仅可查看与下载</div>
-        )}
-
-        <select
-          aria-label="按提交时间筛选记录"
-          className="sr-only progress-scope-select"
-          data-testid="progress-scope-select"
-          value={String(progressScope)}
-          onChange={(e) => {
-            const val = e.target.value;
-            onSelectScope(val === 'active' ? 'active' : Number(val));
-          }}
-        >
-          <option value="active">
-            当前处理中{sidebarActiveCount > 0 ? `（${sidebarActiveCount}）` : ''}
-          </option>
-          {batches.map((b, idx) => (
-            <option key={b.id} value={String(b.id)}>
-              {formatBatchTime(b.created_at)} 提交{b.is_eval ? ' [评测]' : ''}{idx === 0 ? '（最新）' : ''}
-            </option>
-          ))}
-        </select>
-
-        <label className="batch-eval-toggle">
-          <input
-            type="checkbox"
-            data-testid="workbench-show-eval-toggle"
-            checked={includeEval}
-            onChange={(e) => onChangeIncludeEval(e.target.checked)}
-          />
-          <span>显示评测记录</span>
-        </label>
+    <aside className={`batch-rail ${railOpenMobile ? 'is-mobile-open' : ''}`} aria-label="历史批次列表">
+      <div className="batch-rail-head">
+        <span>历史提交批次</span>
+        <span className="batch-count num">{batches.length}</span>
       </div>
 
       <div
@@ -242,32 +158,11 @@ export function BatchRail({
         ref={listRef}
         tabIndex={0}
         role="listbox"
-        aria-label="提交批次列表"
+        aria-label="历史批次时间线"
         onKeyDown={handleListKeyDown}
       >
-        <button
-          type="button"
-          role="option"
-          aria-selected={progressScope === 'active'}
-          className={`batch-item ${progressScope === 'active' ? 'is-selected' : ''}`}
-          onClick={() => {
-            onSelectScope('active');
-            onCloseMobile();
-          }}
-        >
-          <div className="batch-item-row">
-            <span className="batch-item-title">
-              <span className="batch-active-dot" aria-hidden="true" />
-              当前处理中
-            </span>
-            <span className="batch-count num">{sidebarActiveCount}</span>
-          </div>
-        </button>
-
-        <div className="batch-rail-section">历史批次</div>
-
         {batches.length === 0 ? (
-          <div className="batch-rail-empty">暂无提交记录</div>
+          <div className="batch-rail-empty">暂无历史提交记录</div>
         ) : (
           batches.map((ref) => {
             const detail = batchesMap[ref.id];
@@ -319,451 +214,6 @@ export function BatchRail({
         )}
       </div>
     </aside>
-  );
-}
-
-export function NewBatchPanel({
-  open,
-  canWrite,
-  isAdmin,
-  pickerDisabled,
-  isDragging,
-  drafts,
-  uploadBusy,
-  batchesLoading,
-  profiles,
-  modelCfg,
-  uploadProfileId,
-  uploadReviewerValue,
-  commonNotes,
-  uploadError,
-  onClose,
-  onAddFiles,
-  onRemoveFile,
-  onClearFiles,
-  onToggleDraftExpanded,
-  onUpdateDraft,
-  onAddDraftAttachments,
-  onUpdateDraftAttachmentNote,
-  onRemoveDraftAttachment,
-  onChangeCommonNotes,
-  onApplyCommonNotes,
-  onChangeProfile,
-  onChangeReviewer,
-  onSubmit,
-  onDragStateChange,
-}: {
-  open: boolean;
-  canWrite: boolean;
-  isAdmin: boolean;
-  pickerDisabled: boolean;
-  isDragging: boolean;
-  drafts: DraftFile[];
-  uploadBusy: boolean;
-  batchesLoading: boolean;
-  profiles: ModelProfile[];
-  modelCfg: ModelConfigState | null;
-  uploadProfileId: string;
-  uploadReviewerValue: string;
-  commonNotes: string;
-  uploadError: string;
-  onClose: () => void;
-  onAddFiles: (files: File[]) => void;
-  onRemoveFile: (index: number) => void;
-  onClearFiles: () => void;
-  onToggleDraftExpanded: (index: number) => void;
-  onUpdateDraft: (index: number, patch: Partial<Pick<DraftFile, 'targetModel' | 'notes'>>) => void;
-  onAddDraftAttachments: (index: number, files: File[]) => void;
-  onUpdateDraftAttachmentNote: (index: number, attIndex: number, note: string) => void;
-  onRemoveDraftAttachment: (index: number, attIndex: number) => void;
-  onChangeCommonNotes: (notes: string) => void;
-  onApplyCommonNotes: (mode: 'all' | 'empty') => void;
-  onChangeProfile: (id: string) => void;
-  onChangeReviewer: (value: string) => void;
-  onSubmit: (event: React.FormEvent) => void;
-  onDragStateChange: (dragging: boolean) => void;
-}) {
-  if (!open || !canWrite) return null;
-  const oversizeCount = drafts.filter((d) => d.file.size > MAX_FILE_BYTES).length;
-  const enabledProfiles = profiles.filter((p) => p.enabled);
-  const selectedModeling = enabledProfiles.find((p) => String(p.id) === uploadProfileId) || null;
-  const effectiveModelingFamily = selectedModeling ? selectedModeling.model_family : modelCfg?.model_family;
-  const reviewerConflict = isAdmin
-    ? resolveReviewerValidationError(
-        effectiveModelingFamily,
-        uploadReviewerValue,
-        profiles,
-        modelCfg?.default_reviewer,
-      )
-    : '';
-  const visibleUploadError = reviewerConflict || uploadError;
-
-  return (
-    <section className="new-batch-panel" aria-label="新建上传批次">
-      <div className="new-batch-head">
-        <strong>新建转化批次</strong>
-        <button type="button" className="secondary btn-sm" onClick={onClose} aria-label="收起新建批次面板">
-          收起
-        </button>
-      </div>
-      <form onSubmit={onSubmit}>
-        <label
-          className={`dropzone dropzone-compact ${isDragging ? 'is-dragging' : ''} ${pickerDisabled ? 'is-disabled' : ''}`}
-          data-testid="dropzone"
-          onDragEnter={(e) => {
-            e.preventDefault();
-            if (!pickerDisabled) onDragStateChange(true);
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            if (!pickerDisabled) e.dataTransfer.dropEffect = 'copy';
-          }}
-          onDragLeave={(e) => {
-            e.preventDefault();
-            if (e.currentTarget === e.target) onDragStateChange(false);
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onDragStateChange(false);
-            if (!pickerDisabled) onAddFiles(Array.from(e.dataTransfer.files || []));
-          }}
-        >
-          <span className="dropzone-icon" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-              <path d="M9 12V3M9 3L5.5 6.5M9 3l3.5 3.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M3 13.5v1a1 1 0 001 1h10a1 1 0 001-1v-1" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-            </svg>
-          </span>
-          <span className="dropzone-copy">
-            <span className="dropzone-title">
-              {isDragging ? '松开鼠标添加图纸文件' : '拖拽图纸到此处，或点击选择文件'}
-            </span>
-            <span className="dropzone-sub">支持 PDF / PNG / JPG / WEBP，单文件最大 32 MiB · 自动去重</span>
-          </span>
-          <input
-            className="sr-only"
-            type="file"
-            accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-            multiple
-            disabled={pickerDisabled}
-            onChange={(e) => {
-              onAddFiles(Array.from(e.target.files || []));
-              e.target.value = '';
-            }}
-          />
-        </label>
-
-        {drafts.length > 0 && (
-          <div className="file-queue" data-testid="selected-files">
-            <div className="file-queue-head">
-              <span className="num">已选 {drafts.length} 份图纸（可展开逐份填写目标型号、描述和补充附件）</span>
-              <button
-                type="button"
-                className="text-button"
-                data-testid="clear-selected-files"
-                disabled={uploadBusy}
-                onClick={onClearFiles}
-              >
-                清空
-              </button>
-            </div>
-            <div className="batch-notes-bar">
-              <input
-                type="text"
-                aria-label="统一描述"
-                data-testid="batch-common-notes"
-                value={commonNotes}
-                onChange={(e) => onChangeCommonNotes(e.target.value)}
-                placeholder="统一描述（可选）：点击右侧按钮批量填入各文件描述，不改目标型号"
-                maxLength={MAX_USER_NOTES_LEN}
-                disabled={uploadBusy}
-              />
-              <div className="batch-notes-actions">
-                <button
-                  type="button"
-                  className="secondary btn-sm"
-                  data-testid="apply-notes-all"
-                  disabled={uploadBusy || !commonNotes.trim()}
-                  onClick={() => onApplyCommonNotes('all')}
-                >
-                  应用到全部
-                </button>
-                <button
-                  type="button"
-                  className="secondary btn-sm"
-                  data-testid="apply-notes-empty"
-                  disabled={uploadBusy || !commonNotes.trim()}
-                  onClick={() => onApplyCommonNotes('empty')}
-                >
-                  仅应用到空白
-                </button>
-              </div>
-            </div>
-            <ul className="file-queue-list">
-              {drafts.map((draft, idx) => {
-                const { file } = draft;
-                const oversize = file.size > MAX_FILE_BYTES;
-                const ext = (fileExt(file.name) || 'FILE').toUpperCase();
-                const hasModel = Boolean(draft.targetModel.trim());
-                const hasNotes = Boolean(draft.notes.trim());
-                const attCount = draft.attachments.length;
-                return (
-                  <li
-                    key={`${file.name}:${file.size}:${file.lastModified}`}
-                    className={`file-queue-item ${oversize ? 'is-oversize' : ''} ${draft.expanded ? 'is-expanded' : ''}`}
-                    data-testid="selected-file-item"
-                  >
-                    <div className="file-queue-row">
-                      <span className="file-ext-badge">{ext}</span>
-                      <span className="file-queue-name" title={file.name}>
-                        {file.name}
-                      </span>
-                      <span className="file-queue-size">{formatFileSize(file.size)}</span>
-                      {oversize && <span className="file-queue-warn">超限</span>}
-                      {hasModel && <span className="draft-summary-pill is-model">型号 ✓</span>}
-                      {hasNotes && <span className="draft-summary-pill is-notes">描述 ✓</span>}
-                      {attCount > 0 && <span className="draft-summary-pill is-att">附件 {attCount}</span>}
-                      <button
-                        type="button"
-                        className="secondary btn-sm draft-expand-btn"
-                        data-testid={`draft-toggle-${idx}`}
-                        aria-expanded={draft.expanded}
-                        disabled={uploadBusy}
-                        onClick={() => onToggleDraftExpanded(idx)}
-                      >
-                        {draft.expanded ? '收起' : '展开'}
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        data-testid="remove-selected-file"
-                        aria-label={`移除 ${file.name}`}
-                        disabled={uploadBusy}
-                        onClick={() => onRemoveFile(idx)}
-                      >
-                        ×
-                      </button>
-                    </div>
-
-                    {draft.expanded && (
-                      <div className="draft-editor" data-testid={`draft-editor-${idx}`}>
-                        <label className="draft-field">
-                          <span className="draft-field-label">目标型号（可选）</span>
-                          <input
-                            type="text"
-                            data-testid={`draft-target-model-${idx}`}
-                            value={draft.targetModel}
-                            onChange={(e) => onUpdateDraft(idx, { targetModel: e.target.value })}
-                            placeholder="例如：WLDBF0-1561G1208；或留空自动识别"
-                            maxLength={1000}
-                            disabled={uploadBusy}
-                          />
-                        </label>
-
-                        <label className="draft-field">
-                          <span className="draft-field-label-row">
-                            <span className="draft-field-label">描述（可选）</span>
-                            <span className="draft-char-count num">
-                              {draft.notes.length} / {MAX_USER_NOTES_LEN}
-                            </span>
-                          </span>
-                          <textarea
-                            rows={3}
-                            data-testid={`draft-notes-${idx}`}
-                            value={draft.notes}
-                            onChange={(e) => onUpdateDraft(idx, { notes: e.target.value })}
-                            placeholder="例如：法兰宽度以 12.5 为准；外被为黑色 PVC；只生成 4 针版……"
-                            maxLength={MAX_USER_NOTES_LEN}
-                            disabled={uploadBusy}
-                          />
-                        </label>
-
-                        <div className="draft-attachments">
-                          <div className="draft-field-label-row">
-                            <span className="draft-field-label">
-                              补充附件（{attCount}/{MAX_ATTACHMENTS} · PDF / PNG / JPG / WEBP，单个 ≤32 MiB）
-                            </span>
-                          </div>
-                          <label
-                            className={`draft-att-dropzone ${uploadBusy || attCount >= MAX_ATTACHMENTS ? 'is-disabled' : ''}`}
-                            onDragEnter={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                            }}
-                            onDragOver={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              if (!uploadBusy && attCount < MAX_ATTACHMENTS) e.dataTransfer.dropEffect = 'copy';
-                            }}
-                            onDragLeave={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                            }}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              if (!uploadBusy) {
-                                onAddDraftAttachments(idx, Array.from(e.dataTransfer.files || []));
-                              }
-                            }}
-                          >
-                            <span>
-                              {attCount >= MAX_ATTACHMENTS
-                                ? `已达上限 ${MAX_ATTACHMENTS} 个附件`
-                                : '拖拽补充资料到此，或点击选择附件（规格表、实物照、局部放大图等）'}
-                            </span>
-                            <input
-                              className="sr-only"
-                              type="file"
-                              data-testid={`draft-att-input-${idx}`}
-                              accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-                              multiple
-                              disabled={uploadBusy}
-                              onChange={(e) => {
-                                onAddDraftAttachments(idx, Array.from(e.target.files || []));
-                                e.target.value = '';
-                              }}
-                            />
-                          </label>
-
-                          {draft.attachmentError && (
-                            <p
-                              role="alert"
-                              className="draft-att-error"
-                              data-testid={`draft-att-error-${idx}`}
-                            >
-                              {draft.attachmentError}
-                            </p>
-                          )}
-
-                          {draft.attachments.length > 0 && (
-                            <ul className="draft-att-list">
-                              {draft.attachments.map((att, attIdx) => (
-                                <li
-                                  key={`${att.file.name}:${att.file.size}:${att.file.lastModified}:${attIdx}`}
-                                  className="draft-att-item"
-                                  data-testid={`draft-att-item-${idx}-${attIdx}`}
-                                >
-                                  {att.previewUrl ? (
-                                    <img className="att-thumb" src={att.previewUrl} alt={att.file.name} />
-                                  ) : (
-                                    <span className="att-pdf-badge">PDF</span>
-                                  )}
-                                  <div className="draft-att-meta">
-                                    <div className="draft-att-name-row">
-                                      <span className="draft-att-name" title={att.file.name}>
-                                        {att.file.name}
-                                      </span>
-                                      <span className="file-queue-size">{formatFileSize(att.file.size)}</span>
-                                    </div>
-                                    <input
-                                      type="text"
-                                      className="draft-att-note-input"
-                                      data-testid={`draft-att-note-${idx}-${attIdx}`}
-                                      value={att.note}
-                                      onChange={(e) => onUpdateDraftAttachmentNote(idx, attIdx, e.target.value)}
-                                      placeholder="说明（可选，≤200 字，如：订购编码表）"
-                                      maxLength={MAX_ATTACHMENT_NOTE_LEN}
-                                      disabled={uploadBusy}
-                                    />
-                                  </div>
-                                  <button
-                                    type="button"
-                                    className="icon-btn"
-                                    data-testid={`draft-att-remove-${idx}-${attIdx}`}
-                                    aria-label={`删除附件 ${att.file.name}`}
-                                    disabled={uploadBusy}
-                                    onClick={() => onRemoveDraftAttachment(idx, attIdx)}
-                                  >
-                                    ×
-                                  </button>
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        )}
-
-        <div className={`new-batch-controls ${isAdmin ? '' : 'is-no-profile'}`}>
-          {isAdmin && (
-            <>
-              <label>
-                建模模型
-                <select
-                  aria-label="建模模型"
-                  value={uploadProfileId}
-                  disabled={uploadBusy || batchesLoading}
-                  onChange={(e) => onChangeProfile(e.target.value)}
-                >
-                  <option value="">
-                    默认激活供应商{modelCfg?.configured ? `（${modelCfg.provider_name || modelCfg.model_name}）` : ''}
-                  </option>
-                  {enabledProfiles.map((p) => (
-                    <option key={p.id} value={String(p.id)}>
-                      {p.name}（{p.model_name} · {p.model_family}）{p.is_default ? ' · 默认' : ''}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                评审模型（不同源）
-                <select
-                  aria-label="评审模型"
-                  value={uploadReviewerValue}
-                  disabled={uploadBusy || batchesLoading}
-                  onChange={(e) => onChangeReviewer(e.target.value)}
-                >
-                  <option value="">
-                    {modelCfg?.default_reviewer
-                      ? `跟随默认评审（${modelCfg.default_reviewer.provider_name} · ${modelCfg.default_reviewer.model_family}）`
-                      : '不使用评审模型（未设默认评审）'}
-                  </option>
-                  <option value="none">本次不指定评审模型</option>
-                  {enabledProfiles.map((p) => {
-                    const opt = evaluateReviewerOption(p, effectiveModelingFamily);
-                    return (
-                      <option key={p.id} value={String(p.id)} disabled={opt.disabled}>
-                        {p.name}（{p.model_name} · {p.model_family}）{opt.suffix}
-                      </option>
-                    );
-                  })}
-                </select>
-              </label>
-            </>
-          )}
-          <div className="new-batch-submit-wrap">
-            {oversizeCount > 0 && (
-              <span className="file-queue-warn num">{oversizeCount} 个文件超限将被跳过</span>
-            )}
-            <button
-              type="submit"
-              className="upload-submit"
-              disabled={uploadBusy || batchesLoading || !drafts.length || Boolean(reviewerConflict)}
-            >
-              {uploadBusy
-                ? '正在上传并入队…'
-                : drafts.length
-                  ? `上传 ${drafts.length} 份并启动转化`
-                  : '上传并启动转化'}
-            </button>
-          </div>
-        </div>
-      </form>
-
-      {visibleUploadError && (
-        <p role="alert" className="error" style={{ marginTop: 10, marginBottom: 0 }}>
-          {visibleUploadError}
-        </p>
-      )}
-    </section>
   );
 }
 
@@ -1333,28 +783,22 @@ export function Inspector({
 
 export function Workbench({
   canWrite,
-  isAdmin,
   batches,
   batchesMap,
   batchesLoading,
+  viewMode,
   progressScope,
   includeEval,
   statusFilter,
   searchText,
-  newBatchOpen,
   scopedFiles,
   visibleFiles,
   showingFallbackLatest,
   summary,
   sidebarActiveCount,
+  globalConfirmCount,
   hasVisibleFailures,
-  drafts,
   isDragging,
-  uploadBusy,
-  uploadError,
-  uploadProfileId,
-  uploadReviewerValue,
-  commonNotes,
   profiles,
   modelCfg,
   progressNotice,
@@ -1370,26 +814,14 @@ export function Workbench({
   pickerDisabled,
   dragDepthRef,
   searchInputRef,
+  onSelectViewMode,
   onSelectScope,
   onChangeIncludeEval,
   onChangeStatusFilter,
   onChangeSearchText,
-  onToggleNewBatch,
-  onSetNewBatchOpen,
+  onGoToUpload,
+  onDropFilesToUpload,
   onSetDragging,
-  onAddFiles,
-  onRemoveFile,
-  onClearFiles,
-  onToggleDraftExpanded,
-  onUpdateDraft,
-  onAddDraftAttachments,
-  onUpdateDraftAttachmentNote,
-  onRemoveDraftAttachment,
-  onChangeCommonNotes,
-  onApplyCommonNotes,
-  onChangeProfile,
-  onChangeReviewer,
-  onSubmitUpload,
   onRetryTask,
   onRetryAllVisibleFailed,
   onOpenTask,
@@ -1400,28 +832,22 @@ export function Workbench({
   onRequestDelete,
 }: {
   canWrite: boolean;
-  isAdmin: boolean;
   batches: BatchRef[];
   batchesMap: Record<number, Batch>;
   batchesLoading: boolean;
+  viewMode: 'active' | 'history';
   progressScope: 'active' | number;
   includeEval: boolean;
   statusFilter: StatusBucket;
   searchText: string;
-  newBatchOpen: boolean;
   scopedFiles: DisplayTaskFile[];
   visibleFiles: DisplayTaskFile[];
   showingFallbackLatest: boolean;
   summary: { all: number; active: number; published: number; confirm: number; failed: number };
   sidebarActiveCount: number;
+  globalConfirmCount: number;
   hasVisibleFailures: boolean;
-  drafts: DraftFile[];
   isDragging: boolean;
-  uploadBusy: boolean;
-  uploadError: string;
-  uploadProfileId: string;
-  uploadReviewerValue: string;
-  commonNotes: string;
   profiles: ModelProfile[];
   modelCfg: ModelConfigState | null;
   progressNotice: string;
@@ -1437,26 +863,14 @@ export function Workbench({
   pickerDisabled: boolean;
   dragDepthRef: React.MutableRefObject<number>;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
+  onSelectViewMode: (mode: 'active' | 'history') => void;
   onSelectScope: (scope: 'active' | number) => void;
   onChangeIncludeEval: (next: boolean) => void;
   onChangeStatusFilter: (updater: StatusBucket | ((prev: StatusBucket) => StatusBucket)) => void;
   onChangeSearchText: (value: string) => void;
-  onToggleNewBatch: () => void;
-  onSetNewBatchOpen: (open: boolean) => void;
+  onGoToUpload: () => void;
+  onDropFilesToUpload: (files: File[]) => void;
   onSetDragging: (dragging: boolean) => void;
-  onAddFiles: (files: File[]) => void;
-  onRemoveFile: (idx: number) => void;
-  onClearFiles: () => void;
-  onToggleDraftExpanded: (idx: number) => void;
-  onUpdateDraft: (idx: number, patch: Partial<Pick<DraftFile, 'targetModel' | 'notes'>>) => void;
-  onAddDraftAttachments: (idx: number, files: File[]) => void;
-  onUpdateDraftAttachmentNote: (idx: number, attIdx: number, note: string) => void;
-  onRemoveDraftAttachment: (idx: number, attIdx: number) => void;
-  onChangeCommonNotes: (notes: string) => void;
-  onApplyCommonNotes: (mode: 'all' | 'empty') => void;
-  onChangeProfile: (id: string) => void;
-  onChangeReviewer: (value: string) => void;
-  onSubmitUpload: (event: React.FormEvent) => void;
   onRetryTask: (taskId: number) => void;
   onRetryAllVisibleFailed: () => void;
   onOpenTask: (taskId: number) => void;
@@ -1515,7 +929,7 @@ export function Workbench({
 
   return (
     <div
-      className="workbench"
+      className="tasks-shell"
       onDragEnter={(e) => {
         if (!canWrite || pickerDisabled) return;
         if (!e.dataTransfer?.types?.includes('Files')) return;
@@ -1544,222 +958,286 @@ export function Workbench({
         onSetDragging(false);
         const dropped = Array.from(e.dataTransfer.files || []);
         if (dropped.length) {
-          onSetNewBatchOpen(true);
-          onAddFiles(dropped);
+          onDropFilesToUpload(dropped);
         }
       }}
     >
       {isDragging && canWrite && !pickerDisabled && (
         <div className="workbench-drop-overlay" aria-hidden="true">
           <div className="workbench-drop-box">
-            <strong>松开鼠标导入图纸</strong>
-            <span>支持 PDF / PNG / JPG / WEBP，将自动展开新建批次面板</span>
+            <strong>松开鼠标前往「上传转化」配置图纸</strong>
+            <span>支持 PDF / PNG / JPG / WEBP，将在整页配置台中逐份填写描述与附件</span>
           </div>
         </div>
       )}
 
-      <BatchRail
-        canWrite={canWrite}
-        newBatchOpen={newBatchOpen}
-        onToggleNewBatch={onToggleNewBatch}
-        batches={batches}
-        batchesMap={batchesMap}
-        progressScope={progressScope}
-        sidebarActiveCount={sidebarActiveCount}
-        includeEval={includeEval}
-        onChangeIncludeEval={onChangeIncludeEval}
-        onSelectScope={onSelectScope}
-        railOpenMobile={railOpenMobile}
-        onCloseMobile={() => setRailOpenMobile(false)}
-      />
-
-      <section className="workbench-center" aria-label="任务工作区">
-        <NewBatchPanel
-          open={newBatchOpen}
-          canWrite={canWrite}
-          isAdmin={isAdmin}
-          pickerDisabled={pickerDisabled}
-          isDragging={isDragging}
-          drafts={drafts}
-          uploadBusy={uploadBusy}
-          batchesLoading={batchesLoading}
-          profiles={profiles}
-          modelCfg={modelCfg}
-          uploadProfileId={uploadProfileId}
-          uploadReviewerValue={uploadReviewerValue}
-          commonNotes={commonNotes}
-          uploadError={uploadError}
-          onClose={() => onSetNewBatchOpen(false)}
-          onAddFiles={onAddFiles}
-          onRemoveFile={onRemoveFile}
-          onClearFiles={onClearFiles}
-          onToggleDraftExpanded={onToggleDraftExpanded}
-          onUpdateDraft={onUpdateDraft}
-          onAddDraftAttachments={onAddDraftAttachments}
-          onUpdateDraftAttachmentNote={onUpdateDraftAttachmentNote}
-          onRemoveDraftAttachment={onRemoveDraftAttachment}
-          onChangeCommonNotes={onChangeCommonNotes}
-          onApplyCommonNotes={onApplyCommonNotes}
-          onChangeProfile={onChangeProfile}
-          onChangeReviewer={onChangeReviewer}
-          onSubmit={onSubmitUpload}
-          onDragStateChange={onSetDragging}
-        />
-
-        <div className="workbench-toolbar">
-          <div className="workbench-toolbar-left">
+      <header className="tasks-subbar">
+        <div className="tasks-subbar-left">
+          <div className="tasks-view-tabs" role="tablist" aria-label="任务与批次视图">
             <button
               type="button"
-              className="secondary btn-sm batch-rail-mobile-btn"
-              onClick={() => setRailOpenMobile((v) => !v)}
-              aria-expanded={railOpenMobile}
+              role="tab"
+              aria-selected={viewMode === 'active'}
+              data-testid="view-tab-active"
+              className={`tasks-view-tab ${viewMode === 'active' ? 'is-active' : ''}`}
+              onClick={() => onSelectViewMode('active')}
             >
-              批次 ▾
+              <span className="batch-active-dot" aria-hidden="true" />
+              <span>当前处理中</span>
+              <span
+                className={`tasks-tab-count num ${
+                  globalConfirmCount > 0 ? 'is-warn' : sidebarActiveCount > 0 ? 'is-info' : ''
+                }`}
+              >
+                {sidebarActiveCount}
+              </span>
             </button>
-            <div className="segmented-filter" data-testid="batch-summary" role="group" aria-label="按状态筛选任务">
-              <button
-                type="button"
-                className={`seg-btn ${statusFilter === 'all' ? 'is-active' : ''}`}
-                onClick={() => onChangeStatusFilter('all')}
-              >
-                <span>全部</span>
-                <strong className="num">{summary.all}</strong>
-              </button>
-              <button
-                type="button"
-                className={`seg-btn tone-info ${statusFilter === 'active' ? 'is-active' : ''}`}
-                onClick={() => onChangeStatusFilter((prev) => (prev === 'active' ? 'all' : 'active'))}
-              >
-                <span className="seg-dot" aria-hidden="true" />
-                <span>进行中</span>
-                <strong className="num">{summary.active}</strong>
-              </button>
-              <button
-                type="button"
-                className={`seg-btn tone-ok ${statusFilter === 'published' ? 'is-active' : ''}`}
-                onClick={() => onChangeStatusFilter((prev) => (prev === 'published' ? 'all' : 'published'))}
-              >
-                <span className="seg-dot" aria-hidden="true" />
-                <span>已发布</span>
-                <strong className="num">{summary.published}</strong>
-              </button>
-              <button
-                type="button"
-                className={`seg-btn tone-warn ${statusFilter === 'confirm' ? 'is-active' : ''}`}
-                onClick={() => onChangeStatusFilter((prev) => (prev === 'confirm' ? 'all' : 'confirm'))}
-              >
-                <span className="seg-dot" aria-hidden="true" />
-                <span>待确认</span>
-                <strong className="num">{summary.confirm}</strong>
-              </button>
-              <button
-                type="button"
-                className={`seg-btn tone-err ${statusFilter === 'failed' ? 'is-active' : ''}`}
-                onClick={() => onChangeStatusFilter((prev) => (prev === 'failed' ? 'all' : 'failed'))}
-              >
-                <span className="seg-dot" aria-hidden="true" />
-                <span>失败</span>
-                <strong className="num">{summary.failed}</strong>
-              </button>
-            </div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'history'}
+              data-testid="view-tab-history"
+              className={`tasks-view-tab ${viewMode === 'history' ? 'is-active' : ''}`}
+              onClick={() => onSelectViewMode('history')}
+            >
+              <span>历史批次</span>
+              <span className="tasks-tab-count num">{batches.length}</span>
+            </button>
           </div>
 
-          <div className="workbench-toolbar-right">
-            <div className="search-input-wrap">
-              <input
-                ref={searchInputRef}
-                type="search"
-                className="workbench-search"
-                value={searchText}
-                onChange={(e) => onChangeSearchText(e.target.value)}
-                placeholder="筛选文件名 / 料号 (/)"
-                aria-label="按文件名或料号搜索"
-              />
-            </div>
-            {canWrite && hasVisibleFailures && (
-              <button
-                type="button"
-                className="secondary btn-sm"
-                onClick={onRetryAllVisibleFailed}
-              >
-                重试失败项
-              </button>
-            )}
-          </div>
+          <select
+            aria-label="按提交时间筛选记录"
+            className="sr-only progress-scope-select"
+            data-testid="progress-scope-select"
+            value={String(progressScope)}
+            onChange={(e) => {
+              const val = e.target.value;
+              onSelectScope(val === 'active' ? 'active' : Number(val));
+            }}
+          >
+            <option value="active">
+              当前处理中{sidebarActiveCount > 0 ? `（${sidebarActiveCount}）` : ''}
+            </option>
+            {batches.map((b, idx) => (
+              <option key={b.id} value={String(b.id)}>
+                {formatBatchTime(b.created_at)} 提交{b.is_eval ? ' [评测]' : ''}{idx === 0 ? '（最新）' : ''}
+              </option>
+            ))}
+          </select>
+
+          <label className="tasks-eval-toggle">
+            <input
+              type="checkbox"
+              data-testid="workbench-show-eval-toggle"
+              checked={includeEval}
+              onChange={(e) => onChangeIncludeEval(e.target.checked)}
+            />
+            <span>显示评测记录</span>
+          </label>
         </div>
 
-        {progressNotice && (
-          <p role="status" className="notice workbench-inline-alert">
-            {progressNotice}
-          </p>
-        )}
-        {progressError && (
-          <p role="alert" className="error workbench-inline-alert">
-            {progressError}
-          </p>
-        )}
-
-        {progressScope === 'active' && showingFallbackLatest && batches[0] && (
-          <div className="workbench-fallback-note">
-            当前无进行中任务，正展示最近一次提交（
-            <span className="num">{formatBatchTime(batches[0].created_at)}</span>）结果
-          </div>
-        )}
-        {typeof progressScope === 'number' && currentBatch && (
-          <div className="workbench-fallback-note">
-            批次时间：<span className="num">{formatBatchTime(currentBatch.created_at)}</span>
-            {' · '}共 <span className="num">{scopedFiles.length}</span> 份图纸
-          </div>
-        )}
-
-        <div className="workbench-table-scroll">
-          {batchesLoading ? (
-            <div className="empty">正在加载任务队列…</div>
-          ) : !filteredFiles.length ? (
-            <div className="empty">
-              {searchText.trim()
-                ? '没有匹配当前关键字的任务，可清空搜索框查看全部。'
-                : statusFilter !== 'all'
-                  ? '当前筛选条件下没有任务，可点击「全部」恢复显示。'
-                  : '暂无转化任务记录，点击左上角「＋ 新建批次」上传图纸即可开始。'}
-            </div>
+        <div className="tasks-subbar-right">
+          {canWrite ? (
+            <button
+              type="button"
+              className="tasks-upload-cta"
+              data-testid="goto-upload-btn"
+              onClick={onGoToUpload}
+            >
+              <span>＋ 上传新图纸</span>
+              <kbd className="kbd-hint">N</kbd>
+            </button>
           ) : (
-            <TaskTable
-              files={filteredFiles}
-              showSubmittedCol={progressScope === 'active'}
-              selectedTaskId={detail?.id ?? null}
-              canWrite={canWrite}
-              versionCache={versionCache}
-              openMenuTaskId={openMenuTaskId}
-              expandedParents={expandedParents}
-              onToggleExpand={(id) =>
-                setExpandedParents((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }))
-              }
-              onToggleMenu={(id) => setOpenMenuTaskId((prev) => (prev === id ? null : id))}
-              onCloseMenu={() => setOpenMenuTaskId(null)}
-              onOpenTask={onOpenTask}
-              onFocusConfirm={onFocusConfirm}
-              onOpenPreview={(vid) => void onOpenVersionPreview(vid)}
-              onRetryTask={onRetryTask}
-              onRequestDelete={onRequestDelete}
-            />
+            <span className="batch-readonly-note">只读权限 · 仅可查看与下载</span>
           )}
         </div>
-      </section>
+      </header>
 
-      <Inspector
-        detail={detail}
-        detailRecord={detailRecord}
-        detailProgress={detailProgress}
-        detailState={detailState}
-        canWrite={canWrite}
-        profiles={profiles}
-        modelCfg={modelCfg}
-        focusConfirmTaskId={focusConfirmTaskId}
-        onClose={onCloseDetail}
-        onPreview={onOpenPreview}
-        onRequestDelete={onRequestDelete}
-      />
+      <div className={`workbench ${viewMode === 'history' ? 'is-history-split' : 'is-single-col'}`}>
+        {viewMode === 'history' && (
+          <HistoryBatchRail
+            batches={batches}
+            batchesMap={batchesMap}
+            progressScope={progressScope}
+            onSelectScope={onSelectScope}
+            railOpenMobile={railOpenMobile}
+            onCloseMobile={() => setRailOpenMobile(false)}
+          />
+        )}
+
+        <section className="workbench-center" aria-label="任务工作区">
+          <div className="workbench-toolbar">
+            <div className="workbench-toolbar-left">
+              {viewMode === 'history' && (
+                <button
+                  type="button"
+                  className="secondary btn-sm batch-rail-mobile-btn"
+                  onClick={() => setRailOpenMobile((v) => !v)}
+                  aria-expanded={railOpenMobile}
+                >
+                  批次 ▾
+                </button>
+              )}
+              <div className="segmented-filter" data-testid="batch-summary" role="group" aria-label="按状态筛选任务">
+                <button
+                  type="button"
+                  className={`seg-btn ${statusFilter === 'all' ? 'is-active' : ''}`}
+                  onClick={() => onChangeStatusFilter('all')}
+                >
+                  <span>全部</span>
+                  <strong className="num">{summary.all}</strong>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn tone-info ${statusFilter === 'active' ? 'is-active' : ''}`}
+                  onClick={() => onChangeStatusFilter((prev) => (prev === 'active' ? 'all' : 'active'))}
+                >
+                  <span className="seg-dot" aria-hidden="true" />
+                  <span>进行中</span>
+                  <strong className="num">{summary.active}</strong>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn tone-ok ${statusFilter === 'published' ? 'is-active' : ''}`}
+                  onClick={() => onChangeStatusFilter((prev) => (prev === 'published' ? 'all' : 'published'))}
+                >
+                  <span className="seg-dot" aria-hidden="true" />
+                  <span>已发布</span>
+                  <strong className="num">{summary.published}</strong>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn tone-warn ${statusFilter === 'confirm' ? 'is-active' : ''}`}
+                  onClick={() => onChangeStatusFilter((prev) => (prev === 'confirm' ? 'all' : 'confirm'))}
+                >
+                  <span className="seg-dot" aria-hidden="true" />
+                  <span>待确认</span>
+                  <strong className="num">{summary.confirm}</strong>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn tone-err ${statusFilter === 'failed' ? 'is-active' : ''}`}
+                  onClick={() => onChangeStatusFilter((prev) => (prev === 'failed' ? 'all' : 'failed'))}
+                >
+                  <span className="seg-dot" aria-hidden="true" />
+                  <span>失败</span>
+                  <strong className="num">{summary.failed}</strong>
+                </button>
+              </div>
+            </div>
+
+            <div className="workbench-toolbar-right">
+              <div className="search-input-wrap">
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  className="workbench-search"
+                  value={searchText}
+                  onChange={(e) => onChangeSearchText(e.target.value)}
+                  placeholder="筛选文件名 / 料号 (/)"
+                  aria-label="按文件名或料号搜索"
+                />
+              </div>
+              {canWrite && hasVisibleFailures && (
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  onClick={onRetryAllVisibleFailed}
+                >
+                  重试失败项
+                </button>
+              )}
+            </div>
+          </div>
+
+          {progressNotice && (
+            <p role="status" className="notice workbench-inline-alert">
+              {progressNotice}
+            </p>
+          )}
+          {progressError && (
+            <p role="alert" className="error workbench-inline-alert">
+              {progressError}
+            </p>
+          )}
+
+          {viewMode === 'active' && showingFallbackLatest && batches[0] && (
+            <div className="workbench-fallback-note">
+              <span>
+                当前无进行中任务，正展示最近一次提交（
+                <span className="num">{formatBatchTime(batches[0].created_at)}</span>）结果
+              </span>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => onSelectViewMode('history')}
+              >
+                查看全部历史批次 →
+              </button>
+            </div>
+          )}
+          {viewMode === 'history' && currentBatch && (
+            <div className="workbench-fallback-note">
+              <span>
+                批次时间：<span className="num">{formatBatchTime(currentBatch.created_at)}</span>
+                {' · '}共 <span className="num">{scopedFiles.length}</span> 份图纸
+              </span>
+            </div>
+          )}
+
+          <div className="workbench-table-scroll">
+            {batchesLoading ? (
+              <div className="empty">正在加载任务队列…</div>
+            ) : !filteredFiles.length ? (
+              <div className="empty">
+                {searchText.trim()
+                  ? '没有匹配当前关键字的任务，可清空搜索框查看全部。'
+                  : statusFilter !== 'all'
+                    ? '当前筛选条件下没有任务，可点击「全部」恢复显示。'
+                    : viewMode === 'history'
+                      ? '暂无历史提交批次。'
+                      : canWrite
+                        ? '暂无转化任务记录，点击右上角「＋ 上传新图纸」即可开始。'
+                        : '暂无转化任务记录。'}
+              </div>
+            ) : (
+              <TaskTable
+                files={filteredFiles}
+                showSubmittedCol={viewMode === 'active'}
+                selectedTaskId={detail?.id ?? null}
+                canWrite={canWrite}
+                versionCache={versionCache}
+                openMenuTaskId={openMenuTaskId}
+                expandedParents={expandedParents}
+                onToggleExpand={(id) =>
+                  setExpandedParents((prev) => ({ ...prev, [id]: !(prev[id] ?? true) }))
+                }
+                onToggleMenu={(id) => setOpenMenuTaskId((prev) => (prev === id ? null : id))}
+                onCloseMenu={() => setOpenMenuTaskId(null)}
+                onOpenTask={onOpenTask}
+                onFocusConfirm={onFocusConfirm}
+                onOpenPreview={(vid) => void onOpenVersionPreview(vid)}
+                onRetryTask={onRetryTask}
+                onRequestDelete={onRequestDelete}
+              />
+            )}
+          </div>
+        </section>
+
+        <Inspector
+          detail={detail}
+          detailRecord={detailRecord}
+          detailProgress={detailProgress}
+          detailState={detailState}
+          canWrite={canWrite}
+          profiles={profiles}
+          modelCfg={modelCfg}
+          focusConfirmTaskId={focusConfirmTaskId}
+          onClose={onCloseDetail}
+          onPreview={onOpenPreview}
+          onRequestDelete={onRequestDelete}
+        />
+      </div>
     </div>
   );
 }

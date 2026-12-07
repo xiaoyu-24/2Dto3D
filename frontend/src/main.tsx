@@ -6,20 +6,23 @@ import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './Mo
 import { ChangePasswordModal, ForcePasswordChangeModal, type AuthUser } from './PasswordModal';
 import { PreviewModal } from './PreviewModal';
 import type { PreviewOpenOptions } from './reviewLinkage';
-import { Versions, type Version } from './Versions';
 import {
-  classifyJob,
   fileExt,
   isImageFile,
   MAX_ATTACHMENTS,
   MAX_FILE_BYTES,
+  UploadStudio,
+  type DraftAttachment,
+  type DraftFile,
+} from './UploadStudio';
+import { Versions, type Version } from './Versions';
+import {
+  classifyJob,
   Workbench,
   type Batch,
   type BatchRef,
   type DeleteTarget,
   type DisplayTaskFile,
-  type DraftAttachment,
-  type DraftFile,
   type Progress,
   type StatusBucket,
   type Task,
@@ -29,7 +32,7 @@ import './style.css';
 
 type User = AuthUser;
 type Receipt = { task_id: number; reused: boolean; message: string };
-type WorkspaceTab = 'workbench' | 'versions' | 'model' | 'access';
+type WorkspaceTab = 'workbench' | 'upload' | 'versions' | 'model' | 'access';
 
 const ROLE_TEXT: Record<string, string> = {
   admin: '管理员',
@@ -268,10 +271,14 @@ function Workspace({
   onLogout: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('workbench');
+  const [workbenchView, setWorkbenchView] = useState<'active' | 'history'>('active');
   const [includeEval, setIncludeEval] = useState(false);
   const [railExpanded, setRailExpanded] = useState<boolean>(() => {
     try {
-      return window.localStorage.getItem('ui.railExpanded') === 'true';
+      const saved = window.localStorage.getItem('ui.railExpanded');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+      return typeof window !== 'undefined' && window.innerWidth >= 1360;
     } catch {
       return false;
     }
@@ -289,7 +296,6 @@ function Workspace({
   const [progressScope, setProgressScope] = useState<'active' | number>('active');
   const [statusFilter, setStatusFilter] = useState<StatusBucket>('all');
   const [searchText, setSearchText] = useState('');
-  const [newBatchOpen, setNewBatchOpen] = useState(false);
   const [batchesLoading, setBatchesLoading] = useState(true);
 
   const [detail, setDetail] = useState<Task | null>(null);
@@ -303,7 +309,7 @@ function Workspace({
   }
   const [versionCache, setVersionCache] = useState<Record<number, Version>>({});
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(
-    () => typeof window !== 'undefined' && window.innerWidth < 1280,
+    () => typeof window !== 'undefined' && window.innerWidth < 1024,
   );
 
   const [commonNotes, setCommonNotes] = useState('');
@@ -335,7 +341,7 @@ function Workspace({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    const mq = window.matchMedia('(max-width: 1279px)');
+    const mq = window.matchMedia('(max-width: 1023px)');
     const sync = () => setIsNarrowViewport(mq.matches);
     sync();
     mq.addEventListener('change', sync);
@@ -368,13 +374,16 @@ function Workspace({
   const canManageAccess = isAdmin;
 
   useEffect(() => {
+    if (!canWrite && activeTab === 'upload') {
+      setActiveTab('workbench');
+    }
     if (!isAdmin && activeTab === 'model') {
       setActiveTab('workbench');
     }
     if (!canManageAccess && activeTab === 'access') {
       setActiveTab('workbench');
     }
-  }, [isAdmin, canManageAccess, activeTab]);
+  }, [canWrite, isAdmin, canManageAccess, activeTab]);
 
   const report = useCallback(
     (e: unknown, target: 'upload' | 'progress' = 'progress') => {
@@ -419,19 +428,42 @@ function Workspace({
   );
 
   useEffect(() => {
+    if (workbenchView === 'history' && progressScope === 'active' && batches.length > 0) {
+      const firstId = batches[0].id;
+      setProgressScope(firstId);
+      if (!batchesMap[firstId] && !user.must_change_password) {
+        void refreshBatchesAndDetails(firstId, includeEval).catch((e) => report(e));
+      }
+    }
+  }, [
+    workbenchView,
+    progressScope,
+    batches,
+    batchesMap,
+    includeEval,
+    user.must_change_password,
+    refreshBatchesAndDetails,
+    report,
+  ]);
+
+  useEffect(() => {
     let active = true;
     setBatches([]);
     setBatchesMap({});
+    setWorkbenchView('active');
     setProgressScope('active');
     setStatusFilter('all');
     setSearchText('');
-    setNewBatchOpen(false);
     setDetail(null);
     setFocusConfirmTaskId(null);
     setVersionCache({});
     fetchingVersionsRef.current.clear();
     setDrafts((prev) => {
       for (const d of prev) {
+        if (d.previewUrl) {
+          URL.revokeObjectURL(d.previewUrl);
+          draftUrlsRef.current.delete(d.previewUrl);
+        }
         for (const att of d.attachments) {
           if (att.previewUrl) {
             URL.revokeObjectURL(att.previewUrl);
@@ -597,7 +629,7 @@ function Workspace({
       if (activeTab === 'workbench') {
         if ((event.key === 'n' || event.key === 'N') && canWrite) {
           event.preventDefault();
-          setNewBatchOpen((v) => !v);
+          setActiveTab('upload');
           return;
         }
         if (event.key === '/') {
@@ -680,6 +712,14 @@ function Workspace({
     }
   }
 
+  function revokeDraftUrls(draft: DraftFile) {
+    if (draft.previewUrl) {
+      URL.revokeObjectURL(draft.previewUrl);
+      draftUrlsRef.current.delete(draft.previewUrl);
+    }
+    revokeAttachmentUrls(draft.attachments);
+  }
+
   function addFiles(incoming: File[]) {
     if (!incoming.length) return;
     const accepted: File[] = [];
@@ -701,12 +741,17 @@ function Workspace({
           const key = `${f.name}:${f.size}:${f.lastModified}`;
           if (!seen.has(key)) {
             seen.add(key);
+            let previewUrl: string | undefined;
+            if (isImageFile(f)) {
+              previewUrl = URL.createObjectURL(f);
+              draftUrlsRef.current.add(previewUrl);
+            }
             next.push({
               file: f,
               targetModel: '',
               notes: '',
               attachments: [],
-              expanded: false,
+              previewUrl,
             });
           }
         }
@@ -718,24 +763,20 @@ function Workspace({
   function removeSelectedFile(index: number) {
     setDrafts((prev) => {
       const target = prev[index];
-      if (target) revokeAttachmentUrls(target.attachments);
+      if (target) revokeDraftUrls(target);
       return prev.filter((_, i) => i !== index);
     });
   }
 
   function clearDrafts() {
     setDrafts((prev) => {
-      for (const d of prev) revokeAttachmentUrls(d.attachments);
+      for (const d of prev) revokeDraftUrls(d);
       return [];
     });
   }
 
-  function toggleDraftExpanded(index: number) {
-    setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, expanded: !d.expanded } : d)));
-  }
-
   function updateDraft(index: number, patch: Partial<Pick<DraftFile, 'targetModel' | 'notes'>>) {
-    setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch } : d)));
+    setDrafts((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch, uploadError: undefined } : d)));
   }
 
   function addDraftAttachments(index: number, incoming: File[]) {
@@ -769,6 +810,7 @@ function Workspace({
           ...draft,
           attachments: nextAtts,
           attachmentError: errors.join('；'),
+          uploadError: undefined,
         };
       }),
     );
@@ -781,6 +823,7 @@ function Workspace({
           ? {
               ...draft,
               attachments: draft.attachments.map((att, ai) => (ai === attIndex ? { ...att, note } : att)),
+              uploadError: undefined,
             }
           : draft,
       ),
@@ -797,6 +840,7 @@ function Workspace({
           ...draft,
           attachments: draft.attachments.filter((_, ai) => ai !== attIndex),
           attachmentError: '',
+          uploadError: undefined,
         };
       }),
     );
@@ -808,7 +852,7 @@ function Workspace({
     setDrafts((prev) =>
       prev.map((d) => {
         if (mode === 'empty' && d.notes.trim()) return d;
-        return { ...d, notes: value };
+        return { ...d, notes: value, uploadError: undefined };
       }),
     );
   }
@@ -824,8 +868,9 @@ function Workspace({
         method: 'POST',
         body: JSON.stringify({ request_key: createRequestKey(), is_eval: false }),
       });
-      const receipts: string[] = [];
+      const receipts: Receipt[] = [];
       const failures: string[] = [];
+      const remainingDrafts: DraftFile[] = [];
       for (const draft of drafts) {
         const file = draft.file;
         try {
@@ -850,25 +895,39 @@ function Workspace({
           if (uploadReviewerValue === 'none') data.append('disable_reviewer', 'true');
           else if (uploadReviewerValue) data.append('reviewer_profile_id', uploadReviewerValue);
           const receipt = await api<Receipt>(`/batches/${created.id}/files`, { method: 'POST', body: data });
-          receipts.push(`${file.name}：${receipt.message} · 任务 #${receipt.task_id}`);
+          receipts.push(receipt);
+          revokeDraftUrls(draft);
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) {
             onLogout();
             return;
           }
-          failures.push(`${file.name}：${(e as Error).message}`);
+          const msg = (e as Error).message;
+          failures.push(`${file.name}：${msg}`);
+          remainingDrafts.push({ ...draft, uploadError: msg });
         }
       }
+      setDrafts(remainingDrafts);
+      if (failures.length) setUploadError(failures.join('\n'));
+      await refreshBatchesAndDetails(receipts.length ? created.id : progressScope, includeEval);
       if (receipts.length) {
         setLastSubmittedBatchId(created.id);
-        setProgressScope(created.id);
         setStatusFilter('all');
-        setNewBatchOpen(false);
-        setUploadNotice(`已提交 ${receipts.length} 份图纸进入后台转化队列`);
+        if (remainingDrafts.length === 0) {
+          const hasFreshQueued = receipts.some((r) => !r.reused);
+          if (hasFreshQueued) {
+            setWorkbenchView('active');
+            setProgressScope('active');
+          } else {
+            setWorkbenchView('history');
+            setProgressScope(created.id);
+          }
+          setActiveTab('workbench');
+          setUploadNotice(`已提交 ${receipts.length} 份图纸进入后台转化队列`);
+        } else {
+          setUploadNotice(`已提交 ${receipts.length} 份，另有 ${remainingDrafts.length} 份失败已保留在配置清单中`);
+        }
       }
-      if (failures.length) setUploadError(failures.join('\n'));
-      clearDrafts();
-      await refreshBatchesAndDetails(receipts.length ? created.id : progressScope, includeEval);
     } catch (e) {
       report(e, 'upload');
     } finally {
@@ -978,7 +1037,12 @@ function Workspace({
       );
       const nextList = await refreshBatchesAndDetails(progressScope, includeEval);
       if (typeof progressScope === 'number' && !nextList.some((b) => b.id === progressScope)) {
-        setProgressScope('active');
+        if (workbenchView === 'history' && nextList.length > 0) {
+          setProgressScope(nextList[0].id);
+        } else {
+          setWorkbenchView('active');
+          setProgressScope('active');
+        }
       }
     } catch (e) {
       report(e);
@@ -988,8 +1052,23 @@ function Workspace({
     }
   }
 
+  function selectViewMode(mode: 'active' | 'history') {
+    setWorkbenchView(mode);
+    setStatusFilter('all');
+    if (mode === 'active') {
+      setProgressScope('active');
+    } else if (progressScope === 'active' && batches.length > 0) {
+      const targetId = batches[0].id;
+      setProgressScope(targetId);
+      if (!batchesMap[targetId] && !user.must_change_password) {
+        void refreshBatchesAndDetails(targetId, includeEval).catch((e) => report(e));
+      }
+    }
+  }
+
   function selectBatchScope(scope: 'active' | number) {
     setProgressScope(scope);
+    setWorkbenchView(scope === 'active' ? 'active' : 'history');
     setStatusFilter('all');
     if (typeof scope === 'number' && !batchesMap[scope] && !user.must_change_password) {
       void refreshBatchesAndDetails(scope, includeEval).catch((e) => report(e));
@@ -1002,7 +1081,8 @@ function Workspace({
   }
 
   const pageTitles: Record<WorkspaceTab, string> = {
-    workbench: '批量工作台',
+    workbench: '任务与批次',
+    upload: '上传转化',
     versions: '3D 成品库',
     model: '模型供应商',
     access: '用户与权限',
@@ -1011,12 +1091,13 @@ function Workspace({
   const pickerDisabled = uploadBusy || batchesLoading;
   const hasVisibleFailures = scopedJobs.some((job) => job.stage_state === 'failed');
 
-  const isWorkbenchDesktop = activeTab === 'workbench' && !isNarrowViewport;
+  const isDesktopPane =
+    (activeTab === 'workbench' || (activeTab === 'upload' && drafts.length > 0)) && !isNarrowViewport;
 
   return (
-    <div className={`workspace ${railExpanded ? 'is-rail-expanded' : ''} ${isWorkbenchDesktop ? 'is-workbench-desktop' : ''}`}>
+    <div className={`workspace ${railExpanded ? 'is-rail-expanded' : ''} ${isDesktopPane ? 'is-workbench-desktop' : ''}`}>
       <aside className={`rail ${railExpanded ? 'is-expanded' : ''}`}>
-        <div className="wordmark" title="2D → 3D 工作台">
+        <div className="wordmark" title="2D → 3D 平台">
           {railExpanded ? (
             <>
               2D <span>→</span> 3D
@@ -1031,9 +1112,10 @@ function Workspace({
           <button
             type="button"
             className={`nav-button ${activeTab === 'workbench' ? 'active' : ''}`}
-            data-tooltip="工作台"
-            title={railExpanded ? undefined : '工作台'}
-            aria-label="工作台"
+            data-testid="nav-workbench"
+            data-tooltip="任务与批次"
+            title={railExpanded ? undefined : '任务与批次'}
+            aria-label="任务与批次"
             onClick={() => setActiveTab('workbench')}
           >
             <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -1041,16 +1123,39 @@ function Workspace({
               <rect x="8" y="2.5" width="6" height="5" rx="1" stroke="currentColor" strokeWidth="1.4" />
               <rect x="8" y="8.5" width="6" height="5" rx="1" stroke="currentColor" strokeWidth="1.4" />
             </svg>
-            <span className="nav-label">工作台</span>
+            <span className="nav-label">任务与批次</span>
             {sidebarActiveCount > 0 && (
               <span className={`rail-badge ${globalConfirmCount > 0 ? 'is-warn' : 'is-info'}`}>
                 {sidebarActiveCount}
               </span>
             )}
           </button>
+          {canWrite && (
+            <button
+              type="button"
+              className={`nav-button ${activeTab === 'upload' ? 'active' : ''}`}
+              data-testid="nav-upload"
+              data-tooltip="上传转化"
+              title={railExpanded ? undefined : '上传转化'}
+              aria-label="上传转化"
+              onClick={() => setActiveTab('upload')}
+            >
+              <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 10.5V3M8 3L5 6M8 3l3 3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M2.5 11.5v1a1 1 0 001 1h9a1 1 0 001-1v-1" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+              </svg>
+              <span className="nav-label">上传转化</span>
+              {drafts.length > 0 && (
+                <span className="rail-badge is-draft" title={`${drafts.length} 份待提交草稿`}>
+                  {drafts.length}
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             className={`nav-button ${activeTab === 'versions' ? 'active' : ''}`}
+            data-testid="nav-versions"
             data-tooltip="成品库"
             title={railExpanded ? undefined : '成品库'}
             aria-label="成品库"
@@ -1205,9 +1310,22 @@ function Workspace({
                 setMobileNavOpen(false);
               }}
             >
-              工作台
+              任务与批次
               {sidebarActiveCount > 0 && <span className="count num">{sidebarActiveCount}</span>}
             </button>
+            {canWrite && (
+              <button
+                type="button"
+                className={`mobile-nav-item ${activeTab === 'upload' ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveTab('upload');
+                  setMobileNavOpen(false);
+                }}
+              >
+                上传转化
+                {drafts.length > 0 && <span className="count num">{drafts.length}</span>}
+              </button>
+            )}
             <button
               type="button"
               className={`mobile-nav-item ${activeTab === 'versions' ? 'active' : ''}`}
@@ -1256,7 +1374,11 @@ function Workspace({
           </div>
         )}
 
-        <main className={`content ${activeTab === 'workbench' ? 'content-workbench' : ''}`}>
+        <main
+          className={`content ${
+            activeTab === 'workbench' || activeTab === 'upload' ? 'content-workbench' : ''
+          }`}
+        >
           {activeTab === 'access' && canManageAccess ? (
             <AccessControlPanel
               currentUser={user}
@@ -1282,31 +1404,58 @@ function Workspace({
                 void refreshBatchesAndDetails(progressScope, includeEval);
               }}
             />
+          ) : activeTab === 'upload' && canWrite ? (
+            <UploadStudio
+              canWrite={canWrite}
+              isAdmin={isAdmin}
+              pickerDisabled={pickerDisabled}
+              isDragging={isDragging}
+              drafts={drafts}
+              uploadBusy={uploadBusy}
+              batchesLoading={batchesLoading}
+              profiles={isAdmin ? profiles : []}
+              modelCfg={modelCfg}
+              uploadProfileId={uploadProfileId}
+              uploadReviewerValue={uploadReviewerValue}
+              commonNotes={commonNotes}
+              uploadError={uploadError}
+              dragDepthRef={dragDepthRef}
+              onSetDragging={(dragging) => {
+                if (!dragging) dragDepthRef.current = 0;
+                setIsDragging(dragging);
+              }}
+              onAddFiles={addFiles}
+              onRemoveFile={removeSelectedFile}
+              onClearFiles={clearDrafts}
+              onUpdateDraft={updateDraft}
+              onAddDraftAttachments={addDraftAttachments}
+              onUpdateDraftAttachmentNote={updateDraftAttachmentNote}
+              onRemoveDraftAttachment={removeDraftAttachment}
+              onChangeCommonNotes={setCommonNotes}
+              onApplyCommonNotes={applyCommonNotes}
+              onChangeProfile={setUploadProfileId}
+              onChangeReviewer={setUploadReviewerValue}
+              onSubmit={(e) => void upload(e)}
+            />
           ) : (
             <Workbench
               canWrite={canWrite}
-              isAdmin={isAdmin}
               batches={batches}
               batchesMap={batchesMap}
               batchesLoading={batchesLoading}
+              viewMode={workbenchView}
               progressScope={progressScope}
               includeEval={includeEval}
               statusFilter={statusFilter}
               searchText={searchText}
-              newBatchOpen={newBatchOpen}
               scopedFiles={scopedFiles}
               visibleFiles={visibleFiles}
               showingFallbackLatest={showingFallbackLatest}
               summary={summary}
               sidebarActiveCount={sidebarActiveCount}
+              globalConfirmCount={globalConfirmCount}
               hasVisibleFailures={hasVisibleFailures}
-              drafts={drafts}
               isDragging={isDragging}
-              uploadBusy={uploadBusy}
-              uploadError={uploadError}
-              uploadProfileId={uploadProfileId}
-              uploadReviewerValue={uploadReviewerValue}
-              commonNotes={commonNotes}
               profiles={isAdmin ? profiles : []}
               modelCfg={modelCfg}
               progressNotice={progressNotice}
@@ -1322,29 +1471,20 @@ function Workspace({
               pickerDisabled={pickerDisabled}
               dragDepthRef={dragDepthRef}
               searchInputRef={searchInputRef}
+              onSelectViewMode={selectViewMode}
               onSelectScope={selectBatchScope}
               onChangeIncludeEval={setIncludeEval}
               onChangeStatusFilter={setStatusFilter}
               onChangeSearchText={setSearchText}
-              onToggleNewBatch={() => setNewBatchOpen((v) => !v)}
-              onSetNewBatchOpen={setNewBatchOpen}
+              onGoToUpload={() => setActiveTab('upload')}
+              onDropFilesToUpload={(files) => {
+                addFiles(files);
+                setActiveTab('upload');
+              }}
               onSetDragging={(dragging) => {
                 if (!dragging) dragDepthRef.current = 0;
                 setIsDragging(dragging);
               }}
-              onAddFiles={addFiles}
-              onRemoveFile={removeSelectedFile}
-              onClearFiles={clearDrafts}
-              onToggleDraftExpanded={toggleDraftExpanded}
-              onUpdateDraft={updateDraft}
-              onAddDraftAttachments={addDraftAttachments}
-              onUpdateDraftAttachmentNote={updateDraftAttachmentNote}
-              onRemoveDraftAttachment={removeDraftAttachment}
-              onChangeCommonNotes={setCommonNotes}
-              onApplyCommonNotes={applyCommonNotes}
-              onChangeProfile={setUploadProfileId}
-              onChangeReviewer={setUploadReviewerValue}
-              onSubmitUpload={(e) => void upload(e)}
               onRetryTask={(id) => void retryTask(id)}
               onRetryAllVisibleFailed={() => void retryAllVisibleFailed()}
               onOpenTask={openTask}
@@ -1368,7 +1508,13 @@ function Workspace({
               className="btn-sm"
               data-testid="go-progress-btn"
               onClick={() => {
-                setProgressScope(lastSubmittedBatchId ?? 'active');
+                if (lastSubmittedBatchId) {
+                  setWorkbenchView('history');
+                  setProgressScope(lastSubmittedBatchId);
+                } else {
+                  setWorkbenchView('active');
+                  setProgressScope('active');
+                }
                 setStatusFilter('all');
                 setActiveTab('workbench');
                 setUploadNotice('');
