@@ -19,6 +19,7 @@ from app.auth import (
 from app.db import engine, one, rows
 from app.dynamic_routes import router as dynamic_router
 from app.ingest import MAX_PDF_BYTES, accept_file, create_batch
+from app.library_routes import router as library_router
 from app.supplements import MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_TASK
 from app.m1_routes import router as m1_router
 from app.m2_routes import router as m2_router
@@ -33,6 +34,7 @@ app.include_router(m2_router)
 app.include_router(version_router)
 app.include_router(model_config_router)
 app.include_router(dynamic_router)
+app.include_router(library_router)
 User = Annotated[dict, Depends(current_user)]
 SessionUser = Annotated[dict, Depends(current_user_allow_password_change)]
 

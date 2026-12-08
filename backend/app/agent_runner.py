@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from app.deepseek_client import DeepSeekAPIError
 from app.drawing_input import PreparedAttachment, PreparedDrawing, encode_vision_image
+from app.library import render_library_report_section
 from app.reading_spec import (
     classify_manual_category,
     format_reading_spec_for_modeling,
@@ -456,8 +457,14 @@ def render_acceptance_report(
     reviewer_model_name: str | None = None,
     user_notes: str | None = None,
     attachments: list[Any] | None = None,
+    library_mode: str | None = None,
+    library_refs: dict[str, Any] | None = None,
 ) -> bytes:
-    lines = [
+    lib_banner, lib_section_lines = render_library_report_section(library_mode, library_refs)
+    lines = []
+    if lib_banner:
+        lines.extend([lib_banner, ""])
+    lines.extend([
         f"# 3D 转化验收报告 · {part_number}",
         "",
         f"- 产品名称：{title}",
@@ -468,7 +475,7 @@ def render_acceptance_report(
         f"- 离线 HTML SHA-256：`{html_sha256}`",
         f"- 建模脚本 SHA-256：`{job_sha256}`",
         f"- 模型 Token 用量：输入 {usage.get('input_tokens', 0)} / 输出 {usage.get('output_tokens', 0)}",
-    ]
+    ])
     if reading_spec:
         cal = reading_spec.get("calibration_summary") or {}
         src_counts: dict[str, int] = {}
@@ -590,6 +597,9 @@ def render_acceptance_report(
                 lines.append(f"  - `{item_id}` {item_desc}（{ref_label}）")
         else:
             lines.append("- 未检出标注为 `user_supplied` 的规格项。")
+
+    if lib_section_lines:
+        lines += lib_section_lines
 
     iv = validation.get("independent_verification")
     if reading_spec is not None or review_diff is not None or iv is not None:
@@ -919,6 +929,7 @@ def run_reading_phase(
     attachments: list[PreparedAttachment] | None = None,
     confirmation_answer: str | None = None,
     allow_confirmation: bool = True,
+    library_context: str | None = None,
     max_steps: int = 5,
     on_step: Callable[[list[dict[str, Any]], dict[str, int]], None] | None = None,
 ) -> dict[str, Any]:
@@ -939,6 +950,8 @@ def run_reading_phase(
         intro.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
     if confirmation_answer and confirmation_answer.strip():
         intro.append(f"用户最新确认答复：{confirmation_answer.strip()}")
+    if library_context and library_context.strip():
+        intro.append(library_context.strip())
     if not allow_confirmation:
         intro.append(CONFIRMATION_BUDGET_EXHAUSTED_NOTICE)
 
@@ -1316,6 +1329,7 @@ def run_modeling_phase(
     attachments: list[PreparedAttachment] | None = None,
     confirmation_answer: str | None = None,
     allow_confirmation: bool = True,
+    library_context: str | None = None,
     existing_zooms: dict[str, bytes] | None = None,
     independent_verify_mode: str = "shadow",
     max_steps: int = 8,
@@ -1327,6 +1341,8 @@ def run_modeling_phase(
         "你的 `PART_MANIFEST` 必须完整包含读图规格中所有 `source=drawing/user_confirmed/user_supplied` 的 `part_id` 与对应 `expected_solids`，并按常识补全内部导线/绝缘体；准备好后调用 `build_and_verify_cad` 执行建模与独立回读验证。",
         format_reading_spec_for_modeling(reading_spec),
     ]
+    if library_context and library_context.strip():
+        intro_lines.append(library_context.strip())
     if user_hint and user_hint.strip():
         intro_lines.append(f"用户补充要求 / 目标型号提示：{user_hint.strip()}")
     if confirmation_answer and confirmation_answer.strip():

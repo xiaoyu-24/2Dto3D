@@ -18,6 +18,19 @@ from app.db import engine, one
 from app.deepseek_client import DeepSeekClient
 from app.drawing_input import prepare_attachments, prepare_drawing
 from app.ingest import put_bytes
+from app.library import (
+    compute_reading_spec_diff,
+    derive_series_key,
+    extract_drawing_version,
+    extract_l3_inferred_reference,
+    format_l2_modeling_context,
+    format_l3_context,
+    list_series_rules,
+    match_l1_entry,
+    match_l2_entry,
+    match_l3_entries,
+    record_correction_logs,
+)
 from app.m1_sample import checked_blob, encode_json
 from app.model_config import resolve_reviewer_config, resolve_runtime_config
 from app.model_family import check_cross_family
@@ -148,8 +161,9 @@ def _reindex_steps(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
 def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executor=None) -> bool:
     with engine.connect() as conn:
         row = one(conn, """SELECT t.id AS task_id, s.filename, s.sha, b.project_id,
-            r.profile_id, r.reviewer_profile_id, r.source_kind, r.user_hint, r.user_notes, r.answer_text,
-            r.reading_sha, r.reading_version, r.review_diff_sha, f.body
+            r.profile_id, r.reviewer_profile_id, r.source_kind, r.user_hint, r.user_notes,
+            r.answer_text, r.answered_by, r.answered_at,
+            r.reading_sha, r.reading_version, r.review_diff_sha, r.bypass_library, f.body
             FROM product_task t
             JOIN source_file s ON s.id=t.source_id
             JOIN upload_batch b ON b.id=s.batch_id
@@ -173,6 +187,13 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                ORDER BY id DESC LIMIT 1""",
             sid=stage["id"],
         )
+        last_rerun_event = one(
+            conn,
+            """SELECT detail FROM stage_event
+               WHERE stage_id=:sid AND kind='rerun_requested'
+               ORDER BY id DESC LIMIT 1""",
+            sid=stage["id"],
+        )
         att_rows = load_task_attachments(conn, stage["task_id"])
         att_bodies: dict[bytes, bytes] = {}
         for att in att_rows:
@@ -183,6 +204,62 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             if blob and blob["body"] is not None:
                 att_bodies[asha] = checked_blob(blob["body"], asha)
         source_bytes = checked_blob(row["body"], row["sha"])
+
+        # Position 1 (before reading): check L1 exact reuse eligibility
+        answer_text_clean = str(row["answer_text"] or "").strip()
+        confirmation_used = bool(answer_text_clean)
+        l1_match = (
+            match_l1_entry(
+                conn,
+                bytes(row["sha"]),
+                user_hint=row["user_hint"],
+                user_notes=row.get("user_notes"),
+                attachment_count=len(att_rows),
+                bypass_library=bool(row.get("bypass_library")),
+            )
+            if (not confirmation_used and prev_reading_spec is None)
+            else None
+        )
+        l1_blobs: dict[str, Any] = {}
+        if l1_match is not None:
+            l1_html_sha = l1_match.get("html_sha") or l1_match.get("ver_html_sha")
+            l1_step_sha = l1_match.get("step_sha") or l1_match.get("ver_step_sha")
+            l1_geo_sha = l1_match.get("geometry_sha") or l1_match.get("ver_geometry_sha")
+            l1_val_sha = l1_match.get("validation_sha") or l1_match.get("ver_checklist_sha")
+            l1_job_sha = l1_match.get("job_code_sha")
+            l1_read_sha = l1_match.get("reading_sha")
+            l1_rdiff_sha = l1_match.get("source_review_diff_sha")
+            l1_val_obj = _read_optional_json_blob(conn, l1_val_sha)
+            l1_read_obj = _read_optional_json_blob(conn, l1_read_sha)
+            l1_rdiff_obj = _read_optional_json_blob(conn, l1_rdiff_sha)
+            if all((l1_html_sha, l1_step_sha, l1_geo_sha, l1_val_sha, l1_job_sha, l1_val_obj)):
+                l1_blobs = {
+                    "html_sha": bytes(l1_html_sha),
+                    "step_sha": bytes(l1_step_sha),
+                    "geometry_sha": bytes(l1_geo_sha),
+                    "validation_sha": bytes(l1_val_sha),
+                    "job_sha": bytes(l1_job_sha),
+                    "reading_sha": bytes(l1_read_sha) if l1_read_sha else None,
+                    "review_diff_sha": bytes(l1_rdiff_sha) if l1_rdiff_sha else None,
+                    "validation": l1_val_obj,
+                    "reading_spec": l1_read_obj,
+                    "review_diff": l1_rdiff_obj,
+                }
+            else:
+                l1_match = None
+
+    notes_rerun_prev_reading_sha: str | None = None
+    notes_rerun_operator_id: int | None = None
+    if last_rerun_event and last_rerun_event.get("detail") is not None:
+        raw_rr = last_rerun_event["detail"]
+        try:
+            rr_det = raw_rr if isinstance(raw_rr, dict) else json.loads(raw_rr)
+            if isinstance(rr_det, dict) and rr_det.get("notes_changed") and rr_det.get("prev_reading_sha"):
+                notes_rerun_prev_reading_sha = str(rr_det["prev_reading_sha"])
+                if rr_det.get("operator_id"):
+                    notes_rerun_operator_id = int(rr_det["operator_id"])
+        except (TypeError, ValueError):
+            pass
 
     prev_question_text = ""
     if prev_confirm_event and prev_confirm_event.get("detail") is not None:
@@ -197,8 +274,178 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             except (TypeError, ValueError):
                 prev_question_text = ""
 
-    answer_text_clean = str(row["answer_text"] or "").strip()
-    confirmation_used = bool(answer_text_clean)
+    # L1 short-circuit: zero model calls, zero CAD calls, identical delivery artifact SHAs
+    if l1_match is not None and l1_blobs:
+        try:
+            drawing = prepare_drawing(source_bytes, filename=row["filename"], source_kind=row["source_kind"])
+        except Exception as error:
+            return fail_dynamic_stage(stage, f"图纸预处理失败：{error}")
+        manifest = {
+            "schema": "dynamic-drawing-v1",
+            "filename": drawing.filename,
+            "source_kind": drawing.source_kind,
+            "source_sha256": drawing.source_sha256,
+            "pages": [{k: v for k, v in page.items() if k not in ("text", "text_boxes")} for page in drawing.pages],
+            "images": {},
+        }
+        approved_at_iso = (
+            l1_match["approved_at"].isoformat(timespec="seconds") + "Z"
+            if hasattr(l1_match.get("approved_at"), "isoformat")
+            else str(l1_match.get("approved_at") or "")
+        )
+        l1_refs = {
+            "mode": "l1",
+            "entries": [
+                {
+                    "id": int(l1_match["id"]),
+                    "part_number": l1_match["part_number"],
+                    "drawing_version": l1_match.get("drawing_version"),
+                    "approved_by": int(l1_match["approved_by"]),
+                    "approved_by_login": l1_match.get("approved_by_login") or "",
+                    "approved_at": approved_at_iso,
+                }
+            ],
+        }
+        zero_usage = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "phases": {
+                "reading": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+                "review": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+                "modeling": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+            },
+        }
+        l1_steps = [
+            {
+                "index": 1,
+                "kind": "library_l1_reused",
+                "summary": f"命中正式库条目 #{l1_match['id']}（料号 {l1_match['part_number']}），直接复用已审核交付物（0 模型调用）",
+                "elapsed_ms": 0,
+            }
+        ]
+        part_number = l1_match["part_number"]
+        title = (l1_match.get("source_title") or (l1_blobs.get("reading_spec") or {}).get("title") or part_number)[:200]
+        actual_model = l1_match.get("source_model_name") or (config.model_name if config else "library-l1")
+        report_bytes = render_acceptance_report(
+            part_number=part_number,
+            title=title,
+            filename=row["filename"],
+            source_sha256=drawing.source_sha256,
+            model_name=actual_model,
+            validation=l1_blobs["validation"],
+            step_sha256=l1_blobs["step_sha"].hex(),
+            html_sha256=l1_blobs["html_sha"].hex(),
+            job_sha256=l1_blobs["job_sha"].hex(),
+            usage=zero_usage,
+            reading_spec=l1_blobs.get("reading_spec"),
+            review_diff=l1_blobs.get("review_diff"),
+            library_mode="l1",
+            library_refs=l1_refs,
+        )
+        report_sha_hex = hashlib.sha256(report_bytes).hexdigest()
+        html_check = {
+            "passed": True,
+            "dynamic": True,
+            "library_l1": True,
+            "geometry_sha256": l1_blobs["geometry_sha"].hex(),
+            "html_sha256": l1_blobs["html_sha"].hex(),
+            "offline_single_file": True,
+        }
+        step_check = {
+            "passed": True,
+            "dynamic": True,
+            "library_l1": True,
+            "geometry_sha256": l1_blobs["geometry_sha"].hex(),
+            "step_sha256": l1_blobs["step_sha"].hex(),
+            "report_sha256": report_sha_hex,
+            "solids": l1_blobs["validation"].get("solids"),
+            "checks": l1_blobs["validation"].get("checks"),
+        }
+        with engine.begin() as conn:
+            if not live_stage(conn, stage):
+                return False
+            manifest["images"].update({k: put_bytes(conn, v).hex() for k, v in drawing.page_images.items()})
+            output_sha = put_bytes(conn, encode_json(manifest))
+            report_sha = put_bytes(conn, report_bytes)
+            version_code = f"DYN-{stage['task_id']}-R{stage['attempts']}"
+            geom_rev = f"G{stage['attempts']}"
+            conn.execute(
+                text(
+                    """INSERT INTO m2_version
+                       (task_id,project_id,part_number,version,geometry_revision,basis_sha,checklist_sha,
+                        geometry_sha,snapshot_sha,html_sha,step_sha,report_sha,html_check,step_check,state,published_at)
+                       VALUES (:task,:project,:part,:ver,:rev,:basis,:checks,:geo,:snap,:html,:step,:report,
+                               :html_check,:step_check,'published',UTC_TIMESTAMP(6))
+                       ON DUPLICATE KEY UPDATE
+                        part_number=VALUES(part_number),version=VALUES(version),geometry_revision=VALUES(geometry_revision),
+                        basis_sha=VALUES(basis_sha),checklist_sha=VALUES(checklist_sha),geometry_sha=VALUES(geometry_sha),
+                        snapshot_sha=VALUES(snapshot_sha),html_sha=VALUES(html_sha),step_sha=VALUES(step_sha),
+                        report_sha=VALUES(report_sha),html_check=VALUES(html_check),step_check=VALUES(step_check),
+                        state='published',published_at=UTC_TIMESTAMP(6)"""
+                ),
+                {
+                    "task": stage["task_id"],
+                    "project": row["project_id"],
+                    "part": part_number,
+                    "ver": version_code,
+                    "rev": geom_rev,
+                    "basis": output_sha,
+                    "checks": l1_blobs["validation_sha"],
+                    "geo": l1_blobs["geometry_sha"],
+                    "snap": l1_blobs["job_sha"],
+                    "html": l1_blobs["html_sha"],
+                    "step": l1_blobs["step_sha"],
+                    "report": report_sha,
+                    "html_check": encode_json(html_check).decode("utf-8"),
+                    "step_check": encode_json(step_check).decode("utf-8"),
+                },
+            )
+            conn.execute(
+                text(
+                    """UPDATE dynamic_run SET
+                        part_number=:part, title=:title, model_name=:model,
+                        reading_sha=:rsha, reading_version=:rver, review_diff_sha=:dsha,
+                        job_code_sha=:job_sha, validation_sha=:val_sha,
+                        library_mode='l1', library_refs_json=:lrefs, bypass_library=0,
+                        steps_json=:steps, pending_question=NULL, usage_json=:usage, error_text=NULL
+                        WHERE task_id=:task"""
+                ),
+                {
+                    "part": part_number,
+                    "title": title,
+                    "model": actual_model,
+                    "rsha": l1_blobs["reading_sha"],
+                    "rver": int(l1_match.get("source_reading_version") or 1),
+                    "dsha": l1_blobs["review_diff_sha"],
+                    "job_sha": l1_blobs["job_sha"],
+                    "val_sha": l1_blobs["validation_sha"],
+                    "lrefs": json.dumps(l1_refs, ensure_ascii=False),
+                    "steps": json.dumps(l1_steps, ensure_ascii=False),
+                    "usage": json.dumps(zero_usage, ensure_ascii=False),
+                    "task": stage["task_id"],
+                },
+            )
+            conn.execute(
+                text("UPDATE task_stage SET state='done', output_sha=:out, error_code=NULL, error_text=NULL, lease_until=NULL WHERE id=:id"),
+                {"out": output_sha, "id": stage["id"]},
+            )
+            conn.execute(text("UPDATE product_task SET state='published' WHERE id=:id"), {"id": stage["task_id"]})
+            event(
+                conn,
+                stage,
+                "published",
+                {
+                    "part_number": part_number,
+                    "version": version_code,
+                    "library_mode": "l1",
+                    "library_entry_id": int(l1_match["id"]),
+                    "step_sha256": l1_blobs["step_sha"].hex(),
+                    "html_sha256": l1_blobs["html_sha"].hex(),
+                    "report_sha256": report_sha_hex,
+                },
+            )
+        return True
 
     if not config:
         return fail_dynamic_stage(
@@ -345,6 +592,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
 
     outcome: dict[str, Any] | None = None
     fallback_to_legacy = pipeline_mode == "legacy"
+    library_mode: str | None = None
+    library_refs: dict[str, Any] | None = None
 
     if not fallback_to_legacy:
         if prev_reading_spec is not None and confirmation_used:
@@ -362,6 +611,28 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             if res_pair is False:
                 return False
             reading_sha_bytes, review_diff_sha_bytes = res_pair
+            if row.get("answered_by"):
+                with engine.begin() as conn:
+                    existing_conf = one(
+                        conn,
+                        "SELECT id FROM reading_correction_log WHERE task_id=:tid AND `trigger`='confirmation' LIMIT 1",
+                        tid=stage["task_id"],
+                    )
+                    if not existing_conf:
+                        cdiff = compute_reading_spec_diff(prev_reading_spec, reading_spec)
+                        centries = [{**it, "reason": answer_text_clean} for it in cdiff["items"]] or [
+                            {"field_path": "confirmation", "before": None, "after": {"answer": answer_text_clean}, "reason": answer_text_clean}
+                        ]
+                        record_correction_logs(
+                            conn,
+                            task_id=stage["task_id"],
+                            drawing_sha=bytes(row["sha"]),
+                            part_number=(reading_spec.get("part_number") or {}).get("value"),
+                            drawing_version=extract_drawing_version(reading_spec),
+                            trigger="confirmation",
+                            entries=centries,
+                            operator_id=int(row["answered_by"]),
+                        )
             phase_steps.append([
                 {
                     "index": 1,
@@ -371,6 +642,18 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 }
             ])
         else:
+            pre_reading_l3_ctx: str | None = None
+            if row["user_hint"] and not bool(row.get("bypass_library")):
+                with engine.connect() as conn:
+                    if match_l2_entry(conn, row["user_hint"], bytes(row["sha"])) is None:
+                        pre_rules = list_series_rules(conn)
+                        pre_skey = derive_series_key(row["user_hint"], rules=pre_rules)
+                        if pre_skey:
+                            pre_entries = match_l3_entries(conn, pre_skey, exclude_drawing_sha=bytes(row["sha"]), limit=3)
+                            if pre_entries:
+                                pre_ref = extract_l3_inferred_reference(pre_entries)
+                                pre_reading_l3_ctx = format_l3_context(pre_ref, phase="reading") or None
+
             read_res = run_reading_phase(
                 drawing=drawing,
                 client=client,
@@ -379,6 +662,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 attachments=prepared_attachments,
                 confirmation_answer=answer_text_clean or None,
                 allow_confirmation=not confirmation_used,
+                library_context=pre_reading_l3_ctx,
                 max_steps=min(config.max_steps, 6),
                 on_step=on_step_for("reading"),
             )
@@ -437,6 +721,29 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                     return False
                 reading_sha_bytes, review_diff_sha_bytes = res_pair
 
+                # Log spec diff caused by human notes_rerun (never on pure LLM runs)
+                if notes_rerun_prev_reading_sha and notes_rerun_operator_id:
+                    try:
+                        prev_sha_b = bytes.fromhex(notes_rerun_prev_reading_sha)
+                    except ValueError:
+                        prev_sha_b = None
+                    if prev_sha_b:
+                        with engine.begin() as conn:
+                            old_spec_n = _read_optional_json_blob(conn, prev_sha_b)
+                            if old_spec_n:
+                                ndiff = compute_reading_spec_diff(old_spec_n, reading_spec)
+                                if ndiff["items"]:
+                                    record_correction_logs(
+                                        conn,
+                                        task_id=stage["task_id"],
+                                        drawing_sha=bytes(row["sha"]),
+                                        part_number=(reading_spec.get("part_number") or {}).get("value"),
+                                        drawing_version=extract_drawing_version(reading_spec),
+                                        trigger="notes_rerun",
+                                        entries=[{**it, "reason": row.get("user_notes") or "修改补充资料后重跑"} for it in ndiff["items"]],
+                                        operator_id=notes_rerun_operator_id,
+                                    )
+
                 if pipeline_mode == "gate" and outcome is None:
                     all_conflicts = list((review_diff or {}).get("conflicts") or []) + list(reading_spec.get("conflicts") or [])
                     rev_bad = bool(review_diff and review_diff.get("status") in ("disputed", "reviewer_error"))
@@ -475,6 +782,79 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                             }
 
         if outcome is None and not fallback_to_legacy and reading_spec is not None:
+            # Position 2 (after blind review, before modeling): L2 same-part-number or L3 same-series match
+            modeling_library_ctx: str | None = None
+            spec_pn = str((reading_spec.get("part_number") or {}).get("value") or "").strip()
+            with engine.connect() as conn:
+                l2_entry = match_l2_entry(conn, spec_pn, bytes(row["sha"]))
+                if l2_entry is not None:
+                    spec_diff = compute_reading_spec_diff(l2_entry.get("reading_spec"), reading_spec)
+                    modeling_library_ctx = format_l2_modeling_context(
+                        l2_entry,
+                        l2_entry.get("job_code") or "",
+                        spec_diff,
+                    )
+                    library_mode = "l2"
+                    library_refs = {
+                        "mode": "l2",
+                        "entries": [
+                            {
+                                "id": int(l2_entry["id"]),
+                                "part_number": l2_entry["part_number"],
+                                "drawing_version": l2_entry.get("drawing_version"),
+                                "approved_by_login": l2_entry.get("approved_by_login") or "",
+                            }
+                        ],
+                        "diff": spec_diff,
+                        "changed_item_ids": spec_diff["changed_item_ids"],
+                    }
+                    phase_steps.append([
+                        {
+                            "index": 1,
+                            "kind": "library_l2",
+                            "summary": f"命中正式库 L2 条目 #{l2_entry['id']}（变化 {len(spec_diff['changed_item_ids'])} 项），已注入旧脚本与差异清单",
+                            "elapsed_ms": 0,
+                        }
+                    ])
+                else:
+                    rules = list_series_rules(conn)
+                    series_key = derive_series_key(
+                        spec_pn,
+                        reading_spec=reading_spec,
+                        review_diff=review_diff,
+                        rules=rules,
+                    )
+                    if series_key:
+                        l3_entries = match_l3_entries(
+                            conn,
+                            series_key,
+                            exclude_drawing_sha=bytes(row["sha"]),
+                            limit=3,
+                        )
+                        if l3_entries:
+                            l3_ref = extract_l3_inferred_reference(l3_entries, current_spec=reading_spec)
+                            if l3_ref["injected_parts"] or l3_ref["conflicts"]:
+                                modeling_library_ctx = format_l3_context(l3_ref, phase="modeling") or None
+                                library_mode = "l3"
+                                library_refs = {
+                                    "mode": "l3",
+                                    "series_key": series_key,
+                                    "entries": l3_ref["entries"],
+                                    "injected_parts": l3_ref["injected_parts"],
+                                    "conflicts": l3_ref["conflicts"],
+                                }
+                                phase_steps.append([
+                                    {
+                                        "index": 1,
+                                        "kind": "library_l3",
+                                        "summary": (
+                                            f"命中正式库 L3 同系列（{series_key}）：注入 {len(l3_ref['injected_parts'])} 项推断参考"
+                                            + (f"，忽略 {len(l3_ref['conflicts'])} 项与图纸冲突参考" if l3_ref["conflicts"] else "")
+                                        ),
+                                        "elapsed_ms": 0,
+                                    }
+                                ])
+
             mod_res = run_modeling_phase(
                 drawing=drawing,
                 reading_spec=reading_spec,
@@ -485,6 +865,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 attachments=prepared_attachments,
                 confirmation_answer=answer_text_clean or None,
                 allow_confirmation=not confirmation_used,
+                library_context=modeling_library_ctx,
                 existing_zooms={k: v for k, v in phase_zooms.items() if k.startswith("zoom-")},
                 independent_verify_mode=pipeline_mode,
                 max_steps=config.max_steps,
@@ -581,6 +962,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         reviewer_model_name=reviewer_config.model_name if reviewer_config else None,
         user_notes=row["user_notes"],
         attachments=prepared_attachments,
+        library_mode=library_mode,
+        library_refs=library_refs,
     )
     report_sha_hex = hashlib.sha256(report_bytes).hexdigest()
 
@@ -659,7 +1042,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             })
         conn.execute(text("""UPDATE dynamic_run SET
             part_number=:part, title=:title, model_name=:model, job_code_sha=:job_sha,
-            validation_sha=:val_sha, steps_json=:steps, pending_question=NULL,
+            validation_sha=:val_sha, library_mode=:lmode, library_refs_json=:lrefs, bypass_library=0,
+            steps_json=:steps, pending_question=NULL,
             usage_json=:usage, error_text=NULL
             WHERE task_id=:task"""),
             {
@@ -668,6 +1052,8 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 "model": actual_model,
                 "job_sha": job_sha,
                 "val_sha": validation_sha,
+                "lmode": library_mode,
+                "lrefs": json.dumps(library_refs, ensure_ascii=False) if library_refs is not None else None,
                 "steps": json.dumps(outcome["steps"], ensure_ascii=False),
                 "usage": json.dumps(outcome["usage"], ensure_ascii=False),
                 "task": stage["task_id"],

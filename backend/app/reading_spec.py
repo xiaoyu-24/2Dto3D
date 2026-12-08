@@ -32,6 +32,7 @@ VALID_PART_ROLES = frozenset(
 
 VALID_SOURCES = frozenset({"drawing", "user_confirmed", "user_supplied", "inferred", "rule"})
 _USER_REF_RE = re.compile(r"^(?:notes|attachment:[1-9]\d*)$")
+_PART_BASIS_RE = re.compile(r"^library:[1-9]\d*$")
 VALID_MEASURES = frozenset(
     {
         "extent",
@@ -180,6 +181,19 @@ def _normalize_user_ref(raw: Any, source: str) -> str | None:
         return None
     val = str(raw).strip()
     if not val or not _USER_REF_RE.fullmatch(val):
+        return None
+    return val
+
+
+def _normalize_part_basis(raw: Any, source: str, ctx: str) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    if not _PART_BASIS_RE.fullmatch(val):
+        raise ValueError(f"{ctx}.basis={val!r} 非法，允许格式为 library:<id>")
+    if source != "inferred":
         return None
     return val
 
@@ -553,6 +567,9 @@ def normalize_and_validate_reading_spec(
         p_ref = _normalize_user_ref(rp.get("ref"), src)
         if p_ref is not None:
             entry["ref"] = p_ref
+        p_basis = _normalize_part_basis(rp.get("basis"), src, f"parts[{pid}]")
+        if p_basis is not None:
+            entry["basis"] = p_basis
         parts.append(entry)
         parts_by_id[pid] = entry
 

@@ -18,6 +18,7 @@ type DetailVerifyItemsViewProps = {
   items: IndependentVerifyItem[];
   hasImages: boolean;
   hasHtml: boolean;
+  changedItemIds?: string[];
   onLocate: (item: IndependentVerifyItem) => void;
   onLink3D: (item: IndependentVerifyItem) => void;
 };
@@ -28,6 +29,7 @@ function renderDetailRows(
     hasImages: boolean;
     hasHtml: boolean;
     showCategoryTag?: boolean;
+    changedItemIdSet?: Set<string>;
     onLocate: (item: IndependentVerifyItem) => void;
     onLink3D: (item: IndependentVerifyItem) => void;
   },
@@ -35,6 +37,7 @@ function renderDetailRows(
   return rows.map((it) => {
     const st = VERIFY_STATUS_META[it.status] || { label: it.status, pillCls: 'is-muted', statusCls: '' };
     const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
+    const isL2Changed = Boolean(opts.changedItemIdSet?.has(it.id));
     const targetTxt = Array.isArray(it.of) ? it.of.join(', ') : (it.of || '无可靠零件对应');
     const reasonText = (it.detail || it.reason || '').trim();
     const confLabel =
@@ -50,10 +53,11 @@ function renderDetailRows(
       <tr
         key={it.id}
         data-testid={`detail-iv-row-${it.id}`}
-        className={it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}
+        className={`${it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}${isL2Changed ? ' is-library-diff' : ''}`}
       >
         <td>
           <code className="mono">{it.id}</code> <strong>{it.desc}</strong>
+          {isL2Changed && <span className="library-diff-tag">L2 变化</span>}
           {it.shadow && <span className="manual-shadow-pill">观测</span>}
           {opts.showCategoryTag && catMeta && (
             <span className={`manual-cat-pill ${catMeta.cls}`}>{catMeta.label}</span>
@@ -109,6 +113,7 @@ function DetailTable({
   hasImages,
   hasHtml,
   showCategoryTag,
+  changedItemIdSet,
   onLocate,
   onLink3D,
 }: {
@@ -116,6 +121,7 @@ function DetailTable({
   hasImages: boolean;
   hasHtml: boolean;
   showCategoryTag?: boolean;
+  changedItemIdSet?: Set<string>;
   onLocate: (item: IndependentVerifyItem) => void;
   onLink3D: (item: IndependentVerifyItem) => void;
 }) {
@@ -135,7 +141,7 @@ function DetailTable({
           </tr>
         </thead>
         <tbody>
-          {renderDetailRows(rows, { hasImages, hasHtml, showCategoryTag, onLocate, onLink3D })}
+          {renderDetailRows(rows, { hasImages, hasHtml, showCategoryTag, changedItemIdSet, onLocate, onLink3D })}
         </tbody>
       </table>
     </div>
@@ -146,6 +152,7 @@ export function DetailVerifyItemsView({
   items,
   hasImages,
   hasHtml,
+  changedItemIds,
   onLocate,
   onLink3D,
 }: DetailVerifyItemsViewProps) {
@@ -153,6 +160,7 @@ export function DetailVerifyItemsView({
   const [geometryOpen, setGeometryOpen] = useState(true);
   const [wiringOtherOpen, setWiringOtherOpen] = useState(true);
   const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
+  const changedItemIdSet = useMemo(() => new Set(changedItemIds || []), [changedItemIds]);
 
   const stats = useMemo(() => {
     let issues = 0;
@@ -244,6 +252,7 @@ export function DetailVerifyItemsView({
                 rows={groups.autoItems}
                 hasImages={hasImages}
                 hasHtml={hasHtml}
+                changedItemIdSet={changedItemIdSet}
                 onLocate={onLocate}
                 onLink3D={onLink3D}
               />
@@ -269,6 +278,7 @@ export function DetailVerifyItemsView({
                     rows={groups.geometryManual}
                     hasImages={hasImages}
                     hasHtml={hasHtml}
+                    changedItemIdSet={changedItemIdSet}
                     onLocate={onLocate}
                     onLink3D={onLink3D}
                   />
@@ -296,6 +306,7 @@ export function DetailVerifyItemsView({
                     hasImages={hasImages}
                     hasHtml={hasHtml}
                     showCategoryTag
+                    changedItemIdSet={changedItemIdSet}
                     onLocate={onLocate}
                     onLink3D={onLink3D}
                   />
@@ -326,6 +337,7 @@ export function DetailVerifyItemsView({
                     hasImages={hasImages}
                     hasHtml={hasHtml}
                     showCategoryTag
+                    changedItemIdSet={changedItemIdSet}
                     onLocate={onLocate}
                     onLink3D={onLink3D}
                   />

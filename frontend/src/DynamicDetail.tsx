@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api } from './api';
+import { api, type LibraryEntry } from './api';
 import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
+import { ApproveLibraryModal, LibraryReuseBadge, type LibraryRefsSnapshot } from './LibraryPanel';
 import {
   evaluateReviewerOption,
   resolveReviewerValidationError,
@@ -111,6 +112,9 @@ type DynamicDetailData = {
     confirmation_history?: { round?: number; question?: string; answer?: string }[];
   } | null;
   review_diff?: { status: string; reviewer_model?: string; reviewer_family?: string; conflicts?: ReviewConflict[] } | null;
+  library_mode?: 'l1' | 'l2' | 'l3' | null;
+  library_refs?: LibraryRefsSnapshot | null;
+  library_entry?: LibraryEntry | null;
   validation: {
     solids: number;
     step_sha256: string;
@@ -156,6 +160,9 @@ const stepLabels: Record<string, string> = {
   reading_validation_error: '读图规格修正',
   review_crosscheck: '阶段 2·评审盲读',
   review_conflicts_unconfirmed: '未确认分歧·继续建模',
+  library_l1_reused: '正式库 L1 复用',
+  library_l2: '正式库 L2 差异基线',
+  library_l3: '正式库 L3 同系列参考',
   model_turn: '模型推理',
   tool_text: '矢量文字',
   tool_zoom: '局部放大',
@@ -257,6 +264,7 @@ export function DynamicDetail({
   const [attNewNote, setAttNewNote] = useState('');
   const [suppBusy, setSuppBusy] = useState(false);
   const [suppError, setSuppError] = useState('');
+  const [approveModalOpen, setApproveModalOpen] = useState(false);
   const initializedTaskRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const shaTimerRef = useRef<number | null>(null);
@@ -826,6 +834,12 @@ export function DynamicDetail({
                 提示 <b>{data.user_hint}</b>
               </span>
             )}
+            <LibraryReuseBadge libraryMode={data.library_mode} libraryRefs={data.library_refs} />
+            {data.library_entry && (
+              <span className="library-reuse-pill is-approved" data-testid="task-in-library-badge">
+                已入正式库 #{data.library_entry.id}
+              </span>
+            )}
             {isAutoVariant && autoSelectedPn && (
               <span className="detail-auto-variant-wrap" title={autoVariantTitle}>
                 <span className="detail-auto-variant-badge" data-testid="auto-variant-badge">
@@ -856,6 +870,44 @@ export function DynamicDetail({
               )}
               <VersionFiles version={data.version} compact />
             </>
+          )}
+          {canWrite && data.state === 'published' && (
+            <button
+              type="button"
+              className="btn-sm library-approve-btn"
+              data-testid="approve-library-btn"
+              onClick={() => setApproveModalOpen(true)}
+            >
+              {data.library_entry ? '更新正式库' : '审核通过，纳入正式库'}
+            </button>
+          )}
+          {canWrite && data.library_mode === 'l1' && data.stage_state !== 'running' && (
+            <button
+              type="button"
+              className="secondary btn-sm"
+              data-testid="force-remodel-btn"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                setError('');
+                setNotice('');
+                try {
+                  await api(`/tasks/${taskId}/dynamic/rerun?bypass_library=1`, {
+                    method: 'POST',
+                    body: JSON.stringify({}),
+                  });
+                  setNotice('已提交强制重新建模任务（本次将绕过正式库 L1 复用）。');
+                  const updated = await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`);
+                  setData(updated);
+                } catch (err) {
+                  setError((err as Error).message || '强制重新建模失败');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              强制重新建模
+            </button>
           )}
           {(canRerunModels || (canRerunHint && (isAutoVariant || rerunOpen))) && (
             <div className="rerun-popover-wrap" ref={rerunPopoverRef}>
@@ -1275,6 +1327,9 @@ export function DynamicDetail({
                     items={iv.items}
                     hasImages={hasImages}
                     hasHtml={Boolean(data.version?.files.html)}
+                    changedItemIds={
+                      data.library_mode === 'l2' ? (data.library_refs?.changed_item_ids ?? []) : undefined
+                    }
                     onLocate={handleLocateOnDrawing}
                     onLink3D={(it) =>
                       onPreview(data.version!, {
@@ -1419,6 +1474,17 @@ export function DynamicDetail({
         ) : (
           <p className="empty">尚未生成 CadQuery 建模脚本。</p>
         )
+      )}
+      {approveModalOpen && (
+        <ApproveLibraryModal
+          taskId={taskId}
+          onClose={() => setApproveModalOpen(false)}
+          onApproved={(entry) => {
+            setApproveModalOpen(false);
+            setNotice(`已审核通过并纳入正式库条目 #${entry.id}（${entry.part_number}）。`);
+            setData((prev) => (prev ? { ...prev, library_entry: entry } : prev));
+          }}
+        />
       )}
     </div>
   );

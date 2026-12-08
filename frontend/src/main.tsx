@@ -2,6 +2,7 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError } from './api';
 import { AccessControlPanel } from './AccessControlPanel';
+import { LibraryPanel } from './LibraryPanel';
 import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './ModelConfigPanel';
 import { SystemConfigPanel } from './SystemConfigPanel';
 import { ChangePasswordModal, ForcePasswordChangeModal, type AuthUser } from './PasswordModal';
@@ -33,7 +34,7 @@ import './style.css';
 
 type User = AuthUser;
 type Receipt = { task_id: number; reused: boolean; message: string };
-type WorkspaceTab = 'workbench' | 'upload' | 'versions' | 'model' | 'access' | 'system';
+type WorkspaceTab = 'workbench' | 'upload' | 'versions' | 'library' | 'model' | 'access' | 'system';
 
 const ROLE_TEXT: Record<string, string> = {
   admin: '管理员',
@@ -1088,6 +1089,7 @@ function Workspace({
     workbench: '任务与批次',
     upload: '上传转化',
     versions: '3D 成品库',
+    library: '正式库',
     model: '模型供应商',
     access: '用户与权限',
     system: '系统配置',
@@ -1173,6 +1175,21 @@ function Workspace({
               <rect x="9" y="9.5" width="5" height="5" rx="1" stroke="currentColor" strokeWidth="1.4" />
             </svg>
             <span className="nav-label">成品库</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-button ${activeTab === 'library' ? 'active' : ''}`}
+            data-testid="nav-library"
+            data-tooltip="正式库"
+            title={railExpanded ? undefined : '正式库'}
+            aria-label="正式库"
+            onClick={() => setActiveTab('library')}
+          >
+            <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3 2.5h10a1 1 0 011 1v9a1 1 0 01-1 1H3a1 1 0 01-1-1v-9a1 1 0 011-1z" stroke="currentColor" strokeWidth="1.4" />
+              <path d="M5.5 8l1.7 1.7L10.8 6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span className="nav-label">正式库</span>
           </button>
           {isAdmin && (
             <button
@@ -1363,6 +1380,16 @@ function Workspace({
             >
               成品库
             </button>
+            <button
+              type="button"
+              className={`mobile-nav-item ${activeTab === 'library' ? 'active' : ''}`}
+              onClick={() => {
+                setActiveTab('library');
+                setMobileNavOpen(false);
+              }}
+            >
+              正式库
+            </button>
             {isAdmin && (
               <button
                 type="button"
@@ -1432,6 +1459,14 @@ function Workspace({
               onUpdated={(cfg, list) => {
                 setModelCfg(cfg);
                 setProfiles(list);
+              }}
+            />
+          ) : activeTab === 'library' ? (
+            <LibraryPanel
+              canWrite={canWrite}
+              onOpenTask={(tid) => {
+                setActiveTab('workbench');
+                openTask(tid);
               }}
             />
           ) : activeTab === 'versions' ? (
@@ -1641,6 +1676,7 @@ function Workspace({
       {previewVersion && (
         <PreviewModal
           version={previewVersion}
+          canWrite={canWrite}
           initialCompareOpen={previewOptions?.initialCompareOpen}
           initialChecksOpen={previewOptions?.initialChecksOpen}
           initialFocusItemId={previewOptions?.initialFocusItemId}

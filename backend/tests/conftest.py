@@ -39,6 +39,9 @@ def account():
         ws_id = default_workspace_id(conn)
         # Single-workspace tests share project_id=1, so reset per-workspace state between fixtures.
         for table in (
+            "reading_correction_log",
+            "library_series_rule",
+            "library_entry",
             "m3_publication",
             "m3_revision",
             "m2_version",

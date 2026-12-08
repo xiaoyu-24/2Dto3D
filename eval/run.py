@@ -21,6 +21,15 @@ from eval.model_family import check_cross_family, detect_model_family  # noqa: E
 
 EVAL = ROOT / "eval"
 DONE = ("published", "failed", "needs_confirmation")
+HOLDOUT_DRAWING_SHAS = frozenset(
+    {
+        "a99425986b8e6e483afb18b3a63f5dde00d78f9d0912f651333732a101050173",
+        "444ef188bccc08bba1ebc55306c6c277aa7f5e673c459f96a4f94ed46059cc32",
+        "18d1fc59b0ec5ee8249bbbcafd61c425cc034ddd16edb7c8c55915465760f293",
+        "4be8db2ac55e9aab912eebe4c6731c5f632f26d9b91846ed1ad1762bb75a8183",
+        "cb668bcb1a3c11d887d794f848396e4efb615a21125c0f6d415cc92cee86ffcf",
+    }
+)
 
 
 def login(base: str) -> httpx.Client:
@@ -221,20 +230,54 @@ def convert(client: httpx.Client, cases: list[dict], args: argparse.Namespace, o
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="收集准确率测试集的转换结果并打分")
-    parser.add_argument("mode", choices=("existing", "convert"))
+def library_export(client: httpx.Client, out: Path) -> int:
+    """Export active non-holdout approved library entries into `eval/cases` JSON files."""
+    resp = client.get("/api/library/export").raise_for_status().json()
+    cases = resp.get("cases") if isinstance(resp, dict) else resp
+    out.mkdir(parents=True, exist_ok=True)
+    exported = 0
+    for case in cases or []:
+        if not isinstance(case, dict):
+            continue
+        sha_hex = str(case.get("drawing_sha256") or "").lower().strip()
+        if not sha_hex or sha_hex in HOLDOUT_DRAWING_SHAS:
+            continue
+        cid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(case.get("id") or sha_hex[:12])).strip("-") or sha_hex[:12]
+        target = out / f"{cid}.json"
+        target.write_text(json.dumps(case, ensure_ascii=False, indent=1), encoding="utf-8")
+        exported += 1
+    return exported
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="收集准确率测试集的转换结果并打分，或导出正式库回归集")
+    parser.add_argument("mode", choices=("existing", "convert", "library-export"))
     parser.add_argument("--profile", type=int, help="convert 模式使用的全局模型配置 id（未传时默认使用全局默认配置）")
     parser.add_argument("--profile-name", help="按名称选择已启用的全局模型配置")
     parser.add_argument("--reviewer-profile", type=int, default=None, help="convert 模式使用的异家族评审模型配置 id（不传则禁用评审）")
     parser.add_argument("--timeout", type=int, default=240, help="convert 模式最长等待分钟数")
     parser.add_argument("--base", default="http://127.0.0.1:8080")
     parser.add_argument("--cad-python", default=r"D:\projects\3D\.venv-cad\Scripts\python.exe")
-    parser.add_argument("--cases", type=Path, default=EVAL / "cases")
+    parser.add_argument("--cases", "--cases-dir", dest="cases", type=Path, default=EVAL / "cases")
+    parser.add_argument("--out", type=Path, default=ROOT / "output" / "eval" / "library-cases", help="library-export 导出目录")
     parser.add_argument("--include-drafts", action="store_true", help="未核对的草稿也计入指标")
     parser.add_argument("--strict-cross-family", action="store_true", help="检测同源或未知家族时报错退出（并在上传前阻断）")
     parser.add_argument("--compare", type=Path, help="上一次运行的 results.json")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
+
+    if args.mode == "library-export":
+        client = login(args.base)
+        try:
+            count = library_export(client, args.out)
+        finally:
+            client.close()
+        print(f"已从正式库导出 {count} 条回归用例至 {args.out}", flush=True)
+        return
 
     cases = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(args.cases.glob("*.json"))]
     out = ROOT / "output" / "eval" / f"{time.strftime('%Y%m%d-%H%M%S')}-{args.mode}"

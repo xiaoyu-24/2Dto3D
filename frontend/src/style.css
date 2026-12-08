@@ -6183,7 +6183,6 @@ label.studio-att-dropzone.is-disabled {
   }
 }
 
-
 /* ---------------- Stage B: Manual Item Groups & Review Filter ---------------- */
 .detail-iv-filterbar {
   display: flex;
@@ -6324,4 +6323,127 @@ label.studio-att-dropzone.is-disabled {
   font-size: 11px;
   color: #94a3b8;
   font-weight: 400;
+}
+
+/* Stage A: Approved Library styles */
+.library-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.library-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.library-toolbar input,
+.library-toolbar select {
+  min-width: 160px;
+}
+
+.library-row-actions {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.library-modal {
+  max-width: 520px;
+  width: 100%;
+}
+
+.library-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.library-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.library-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.library-warning-box {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid #f59e0b;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 13px;
+}
+
+.library-reuse-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.library-reuse-pill.is-l1,
+.library-reuse-pill.is-approved {
+  background: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+}
+
+.library-reuse-pill.is-l2 {
+  background: #dbeafe;
+  color: #1e40af;
+  border: 1px solid #93c5fd;
+}
+
+.library-reuse-pill.is-l3 {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+}
+
+.library-diff-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+tr.is-library-diff {
+  background: #fffbeb;
+}
+
+.series-rule-form {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(130px, 1fr) minmax(120px, 1fr) auto;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.small-text {
+  font-size: 12px;
+}
+
+@media (max-width: 720px) {
+  .series-rule-form {
+    grid-template-columns: 1fr;
+  }
 }

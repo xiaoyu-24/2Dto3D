@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
+import { ApproveLibraryModal } from './LibraryPanel';
 import {
   formatNum,
   needsHumanJudgment,
@@ -98,12 +99,14 @@ function readSplitPref(): number {
 
 export function PreviewModal({
   version,
+  canWrite = false,
   onClose,
   initialCompareOpen,
   initialChecksOpen,
   initialFocusItemId = null,
 }: {
   version: Version;
+  canWrite?: boolean;
   onClose: () => void;
   initialCompareOpen?: boolean;
   initialChecksOpen?: boolean;
@@ -119,6 +122,8 @@ export function PreviewModal({
   const [resizing, setResizing] = useState(false);
 
   const [drawingData, setDrawingData] = useState<VersionDrawingResponse | null>(null);
+  const [approveModalOpen, setApproveModalOpen] = useState(false);
+  const [approvedEntryId, setApprovedEntryId] = useState<number | null>(null);
   const [drawingLoading, setDrawingLoading] = useState(false);
   const [drawingError, setDrawingError] = useState('');
   const [activeImageKey, setActiveImageKey] = useState('');
@@ -803,6 +808,16 @@ export function PreviewModal({
                 报告
               </a>
             )}
+            {canWrite && (version.task_id ?? drawingData?.task_id) && (
+              <button
+                type="button"
+                className="preview-action-btn is-active"
+                data-testid="preview-approve-library-btn"
+                onClick={() => setApproveModalOpen(true)}
+              >
+                {approvedEntryId ? `已入正式库 #${approvedEntryId}` : '审核通过，纳入正式库'}
+              </button>
+            )}
             <button type="button" className="preview-close-btn" onClick={onClose} aria-label="关闭">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
@@ -946,6 +961,16 @@ export function PreviewModal({
           </div>
         </div>
       </div>
+      {approveModalOpen && (version.task_id ?? drawingData?.task_id) && (
+        <ApproveLibraryModal
+          taskId={(version.task_id ?? drawingData?.task_id)!}
+          onClose={() => setApproveModalOpen(false)}
+          onApproved={(entry) => {
+            setApprovedEntryId(entry.id);
+            setApproveModalOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
