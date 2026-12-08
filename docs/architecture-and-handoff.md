@@ -81,7 +81,7 @@ flowchart LR
 | `frontend/src/DrawingViewer.tsx` | 原图与附件查看器：平移/缩放/90° 旋转、像素锁定 `.dv-stage-layer` `bbox` 叠层（实线钴蓝「矢量精准」/ 虚线琥珀「视觉估测」）、附件页（`att-*`）无框展示与跨页居中缩放 |
 | `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、5 态可点选审核抽屉、`user_supplied` 附件切换/无原图提示与「无可靠零件对应」显式提示 |
 | `frontend/src/DynamicDetail.tsx` | 任务详情页：确认框、「补充资料」卡片（描述编辑、附件增删预览、保存并重跑、运行中禁用、`reader` 只读）、双读徽标、冲突对照表、5 态独立校验表每行提供「定位原图」与「3D 联动」直达入口 |
-| `frontend/src/ModelConfigPanel.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置、任务并发在线调节卡片（5 秒轮询运行/排队数，仅 `admin` 可见）、全局成员三角色与范围管理 |
+| `frontend/src/ModelConfigPanel.tsx`、`SystemConfigPanel.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置、独立「系统配置」页（承载任务并发在线调节卡片，5 秒轮询运行/排队数，仅 `admin` 可见）、全局成员三角色与范围管理 |
 | `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、逐文件草稿上传面板（目标型号 / 描述 / 最多 5 个补充附件 + 统一描述批量填入）、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
 
 ### 3.4 离线评测套件（`eval/`）

@@ -4067,9 +4067,16 @@ td.num-col {
   padding: 16px;
 }
 
+.system-config-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 760px;
+}
+
 .concurrency-card {
-  margin-top: 16px;
-  padding: 18px 20px;
+  margin-bottom: 0;
+  padding: 20px 22px;
 }
 
 .concurrency-card h2 {

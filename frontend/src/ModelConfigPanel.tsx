@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
-import { ConcurrencySettings } from './ConcurrencySettings';
 
 export type DefaultReviewerInfo = {
   profile_id: number;
@@ -124,7 +123,7 @@ const PRESETS: Preset[] = [
     provider_type: 'openai',
     protocol: 'openai',
     base_url: 'https://api.openai.com/v1',
-    model_name: 'gpt-4.1',
+    model_name: 'gpt-6.2-sol',
     enable_thinking: true,
   },
   {
@@ -196,7 +195,7 @@ export function ModelConfigPanel({
   const [providerType, setProviderType] = useState('openai');
   const [protocol, setProtocol] = useState<'anthropic' | 'openai'>('openai');
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
-  const [modelName, setModelName] = useState('gpt-4.1');
+  const [modelName, setModelName] = useState('gpt-6.2-sol');
   const [apiKey, setApiKey] = useState('');
   const [apiKeyHint, setApiKeyHint] = useState<string | null>(null);
   const [enableThinking, setEnableThinking] = useState(true);
@@ -282,7 +281,7 @@ export function ModelConfigPanel({
     setProviderType('openai');
     setProtocol('openai');
     setBaseUrl('https://api.openai.com/v1');
-    setModelName('gpt-4.1');
+    setModelName('gpt-6.2-sol');
     setApiKey('');
     setApiKeyHint(null);
     setEnableThinking(true);
@@ -676,7 +675,7 @@ export function ModelConfigPanel({
                 value={name}
                 disabled={readOnly}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如：Claude Sonnet 4 / GPT-4.1"
+                placeholder="例如：Claude Sonnet 4 / GPT-6.2"
                 required
                 maxLength={120}
               />
@@ -700,7 +699,7 @@ export function ModelConfigPanel({
                 value={modelName}
                 disabled={readOnly}
                 onChange={(e) => setModelName(e.target.value)}
-                placeholder="例如 gpt-4.1 / claude-sonnet-4-20250514"
+                placeholder="例如 gpt-6.2-sol / claude-sonnet-4-20250514"
                 required
                 maxLength={160}
               />
@@ -823,8 +822,6 @@ export function ModelConfigPanel({
           </form>
         </section>
       </div>
-
-      {!readOnly && <ConcurrencySettings />}
 
       {pendingDelete && config.can_edit && (
         <div
