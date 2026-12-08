@@ -118,7 +118,7 @@ def logout_user(request: Request, response: Response):
     return {"ok": True}
 
 
-def change_own_password(request: Request, old_password: str, new_password: str) -> dict:
+def change_own_password(request: Request, old_password: str | None, new_password: str) -> dict:
     token = request.cookies.get(COOKIE, "")
     token_sha = hashlib.sha256(token.encode()).digest()
     session_user = current_user_allow_password_change(request)
@@ -126,14 +126,20 @@ def change_own_password(request: Request, old_password: str, new_password: str) 
         raise HTTPException(422, f"新密码长度至少为 {MIN_NEW_PASSWORD_LENGTH} 位")
     if new_password == DEFAULT_INITIAL_PASSWORD:
         raise HTTPException(422, f"新密码不能为初始密码 {DEFAULT_INITIAL_PASSWORD}")
-    if new_password == old_password:
-        raise HTTPException(422, "新密码不能与原密码相同")
     with engine.begin() as conn:
         row = one(conn, "SELECT * FROM app_user WHERE id=:id FOR UPDATE", id=session_user["id"])
         if not row or not row.get("is_active", True):
             raise HTTPException(401, "请先登录")
-        if not password_hash.verify(old_password, row["password_hash"]):
-            raise HTTPException(400, "原密码不正确")
+        if bool(row.get("must_change_password")):
+            if password_hash.verify(new_password, row["password_hash"]):
+                raise HTTPException(422, "新密码不能与原密码相同")
+        else:
+            if not old_password:
+                raise HTTPException(422, "请输入原密码")
+            if not password_hash.verify(old_password, row["password_hash"]):
+                raise HTTPException(400, "原密码不正确")
+            if new_password == old_password:
+                raise HTTPException(422, "新密码不能与原密码相同")
         conn.execute(
             text(
                 """UPDATE app_user
