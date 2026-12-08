@@ -984,4 +984,318 @@ def test_new_measures_shadow_vs_gate_and_legacy_regression():
     assert "D_OLD_EXTENT" in (reg_res["error"] + reg_res.get("stderr", ""))
 
 
+def _hole_to_face_and_span_job(
+    *,
+    hole1_yz: tuple[float, float] = (3.0, 4.0),
+    hole2_yz: tuple[float, float] = (9.0, 4.0),
+    include_holes: bool = True,
+    pin_xs: tuple[float, ...] = (-7.92, -3.96, 0.0, 3.96, 7.92),
+):
+    """Build housing with 2 X-axis holes + bottom bracket + multi-solid pin array."""
+    y1, z1 = hole1_yz
+    y2, z2 = hole2_yz
+    pin_list = ", ".join(str(x) for x in pin_xs)
+    hole_code = (
+        f"    h1 = cq.Solid.makeCylinder(1.0, 22.0, cq.Vector(-1.0, {y1}, {z1}), cq.Vector(1, 0, 0))\n"
+        f"    h2 = cq.Solid.makeCylinder(1.0, 22.0, cq.Vector(-1.0, {y2}, {z2}), cq.Vector(1, 0, 0))\n"
+        "    housing = cq.Workplane(obj=housing).cut(cq.Workplane(obj=h1)).cut(cq.Workplane(obj=h2)).val()\n"
+        if include_holes
+        else ""
+    )
+    return f"""
+import cadquery as cq
+
+PRODUCT = "IV-H2F-SPAN"
+TITLE = "孔到面与阵列跨距测试夹具"
+SOURCE = "test"
+EXPECTED_SOLIDS = {2 + len(pin_xs)}
+PART_MANIFEST = {{
+    "housing": {{"label": "带孔胶壳", "role": "outer_shell", "expected_solids": 1}},
+    "bracket": {{"label": "底座支架", "role": "plate", "expected_solids": 1}},
+    "pins": {{"label": "插针阵列", "role": "pin", "expected_solids": {len(pin_xs)}}},
+}}
+
+def build():
+    assy = cq.Assembly(name=PRODUCT)
+    # housing: x in [0, 20], y in [0, 12], z in [0, 10]
+    housing = cq.Solid.makeBox(20.0, 12.0, 10.0, cq.Vector(0.0, 0.0, 0.0))
+{hole_code}
+    # bracket touches housing at z=0, extends down to z=-2.0
+    bracket = cq.Solid.makeBox(20.0, 12.0, 2.0, cq.Vector(0.0, 0.0, -2.0))
+    # pins along X, centered at y=6, touching housing top at z=10
+    pin_solids = [
+        cq.Solid.makeCylinder(0.5, 6.0, cq.Vector(10.0 + px, 6.0, 10.0), cq.Vector(0, 0, 1))
+        for px in [{pin_list}]
+    ]
+    assy.add(housing, name="housing", color=cq.Color(0.2, 0.2, 0.25))
+    assy.add(bracket, name="bracket", color=cq.Color(0.6, 0.65, 0.7))
+    assy.add(cq.Compound.makeCompound(pin_solids), name="pins", color=cq.Color(0.85, 0.7, 0.2))
+    return assy
+
+def checks(parts):
+    bb = parts["housing"].BoundingBox()
+    yield "胶壳长", bb.xlen, bb.xlen, 0.1
+"""
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_hole_to_face_and_solid_span_pass_fail_invalid_and_unmatched():
+    from cad_runner.sandbox import run_cad_job
+
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "revision_reason": "initial_read",
+        "part_number": {"value": "IV-H2F-SPAN", "source": "drawing", "page": 1, "bbox": None, "bbox_confidence": "not_applicable"},
+        "parts": [
+            {"part_id": "housing", "label": "带孔胶壳", "role": "outer_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "bracket", "label": "底座支架", "role": "plate", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "pins", "label": "插针阵列", "role": "pin", "expected_solids": 5, "source": "drawing", "page": 1},
+        ],
+        "dimensions": [
+            {
+                "id": "D_H2F_NEAR",
+                "desc": "最近孔心到胶壳左侧面",
+                "value": 3.0,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_to_face",
+                "of": "housing",
+                "axis": "+x",
+                "to": "housing",
+                "to_face": "-y",
+                "select": "nearest",
+                "count": 2,
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_H2F_FAR",
+                "desc": "最远孔心到胶壳左侧面",
+                "value": 9.0,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_to_face",
+                "of": "housing",
+                "axis": "x",
+                "to": "housing",
+                "to_face": "-y",
+                "select": "farthest",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_H2F_ALL",
+                "desc": "全部孔心到底面高度",
+                "value": 4.0,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_to_face",
+                "of": "housing",
+                "axis": "-x",
+                "to": "housing",
+                "to_face": "-z",
+                "select": "all",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_H2F_CROSS",
+                "desc": "孔心到底座底面高度",
+                "value": 6.0,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_to_face",
+                "of": "housing",
+                "axis": "x",
+                "to": "bracket",
+                "to_face": "-z",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_H2F_PARALLEL",
+                "desc": "非法平行面组合",
+                "value": 5.0,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_to_face",
+                "of": "housing",
+                "axis": "+x",
+                "to": "housing",
+                "to_face": "+x",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_H2F_MISSING",
+                "desc": "缺失基准零件",
+                "value": 5.0,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_to_face",
+                "of": "housing",
+                "axis": "x",
+                "to": "ghost_part",
+                "to_face": "-z",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_SPAN_OK",
+                "desc": "首末插针中心跨距",
+                "value": 15.84,
+                "tol": [-0.2, 0.2],
+                "measure": "solid_span",
+                "of": "pins",
+                "direction": "+x",
+                "count": 5,
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_SPAN_NEG_DIR",
+                "desc": "负方向首末插针中心跨距",
+                "value": 15.84,
+                "tol": [-0.2, 0.2],
+                "measure": "solid_span",
+                "of": "pins",
+                "direction": "-x",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_SPAN_SINGLE",
+                "desc": "单实体零件无法测跨距",
+                "value": 10.0,
+                "tol": [-0.2, 0.2],
+                "measure": "solid_span",
+                "of": "housing",
+                "direction": "+x",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_SPAN_MISSING",
+                "desc": "缺失插针零件",
+                "value": 15.84,
+                "tol": [-0.2, 0.2],
+                "measure": "solid_span",
+                "of": "ghost_pins",
+                "direction": "+x",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_OLD_PITCH",
+                "desc": "原有 pitch 回归",
+                "value": 3.96,
+                "tol": [-0.1, 0.1],
+                "measure": "pitch",
+                "of": "pins",
+                "source": "drawing",
+                "page": 1,
+            },
+        ],
+        "technical_notes": [],
+    }
+
+    # 1. Positive case
+    ok_res = run_cad_job(
+        _hole_to_face_and_span_job(),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert ok_res["ok"] is True, ok_res
+    iv = ok_res["validation"]["independent_verification"]
+    by_id = {it["id"]: it for it in iv["items"]}
+    assert by_id["D_H2F_NEAR"]["status"] == "verified_pass" and abs(by_id["D_H2F_NEAR"]["measured"] - 3.0) < 0.01
+    assert by_id["D_H2F_FAR"]["status"] == "verified_pass" and abs(by_id["D_H2F_FAR"]["measured"] - 9.0) < 0.01
+    assert by_id["D_H2F_ALL"]["status"] == "verified_pass" and abs(by_id["D_H2F_ALL"]["measured"] - 4.0) < 0.01
+    assert by_id["D_H2F_CROSS"]["status"] == "verified_pass" and abs(by_id["D_H2F_CROSS"]["measured"] - 6.0) < 0.01
+    assert by_id["D_H2F_PARALLEL"]["status"] == "manual_required"
+    assert by_id["D_H2F_MISSING"]["status"] == "unmatched"
+    assert by_id["D_SPAN_OK"]["status"] == "verified_pass" and abs(by_id["D_SPAN_OK"]["measured"] - 15.84) < 0.01
+    assert by_id["D_SPAN_NEG_DIR"]["status"] == "verified_pass" and abs(by_id["D_SPAN_NEG_DIR"]["measured"] - 15.84) < 0.01
+    assert by_id["D_SPAN_SINGLE"]["status"] == "manual_required"
+    assert by_id["D_SPAN_MISSING"]["status"] == "unmatched"
+    assert by_id["D_OLD_PITCH"]["status"] == "verified_pass"
+    assert iv["blocking_failures"] == 0
+
+    # 2. Negative case: shift hole2 z to 5.5 (fails select=all), shift hole1 y to 4.5 (fails nearest), shrink pin span to 14.0
+    bad_res = run_cad_job(
+        _hole_to_face_and_span_job(hole1_yz=(4.5, 4.0), hole2_yz=(9.0, 5.5), pin_xs=(-7.0, -3.5, 0.0, 3.5, 7.0)),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec={**spec, "dimensions": [d for d in spec["dimensions"] if d["id"] != "D_OLD_PITCH"]},
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert bad_res["ok"] is True, bad_res  # shadow does not block!
+    bad_iv = bad_res["validation"]["independent_verification"]
+    bad_by_id = {it["id"]: it for it in bad_iv["items"]}
+    assert bad_by_id["D_H2F_NEAR"]["status"] == "verified_fail" and abs(bad_by_id["D_H2F_NEAR"]["measured"] - 4.5) < 0.01
+    assert bad_by_id["D_H2F_ALL"]["status"] == "verified_fail" and abs(bad_by_id["D_H2F_ALL"]["measured"] - 5.5) < 0.01
+    assert bad_by_id["D_SPAN_OK"]["status"] == "verified_fail" and abs(bad_by_id["D_SPAN_OK"]["measured"] - 14.0) < 0.01
+    assert bad_iv["blocking_failures"] == 0
+
+    # 3. Gate mode blocks when hole_to_face / solid_span fails, AND count mismatch fails with clear reason
+    gate_spec = {
+        **spec,
+        "dimensions": [
+            {
+                "id": "D_SPAN_BAD_CNT",
+                "desc": "数量不符",
+                "value": 15.84,
+                "tol": [-0.2, 0.2],
+                "measure": "solid_span",
+                "of": "pins",
+                "direction": "+x",
+                "count": 6,
+                "source": "drawing",
+                "page": 1,
+            }
+        ],
+    }
+    cnt_shadow = run_cad_job(
+        _hole_to_face_and_span_job(),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=gate_spec,
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert cnt_shadow["ok"] is True
+    cnt_item = cnt_shadow["validation"]["independent_verification"]["items"][0]
+    assert cnt_item["status"] == "verified_fail"
+    assert "期望 6" in cnt_item["detail"] and "实测 5" in cnt_item["detail"]
+
+    cnt_gate = run_cad_job(
+        _hole_to_face_and_span_job(),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=gate_spec,
+        independent_verify_mode="gate",
+        new_measures_mode="gate",
+    )
+    assert cnt_gate["ok"] is False
+    assert "D_SPAN_BAD_CNT" in (cnt_gate["error"] + cnt_gate.get("stderr", ""))
+
+    # 4. No holes at all -> hole_to_face must return verified_fail (never pass)
+    no_hole_spec = {**spec, "dimensions": [spec["dimensions"][0]]}
+    nh_res = run_cad_job(
+        _hole_to_face_and_span_job(include_holes=False),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=no_hole_spec,
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert nh_res["ok"] is True
+    assert nh_res["validation"]["independent_verification"]["items"][0]["status"] == "verified_fail"
+
+
+
 

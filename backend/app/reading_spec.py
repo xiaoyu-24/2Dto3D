@@ -44,14 +44,20 @@ VALID_MEASURES = frozenset(
         "gap",
         "hole_diameter",
         "hole_pitch",
+        "hole_to_face",
+        "solid_span",
         "manual",
         "not_applicable",
     }
 )
-NEW_MEASURES = frozenset({"face_offset", "gap", "hole_diameter", "hole_pitch"})
+NEW_MEASURES = frozenset(
+    {"face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span"}
+)
 VALID_FACES = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_AXES = frozenset({"x", "y", "z"})
+VALID_SIGNED_AXES = frozenset({"x", "y", "z", "+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_HOLE_PITCH_MODES = frozenset({"adjacent", "span"})
+VALID_HOLE_TO_FACE_SELECTS = frozenset({"nearest", "farthest", "all"})
 VALID_MANUAL_CATEGORIES = frozenset({"geometry", "wiring", "test", "compliance", "revision", "other"})
 _OF_WHOLE_ALIASES = frozenset({"assembly", "all", "overall", "whole", "entire_assembly", "product"})
 
@@ -337,7 +343,7 @@ def _run_consistency_checks(
                 msg = f"{d['id']} 的 of 引用了未在 parts 中声明的零件：{', '.join(unknown_of)}"
                 checks.append({"id": f"C_REF_{d['id']}", "rule": "dimension_part_ref_valid", "status": "fail", "detail": msg})
                 conflicts.append({"id": d["id"], "kind": "consistency", "rule": "dimension_part_ref_valid", "detail": msg})
-        if d["measure"] in ("touch", "face_offset", "gap"):
+        if d["measure"] in ("touch", "face_offset", "gap", "hole_to_face"):
             to_refs = _normalize_ref_list(d.get("to"))
             unknown_to = [r for r in to_refs if r not in parts_by_id]
             if not to_refs or unknown_to:
@@ -578,11 +584,11 @@ def normalize_and_validate_reading_spec(
             if not math.isfinite(fval):
                 raise ValueError(f"dimensions[{did}].value={raw_val!r} 不是有限数值")
             val_num = fval
-        if measure in ("extent", "single_solid_extent", "count", "pitch", "face_offset", "gap", "hole_diameter", "hole_pitch") and val_num is None:
+        if measure in ("extent", "single_solid_extent", "count", "pitch", "face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span") and val_num is None:
             raise ValueError(f"dimensions[{did}] measure={measure} 必须提供数值 value")
-        if measure in ("face_offset", "gap") and val_num is not None and val_num < 0:
+        if measure in ("face_offset", "gap", "hole_to_face") and val_num is not None and val_num < 0:
             raise ValueError(f"dimensions[{did}] measure={measure} 的 value={val_num!r} 不能为负数")
-        if measure in ("hole_diameter", "hole_pitch") and val_num is not None and val_num <= 0:
+        if measure in ("hole_diameter", "hole_pitch", "solid_span") and val_num is not None and val_num <= 0:
             raise ValueError(f"dimensions[{did}] measure={measure} 的 value={val_num!r} 必须大于 0")
 
         rank = rd.get("rank")
@@ -600,7 +606,7 @@ def normalize_and_validate_reading_spec(
         cal_target: Any = None
         if val_num is not None and measure in (
             "extent", "single_solid_extent", "pitch", "count",
-            "face_offset", "gap", "hole_diameter", "hole_pitch", "manual",
+            "face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span", "manual",
         ):
             cal_target = val_num
         dbox, dconf, dmatched = _calibrate_entry(cal_target, rd.get("bbox"), dp, src, drawing)
@@ -675,7 +681,7 @@ def normalize_and_validate_reading_spec(
             if unknown_of:
                 raise ValueError(f"dimensions[{did}] measure={measure} 的 of 引用了不存在的 part_id：{', '.join(unknown_of)}")
 
-            if measure in ("face_offset", "gap"):
+            if measure in ("face_offset", "gap", "hole_to_face"):
                 to_refs = _normalize_ref_list(to_val)
                 if not to_refs or to_refs == ["*"]:
                     raise ValueError(f"dimensions[{did}] measure={measure} 必须指定具体目标零件 to")
@@ -724,6 +730,39 @@ def normalize_and_validate_reading_spec(
                     raw_cnt = rd.get("count")
                     if not _is_strict_int(raw_cnt) or raw_cnt < 2:
                         raise ValueError(f"dimensions[{did}] measure='hole_pitch' 的 count={raw_cnt!r} 必须为整数 >= 2")
+                    extra_measure_fields["count"] = int(raw_cnt)
+            elif measure == "hole_to_face":
+                axis_val = str(rd.get("axis") or "").strip().lower()
+                if axis_val not in VALID_SIGNED_AXES:
+                    raise ValueError(f"dimensions[{did}] measure='hole_to_face' 缺少或非法 axis={rd.get('axis')!r}，允许值为 ±x/±y/±z 或 x/y/z")
+                to_face = str(rd.get("to_face") or "").strip().lower()
+                if to_face not in VALID_FACES:
+                    raise ValueError(f"dimensions[{did}] measure='hole_to_face' 缺少或非法 to_face={rd.get('to_face')!r}，允许值为 ±x/±y/±z")
+                if axis_val[-1] == to_face[1]:
+                    raise ValueError(
+                        f"dimensions[{did}] measure='hole_to_face' 的孔轴向 axis({axis_val}) 与基准面 to_face({to_face}) 法向平行，无法测量垂直距离"
+                    )
+                sel_raw = rd.get("select")
+                sel_val = str(sel_raw if sel_raw is not None else "nearest").strip().lower() or "nearest"
+                if sel_val not in VALID_HOLE_TO_FACE_SELECTS:
+                    raise ValueError(f"dimensions[{did}] measure='hole_to_face' 的 select={sel_raw!r} 非法，允许值为 nearest/farthest/all")
+                extra_measure_fields["axis"] = axis_val
+                extra_measure_fields["to_face"] = to_face
+                extra_measure_fields["select"] = sel_val
+                if rd.get("count") is not None:
+                    raw_cnt = rd.get("count")
+                    if not _is_strict_int(raw_cnt) or raw_cnt < 1:
+                        raise ValueError(f"dimensions[{did}] measure='hole_to_face' 的 count={raw_cnt!r} 必须为正整数 >= 1")
+                    extra_measure_fields["count"] = int(raw_cnt)
+            elif measure == "solid_span":
+                dir_val = str(rd.get("direction") or "").strip().lower()
+                if dir_val not in VALID_SIGNED_AXES:
+                    raise ValueError(f"dimensions[{did}] measure='solid_span' 缺少或非法 direction={rd.get('direction')!r}，允许值为 ±x/±y/±z 或 x/y/z")
+                extra_measure_fields["direction"] = dir_val
+                if rd.get("count") is not None:
+                    raw_cnt = rd.get("count")
+                    if not _is_strict_int(raw_cnt) or raw_cnt < 2:
+                        raise ValueError(f"dimensions[{did}] measure='solid_span' 的 count={raw_cnt!r} 必须为整数 >= 2")
                     extra_measure_fields["count"] = int(raw_cnt)
 
         seg_ids = [str(x).strip() for x in (rd.get("segment_ids") or []) if str(x or "").strip()]
@@ -894,7 +933,7 @@ def parse_confirmation_updates(
             dim_measure = dims_by_id[did].get("measure")
             rv = item.get("reviewer_value")
             if (
-                dim_measure in ("extent", "single_solid_extent", "pitch", "count", "face_offset", "gap", "hole_diameter", "hole_pitch")
+                dim_measure in ("extent", "single_solid_extent", "pitch", "count", "face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span")
                 and isinstance(rv, (int, float))
                 and not isinstance(rv, bool)
                 and math.isfinite(float(rv))
@@ -1007,7 +1046,7 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
         to_txt = f" -> {d['to']}" if d.get("to") else ""
         rank_txt = f" ({d['rank']})" if d.get("rank") else ""
         extra_parts = []
-        for ek in ("of_face", "to_face", "axis", "mode", "direction", "count"):
+        for ek in ("of_face", "to_face", "axis", "mode", "direction", "select", "count"):
             if d.get(ek) is not None:
                 extra_parts.append(f"{ek}={d[ek]}")
         extra_txt = f" | {' '.join(extra_parts)}" if extra_parts else ""

@@ -6,11 +6,25 @@ import math
 import os
 from typing import Any
 
-NEW_MEASURES = frozenset({"face_offset", "gap", "hole_diameter", "hole_pitch"})
+NEW_MEASURES = frozenset(
+    {"face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span"}
+)
 VALID_FACES = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_AXES = frozenset({"x", "y", "z"})
+VALID_SIGNED_AXES = frozenset({"x", "y", "z", "+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_HOLE_PITCH_MODES = frozenset({"adjacent", "span"})
+VALID_HOLE_TO_FACE_SELECTS = frozenset({"nearest", "farthest", "all"})
 VALID_MANUAL_CATEGORIES = frozenset({"geometry", "wiring", "test", "compliance", "revision", "other"})
+
+_AXIS_INDEX: dict[str, int] = {"x": 0, "y": 1, "z": 2}
+
+
+def normalize_axis_base(raw: Any) -> str:
+    """Normalize 'x'/'y'/'z' or '±x'/'±y'/'±z' into unsigned base axis 'x'/'y'/'z' (empty if invalid)."""
+    s = str(raw or "").strip().lower()
+    if s not in VALID_SIGNED_AXES:
+        return ""
+    return s[-1]
 
 _AXIS_VECTORS: dict[str, tuple[float, float, float]] = {
     "x": (1.0, 0.0, 0.0),
@@ -647,6 +661,183 @@ def measure_hole_pitch(
     return "verified_fail", measured, f"二维孔阵相邻孔距越界：期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，最偏 {measured}mm"
 
 
+def measure_hole_to_face(
+    of_shapes: list[Any],
+    axis: str,
+    to_shapes: list[Any],
+    to_face: str,
+    expected: float,
+    tol: list[float],
+    *,
+    select: str = "nearest",
+    count: int | None = None,
+) -> tuple[str, float | None, str]:
+    """Measure perpendicular distance from inner cylindrical hole center(s) to a bounding-box face."""
+    hole_ax = normalize_axis_base(axis)
+    if not hole_ax:
+        return "manual_required", None, f"无效的孔轴向参数 axis={axis!r}（允许值为 ±x/±y/±z 或 x/y/z）"
+    face_key = str(to_face or "").strip().lower()
+    if face_key not in VALID_FACES:
+        return "manual_required", None, f"无效的基准面参数 to_face={to_face!r}（允许值为 ±x/±y/±z）"
+    face_ax = face_key[1]
+    if hole_ax == face_ax:
+        return (
+            "manual_required",
+            None,
+            f"孔轴向 {axis} 与基准面 {face_key} 法向平行，无法定义孔心到该面的垂直距离",
+        )
+    sel_key = str(select or "nearest").strip().lower() or "nearest"
+    if sel_key not in VALID_HOLE_TO_FACE_SELECTS:
+        return "manual_required", None, f"无效的孔选择策略 select={select!r}（允许值为 nearest/farthest/all）"
+    if not of_shapes or not to_shapes:
+        return "unmatched", None, "目标实体为空"
+
+    all_holes = detect_inner_cylindrical_holes(of_shapes, hole_ax)
+    if not all_holes:
+        return "verified_fail", None, f"未在目标零件上检测到轴线平行于 {hole_ax.upper()} 轴的内圆柱孔"
+
+    selected_holes = all_holes
+    if count is not None:
+        exp_cnt = int(count)
+        clusters = _cluster_holes_by_diameter(all_holes)
+        same_cnt = [cl for cl in clusters if len(cl) == exp_cnt]
+        if same_cnt:
+            if len(same_cnt) == 1:
+                selected_holes = same_cnt[0]
+            else:
+                bb_to_tmp = _combined_bbox(to_shapes)
+                fcoord_tmp = bb_to_tmp[_FACE_BBOX_INDEX[face_key]]
+                fidx_tmp = _AXIS_INDEX[face_ax]
+
+                def _cl_score(cl: list[dict[str, Any]]) -> float:
+                    ds = [abs(h["center_3d"][fidx_tmp] - fcoord_tmp) for h in cl]
+                    val = min(ds) if sel_key == "nearest" else (max(ds) if sel_key == "farthest" else sum(ds) / len(ds))
+                    return abs(val - float(expected))
+
+                selected_holes = min(same_cnt, key=_cl_score)
+        elif len(all_holes) == exp_cnt:
+            selected_holes = all_holes
+        else:
+            return (
+                "verified_fail",
+                None,
+                f"孔数量不符：期望 {exp_cnt} 个，实测检出 {len(all_holes)} 个 {hole_ax.upper()} 轴向孔",
+            )
+
+    bb_to = _combined_bbox(to_shapes)
+    face_coord = bb_to[_FACE_BBOX_INDEX[face_key]]
+    face_idx = _AXIS_INDEX[face_ax]
+    dists = [abs(h["center_3d"][face_idx] - face_coord) for h in selected_holes]
+
+    exp_f = float(expected)
+    lo = exp_f + tol[0] - 1e-6
+    hi = exp_f + tol[1] + 1e-6
+
+    if sel_key == "all":
+        if all(lo <= d <= hi for d in dists):
+            measured = round(sum(dists) / len(dists), 3)
+            return (
+                "verified_pass",
+                measured,
+                f"全部 {len(dists)} 个孔心至面 {face_key}({face_coord:.3f}) 距离命中：{min(dists):.3f}~{max(dists):.3f}mm",
+            )
+        worst = max(dists, key=lambda v: 0.0 if lo <= v <= hi else (lo - v if v < lo else v - hi))
+        measured = round(worst, 3)
+        return (
+            "verified_fail",
+            measured,
+            f"全部 {len(dists)} 个孔心至面 {face_key} 距离越界（范围 {min(dists):.3f}~{max(dists):.3f}mm），"
+            f"最偏 {measured}mm，期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm",
+        )
+
+    picked = min(dists) if sel_key == "nearest" else max(dists)
+    measured = round(picked, 3)
+    sel_cn = "最近" if sel_key == "nearest" else "最远"
+    if lo <= measured <= hi:
+        return (
+            "verified_pass",
+            measured,
+            f"{sel_cn}孔心至面 {face_key}({face_coord:.3f}) 距离 {measured}mm ∈ [{exp_f + tol[0]:g}, {exp_f + tol[1]:g}]（共 {len(dists)} 孔）",
+        )
+    return (
+        "verified_fail",
+        measured,
+        f"{sel_cn}孔心至面 {face_key}({face_coord:.3f}) 距离期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm（共 {len(dists)} 孔）",
+    )
+
+
+def _solid_centroid(solid: Any) -> tuple[float, float, float] | None:
+    """Return stable solid centroid (center of mass, falling back to bounding-box center)."""
+    try:
+        c = solid.Center()
+        xyz = (float(c.x), float(c.y), float(c.z))
+        if all(math.isfinite(v) for v in xyz):
+            return xyz
+    except Exception:
+        pass
+    try:
+        bb = solid.BoundingBox()
+        xyz = (0.5 * (float(bb.xmin) + float(bb.xmax)), 0.5 * (float(bb.ymin) + float(bb.ymax)), 0.5 * (float(bb.zmin) + float(bb.zmax)))
+        if all(math.isfinite(v) for v in xyz):
+            return xyz
+    except Exception:
+        pass
+    return None
+
+
+def measure_solid_span(
+    of_shapes: list[Any],
+    direction: str,
+    expected: float,
+    tol: list[float],
+    *,
+    count: int | None = None,
+) -> tuple[str, float | None, str]:
+    """Measure first-to-last centroid span of a multi-solid part projected onto `direction`."""
+    dir_ax = normalize_axis_base(direction)
+    if not dir_ax:
+        return "manual_required", None, f"无效的投影方向 direction={direction!r}（允许值为 ±x/±y/±z 或 x/y/z）"
+    solids = [s for sh in of_shapes for s in _get_solids(sh)]
+    if len(solids) < 2:
+        return (
+            "manual_required",
+            None,
+            f"独立实体数不足 2 个（实测 {len(solids)} 个），无法测量多实体阵列首末中心距",
+        )
+    idx = _AXIS_INDEX[dir_ax]
+    projs: list[float] = []
+    for s in solids:
+        c = _solid_centroid(s)
+        if c is None:
+            return "manual_required", None, "部分实体质心计算失败，降级人工核对"
+        projs.append(c[idx])
+
+    span = max(projs) - min(projs)
+    measured = round(span, 3)
+
+    if count is not None and len(solids) != int(count):
+        return (
+            "verified_fail",
+            measured,
+            f"实体数量不符：期望 {int(count)} 个，实测 {len(solids)} 个（沿 {dir_ax.upper()} 轴质心跨距 {measured}mm）",
+        )
+
+    exp_f = float(expected)
+    lo = exp_f + tol[0] - 1e-6
+    hi = exp_f + tol[1] + 1e-6
+    if lo <= measured <= hi:
+        return (
+            "verified_pass",
+            measured,
+            f"沿 {dir_ax.upper()} 轴首末质心跨距 {measured}mm ∈ [{exp_f + tol[0]:g}, {exp_f + tol[1]:g}]（{len(solids)} 个实体）",
+        )
+    return (
+        "verified_fail",
+        measured,
+        f"沿 {dir_ax.upper()} 轴首末质心跨距期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm（{len(solids)} 个实体）",
+    )
+
+
 def _resolve_target(restored: dict[str, tuple[Any, Any]], ref: Any) -> tuple[bool, list[Any]]:
     if ref == "*":
         if not restored:
@@ -759,7 +950,7 @@ def verify_against_reading_spec(
         }
         if d.get("ref"):
             base_entry["ref"] = str(d["ref"])
-        for extra_k in ("of_face", "to_face", "axis", "mode", "direction", "count"):
+        for extra_k in ("of_face", "to_face", "axis", "mode", "direction", "count", "select"):
             if d.get(extra_k) is not None:
                 base_entry[extra_k] = d[extra_k]
         if measure in NEW_MEASURES and eff_new_mode != "gate":
@@ -1022,6 +1213,61 @@ def verify_against_reading_spec(
                     base_entry["manual_category"] = "geometry"
                 elif st == "verified_fail":
                     _maybe_block(measure, f"{did} (`{of_ref}` hole_pitch): {detail}")
+        elif measure == "hole_to_face":
+            to_ok, to_shapes = _resolve_target(restored, to_ref)
+            if not of_ok or not to_ok or expected is None:
+                missing_pair = []
+                if not of_ok:
+                    missing_pair.append(str(of_ref))
+                if not to_ok:
+                    missing_pair.append(str(to_ref))
+                base_entry["status"] = "unmatched"
+                base_entry["detail"] = (
+                    f"未匹配到孔到面目标部件：{', '.join(missing_pair)}"
+                    if missing_pair
+                    else "缺少期望孔到面距离数值"
+                )
+                if source in _REQUIRED_SOURCES:
+                    _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} hole_to_face): {base_entry['detail']}")
+            else:
+                st, measured, detail = measure_hole_to_face(
+                    of_shapes,
+                    str(d.get("axis") or ""),
+                    to_shapes,
+                    str(d.get("to_face") or ""),
+                    float(expected),
+                    tol,
+                    select=str(d.get("select") or "nearest"),
+                    count=int(d["count"]) if d.get("count") is not None else None,
+                )
+                base_entry["status"] = st
+                base_entry["measured"] = measured
+                base_entry["detail"] = detail
+                if st == "manual_required":
+                    base_entry["manual_category"] = "geometry"
+                elif st == "verified_fail":
+                    _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} hole_to_face): {detail}")
+        elif measure == "solid_span":
+            if not of_ok or expected is None:
+                base_entry["status"] = "unmatched"
+                base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
+                if source in _REQUIRED_SOURCES:
+                    _maybe_block(measure, f"{did} (`{of_ref}` solid_span): 未匹配到零件 `{of_ref}`")
+            else:
+                st, measured, detail = measure_solid_span(
+                    of_shapes,
+                    str(d.get("direction") or ""),
+                    float(expected),
+                    tol,
+                    count=int(d["count"]) if d.get("count") is not None else None,
+                )
+                base_entry["status"] = st
+                base_entry["measured"] = measured
+                base_entry["detail"] = detail
+                if st == "manual_required":
+                    base_entry["manual_category"] = "geometry"
+                elif st == "verified_fail":
+                    _maybe_block(measure, f"{did} (`{of_ref}` solid_span): {detail}")
         else:
             base_entry["status"] = "manual_required"
             base_entry["detail"] = f"未识别测量类型 {measure!r}，降级人工核对"

@@ -1391,6 +1391,90 @@ def test_manual_category_normalization_and_keyword_fallback():
     assert notes["N_NA"]["status_hint"] == "not_applicable"
 
 
+def test_hole_to_face_and_solid_span_spec_validation():
+    from app.reading_spec import (
+        VALID_MEASURES,
+        format_reading_spec_for_modeling,
+        normalize_and_validate_reading_spec,
+    )
+
+    assert "hole_to_face" in VALID_MEASURES
+    assert "solid_span" in VALID_MEASURES
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"].extend(
+        [
+            {
+                "id": "D_H2F",
+                "desc": "插口孔心到底面高度",
+                "value": 4.5,
+                "tol": 0.15,
+                "measure": "hole_to_face",
+                "of": "plug_body",
+                "axis": "+X",
+                "to": "plug_body",
+                "to_face": "-Z",
+                "count": 1,
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.73, 0.29, 0.78, 0.33],
+            },
+            {
+                "id": "D_SPAN",
+                "desc": "首末插针中心跨距",
+                "value": 13.5,
+                "tol": 0.2,
+                "measure": "solid_span",
+                "of": "pins",
+                "direction": "+Y",
+                "count": 4,
+                "source": "drawing",
+                "page": 1,
+            },
+        ]
+    )
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    by_id = {d["id"]: d for d in spec["dimensions"]}
+    assert by_id["D_H2F"]["axis"] == "+x"
+    assert by_id["D_H2F"]["to_face"] == "-z"
+    assert by_id["D_H2F"]["select"] == "nearest"
+    assert by_id["D_H2F"]["count"] == 1
+    assert by_id["D_H2F"]["bbox_confidence"] == "vector_calibrated"
+    assert by_id["D_SPAN"]["direction"] == "+y"
+    assert by_id["D_SPAN"]["count"] == 4
+
+    prompt_txt = format_reading_spec_for_modeling(spec)
+    assert "measure=hole_to_face" in prompt_txt and "to_face=-z" in prompt_txt and "select=nearest" in prompt_txt
+    assert "measure=solid_span" in prompt_txt and "direction=+y" in prompt_txt
+
+    def _expect_err(dim_override: dict, match: str):
+        bad = _valid_raw_spec()
+        bad["dimensions"].append(dim_override)
+        with pytest.raises(ValueError, match=match):
+            normalize_and_validate_reading_spec(bad, drawing)
+
+    # hole_to_face errors
+    _expect_err({"id": "HF1", "desc": "缺axis", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "to": "plug_body", "to_face": "-z"}, "axis")
+    _expect_err({"id": "HF2", "desc": "缺to", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to_face": "-z"}, "to")
+    _expect_err({"id": "HF3", "desc": "缺to_face", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body"}, "to_face")
+    _expect_err({"id": "HF4", "desc": "平行", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "+x", "to": "plug_body", "to_face": "-x"}, "平行")
+    _expect_err({"id": "HF5", "desc": "非法select", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body", "to_face": "-z", "select": "middle"}, "select")
+    _expect_err({"id": "HF6", "desc": "非法count", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body", "to_face": "-z", "count": 0}, "count")
+    _expect_err({"id": "HF7", "desc": "未知of", "value": 4.0, "measure": "hole_to_face", "of": "ghost_a", "axis": "x", "to": "plug_body", "to_face": "-z"}, "ghost_a")
+    _expect_err({"id": "HF8", "desc": "未知to", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "ghost_b", "to_face": "-z"}, "ghost_b")
+    _expect_err({"id": "HF9", "desc": "负值", "value": -1.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body", "to_face": "-z"}, "value")
+
+    # solid_span errors
+    _expect_err({"id": "SS1", "desc": "缺dir", "value": 10.0, "measure": "solid_span", "of": "pins"}, "direction")
+    _expect_err({"id": "SS2", "desc": "非法dir", "value": 10.0, "measure": "solid_span", "of": "pins", "direction": "xy"}, "direction")
+    _expect_err({"id": "SS3", "desc": "非法count", "value": 10.0, "measure": "solid_span", "of": "pins", "direction": "+x", "count": 1}, "count")
+    _expect_err({"id": "SS4", "desc": "未知of", "value": 10.0, "measure": "solid_span", "of": "ghost_pins", "direction": "+x"}, "ghost_pins")
+    _expect_err({"id": "SS5", "desc": "非正值", "value": 0.0, "measure": "solid_span", "of": "pins", "direction": "+x"}, "value")
+
+
+
 
 
 

@@ -442,6 +442,71 @@ def _build_synthetic_connector_faults(out_dir: Path, include_base_three: bool) -
         "合成孔距偏移负例（末孔偏移 1.0 mm -> 实测末段相邻孔距 2.96 mm vs 3.96±0.1 mm）",
     )
 
+    # 9. 孔心到基准面偏移（插口孔轴线到底面期望 4.80±0.25 mm，实际偏移至 3.20 mm）
+    h2f_box = cq.Solid.makeBox(10.0, 6.0, 8.0, cq.Vector(0.0, -3.0, 0.0))
+    h2f_bore = cq.Solid.makeCylinder(2.1, 12.0, cq.Vector(-1.0, 0.0, 3.2), cq.Vector(1, 0, 0))
+    h2f_housing = cq.Workplane(obj=h2f_box).cut(cq.Workplane(obj=h2f_bore)).val()
+    h2f_assy = _assembly_from_parts("NEG-HOLE-TO-FACE-SHIFTED", {"housing": h2f_housing})
+    _export_case(
+        out_dir,
+        "neg_hole_to_face_shifted",
+        h2f_assy,
+        {"housing": "连接器胶壳"},
+        [
+            {
+                "id": "mouth_axis_height",
+                "desc": "孔心到基准面偏移负例（期望底面至插口中心线 4.80±0.25 mm，实际 3.20 mm）",
+                "kind": "hole_to_face",
+                "parts": ["housing"],
+                "part_ids": ["housing"],
+                "axis": "+x",
+                "to": ["housing"],
+                "to_part_ids": ["housing"],
+                "to_face": "-z",
+                "select": "nearest",
+                "value": 4.8,
+                "tol": 0.25,
+                "source": "drawing",
+                "where": "负例注入：插口孔中心下移 1.6 mm 至 z=3.20",
+                "review": dict(REVIEW_META, read_value=4.8),
+            }
+        ],
+        "合成孔心到基准面偏移负例（期望 z=4.80±0.25 mm，实际 3.20 mm）",
+    )
+
+    # 10. 多实体阵列首末中心距错误（5 针排针期望首末针中心距 15.84±0.2 mm，实际压缩至 13.20 mm）
+    wrong_span_pins = cq.Compound.makeCompound(
+        [cq.Solid.makeCylinder(0.5, 10.0, cq.Vector(-6.6 + i * 3.3, 0.0, 0.0), cq.Vector(0, 0, 1)) for i in range(5)]
+    )
+    span_housing = cq.Solid.makeBox(20.0, 6.0, 4.0, cq.Vector(-10.0, -3.0, 2.0))
+    span_assy = _assembly_from_parts(
+        "NEG-SOLID-SPAN-WRONG",
+        {"housing": span_housing, "pins": wrong_span_pins},
+    )
+    _export_case(
+        out_dir,
+        "neg_solid_span_wrong",
+        span_assy,
+        {"housing": "排针塑胶座", "pins": "5针插针阵列"},
+        [
+            {
+                "id": "pin_array_span",
+                "desc": "多实体阵列跨距错误负例（期望 5 针首末中心距 15.84±0.2 mm，实际 13.20 mm）",
+                "kind": "solid_span",
+                "parts": ["pins"],
+                "part_ids": ["pins"],
+                "direction": "+x",
+                "count": 5,
+                "value": 15.84,
+                "tol": 0.2,
+                "source": "drawing",
+                "where": "负例注入：5 针阵列间距压缩至 3.30 mm（总跨距 13.20 mm）",
+                "review": dict(REVIEW_META, read_value=15.84),
+            }
+        ],
+        "合成多实体阵列首末跨距错误负例（期望 15.84±0.2 mm，实际 13.20 mm）",
+    )
+
 
 def build_negatives(
     out_dir: Path,

@@ -802,4 +802,65 @@ assy.export(sys.argv[1])
     assert st_map == {"fo_ok": "pass", "gap_ok": "pass", "gap_bad": "fail", "hd_ok": "pass", "hp_ok": "pass"}
 
 
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_make_negatives_ten_faults_and_score_supports_hole_to_face_and_solid_span(tmp_path):
+    neg_dir = tmp_path / "negatives_ten"
+    maker = ROOT / "eval" / "make_negatives.py"
+    gen = subprocess.run(
+        [str(CAD_PYTHON), str(maker), "--out", str(neg_dir), "--synthetic-only"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    scored = score(neg_dir, neg_dir / "cases")
+    assert scored.returncode == 0, scored.stderr
+    report = json.loads((neg_dir / "results.json").read_text(encoding="utf-8"))
+    case_ids = {c["case"] for c in report["cases"]}
+    for req in ("neg_hole_to_face_shifted", "neg_solid_span_wrong"):
+        assert req in case_ids, f"missing {req} in {case_ids}"
+    assert report["summary"]["cases"] >= 10
+    assert report["summary"]["unmatched"] == 0
+    for c in report["cases"]:
+        assert c["state"] == "published"
+        for it in c["items"]:
+            assert it["status"] == "fail", f"negative {c['case']}.{it['id']} got {it['status']} ({it['note']})"
+
+    # Positive + negative check for hole_to_face and solid_span in score.py
+    run, cases = tmp_path / "run_h2f", tmp_path / "cases_h2f"
+    (run / "h2f_demo").mkdir(parents=True)
+    build_script = tmp_path / "build_h2f.py"
+    build_script.write_text(
+        """import sys, cadquery as cq
+assy = cq.Assembly(name="H2FDemo")
+housing = cq.Solid.makeBox(20, 12, 10, cq.Vector(0, 0, 0))
+hole = cq.Solid.makeCylinder(2.1, 22, cq.Vector(-1, 6, 4.8), cq.Vector(1, 0, 0))
+housing = cq.Workplane(obj=housing).cut(cq.Workplane(obj=hole)).val()
+pins = cq.Compound.makeCompound([cq.Solid.makeCylinder(0.5, 6, cq.Vector(2 + i * 3.96, 6, 10), cq.Vector(0, 0, 1)) for i in range(5)])
+assy.add(housing, name="housing")
+assy.add(pins, name="pins")
+assy.export(sys.argv[1])
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([str(CAD_PYTHON), str(build_script), str(run / "h2f_demo" / "model.step")], check=True)
+    write_json(run / "h2f_demo" / "detail.json", {
+        "task_id": 100, "state": "published", "part_number": "DEMO-01", "model_name": "test-model",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+        "validation": {"part_labels": {"housing": "壳体", "pins": "插针"}},
+        "steps": [{"kind": "cad_succeeded", "elapsed_ms": 100}],
+    })
+    write_json(cases / "h2f_demo.json", case("h2f_demo", [
+        item("h2f_ok", "hole_to_face", parts=["housing"], axis="+x", to=["housing"], to_face="-z", select="nearest", value=4.8, tol=0.2),
+        item("h2f_bad", "hole_to_face", parts=["housing"], axis="+x", to=["housing"], to_face="-z", select="nearest", value=6.0, tol=0.2),
+        item("span_ok", "solid_span", parts=["pins"], direction="+x", count=5, value=15.84, tol=0.2),
+        item("span_bad", "solid_span", parts=["pins"], direction="+x", count=5, value=12.0, tol=0.2),
+    ]))
+    res = score(run, cases, "--include-drafts")
+    assert res.returncode == 0, res.stderr
+    h2f_rep = json.loads((run / "results.json").read_text(encoding="utf-8"))
+    st_map = {it["id"]: it["status"] for it in h2f_rep["cases"][0]["items"]}
+    assert st_map == {"h2f_ok": "pass", "h2f_bad": "fail", "span_ok": "pass", "span_bad": "fail"}
+
+
+
 

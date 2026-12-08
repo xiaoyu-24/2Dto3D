@@ -1202,6 +1202,21 @@ def test_acceptance_report_groups_manual_items_without_changing_counts_or_denomi
     assert "N2" in rep and "N3" in rep and "D4" in rep and "N1" in rep
 
 
+def test_reading_prompt_and_schema_support_hole_to_face_and_solid_span():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+
+    dim_props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["dimensions"]["items"]["properties"]
+    measure_enum = dim_props["measure"]["enum"]
+    assert "hole_to_face" in measure_enum
+    assert "solid_span" in measure_enum
+    assert "select" in dim_props
+    assert {v for v in dim_props["select"]["enum"] if v is not None} == {"nearest", "farthest", "all"}
+    assert "+x" in dim_props["axis"]["enum"] and "+x" in dim_props["direction"]["enum"]
+    assert "hole_to_face" in READING_SYSTEM_PROMPT
+    assert "solid_span" in READING_SYSTEM_PROMPT
+
+
+
 
 
 

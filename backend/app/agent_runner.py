@@ -261,6 +261,8 @@ SUBMIT_READING_SPEC_TOOL = {
                                 "gap",
                                 "hole_diameter",
                                 "hole_pitch",
+                                "hole_to_face",
+                                "solid_span",
                                 "manual",
                                 "not_applicable",
                             ],
@@ -270,9 +272,10 @@ SUBMIT_READING_SPEC_TOOL = {
                         "of_face": {"type": ["string", "null"], "enum": ["+x", "-x", "+y", "-y", "+z", "-z", None]},
                         "to": {},
                         "to_face": {"type": ["string", "null"], "enum": ["+x", "-x", "+y", "-y", "+z", "-z", None]},
-                        "axis": {"type": ["string", "null"], "enum": ["x", "y", "z", None]},
+                        "axis": {"type": ["string", "null"], "enum": ["x", "y", "z", "+x", "-x", "+y", "-y", "+z", "-z", None]},
                         "mode": {"type": ["string", "null"], "enum": ["adjacent", "span", None]},
-                        "direction": {"type": ["string", "null"], "enum": ["x", "y", "z", None]},
+                        "direction": {"type": ["string", "null"], "enum": ["x", "y", "z", "+x", "-x", "+y", "-y", "+z", "-z", None]},
+                        "select": {"type": ["string", "null"], "enum": ["nearest", "farthest", "all", None]},
                         "count": {"type": ["integer", "null"], "minimum": 1},
                         "source": {"type": "string", "enum": ["drawing", "user_confirmed", "user_supplied", "inferred"]},
                         "ref": {"type": "string", "description": "当 source='user_supplied' 时填 'notes' 或 'attachment:<n>'"},
@@ -339,13 +342,15 @@ READING_SYSTEM_PROMPT = (
     + STANDARD_PART_ID_VOCABULARY
     + """
 2. 提取关键几何与技术要求 `dimensions`（并尽量标出原图归一化 `[left, top, right, bottom]` 坐标框 `bbox`）：
-   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触或 4 类扩展几何（`face_offset`/`gap`/`hole_diameter`/`hole_pitch`）可靠测量的关键尺寸才设对应自动 `measure`：
-     - `face_offset`：两个具体零件包围盒指定面沿同一轴向的坐标差（必填 `of`、`of_face`、`to`、`to_face`，面取 `±x/±y/±z` 且同轴，如两壳体相向出线端面间距或针尖至安装基面伸出量）；
+   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触或 6 类扩展几何（`face_offset`/`gap`/`hole_diameter`/`hole_pitch`/`hole_to_face`/`solid_span`）可靠测量的关键尺寸才设对应自动 `measure`：
+     - `face_offset`：两个具体零件外包围盒指定面沿同一轴向的坐标差（必填 `of`、`of_face`、`to`、`to_face`，面取 `±x/±y/±z` 且同轴，如两壳体相向出线端面间距或针尖至安装基面伸出量；**仅用于面到面，不用于孔心到面**）；
      - `gap`：两个具体零件 BRep 间的精确最小净间隙（必填 `of`、`to`）；
      - `hole_diameter`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔直径（可选 `count` 指定孔数，如安装通孔或中心孔直径；推荐 PCB 孔径若未建 PCB 实体仍用 `manual`）；
-     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）。
+     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）；
+     - `hole_to_face`：零件 `of` 上内圆柱孔心（轴向 `axis` 取 `±x/±y/±z`）到基准零件 `to`（可与 `of` 相同）指定包围面 `to_face`（`±x/±y/±z`，须与 `axis` 垂直）的距离，支持 `select`（`nearest` 默认 / `farthest` / `all`）与可选 `count`；例如测插口轴线到底面高度 `{"measure":"hole_to_face","of":"housing","axis":"+x","to":"housing","to_face":"-z","value":4.8}`（与 `face_offset` 区分：一端是孔心而非外包络面）；
+     - `solid_span`：多实体阵列零件 `of`（如 `pins`、`contacts`、`solder_tabs`，至少 2 个独立实体）各实质心投影到 `direction`（`±x/±y/±z`）的首末跨距 `max-min`，可选 `count` 核对实体数；例如 5 针排针首末针中心距 `{"measure":"solid_span","of":"pins","direction":"+x","count":5,"value":15.84}`（与 `pitch` 区分：`pitch` 只测相邻最小中心距，`solid_span` 测整排首末总跨距）。
    - **区分 `extent` 与 `single_solid_extent` 及必选 `rank`**：`extent` 仅用于单实体零件或整组合成外部包络范围；当 `pins`/`terminals`/`contacts` 等**多实体阵列部件**标的是“单个实体长度/直径”而非整组排布总跨度时，必须设 `measure="single_solid_extent"`！`extent` 与 `single_solid_extent` 都**必须**显式指定 `rank`（`"min"` / `"mid"` / `"max"`），无法确定主次轴请改为 `measure="manual"`。
-   - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸与 4 类扩展测量填对应具体 `part_id` 字符串；切勿把对象字典传入 `of`。
+   - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸与 6 类扩展测量填对应具体 `part_id` 字符串；切勿把对象字典传入 `of`。
    - **严格限制 `pitch` 适用范围**：`pitch` 仅用于至少 2 个独立实体部件的最小中心距（`expected_solids >= 2`）；单实体内部圆孔距请使用 `hole_pitch`（仅槽距或非圆局部特征距设 `manual`）。
    - 复杂倒角/圆角/配合/非实体参考尺寸请设为 `manual` 并标注 `manual_category`（`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
