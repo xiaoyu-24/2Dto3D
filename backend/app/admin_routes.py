@@ -28,7 +28,7 @@ def _iso_utc(value):
 
 
 class ChangePasswordInput(BaseModel):
-    old_password: str = Field(min_length=1, max_length=1024)
+    old_password: str | None = Field(default=None, max_length=1024)
     new_password: str = Field(min_length=1, max_length=1024)
 
 

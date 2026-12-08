@@ -210,16 +210,22 @@ def test_admin_creates_user_forces_password_change_and_manages_global_roles(acco
         assert alice_c.get("/api/versions").status_code == 403
         assert alice_c.get("/api/model-profiles").status_code == 403
 
-        # Reject weak or default password
-        assert alice_c.post("/api/me/password", json={"old_password": "888888", "new_password": "1234567"}).status_code == 422
-        assert alice_c.post("/api/me/password", json={"old_password": "888888", "new_password": "888888"}).status_code == 422
+        # Reject weak or default password (no old_password required during forced first-login change)
+        assert alice_c.post("/api/me/password", json={"new_password": "1234567"}).status_code == 422
+        assert alice_c.post("/api/me/password", json={"new_password": "888888"}).status_code == 422
 
-        # Change password -> now unlocked & immediately usable in global workspace
-        changed = alice_c.post("/api/me/password", json={"old_password": "888888", "new_password": "Alice-New-2026"})
+        # Change password without old_password -> now unlocked & immediately usable in global workspace
+        changed = alice_c.post("/api/me/password", json={"new_password": "Alice-New-2026"})
         assert changed.status_code == 200, changed.text
         assert changed.json()["must_change_password"] is False
         assert changed.json()["role"] == "operator"
         assert changed.json()["view_scope"] == "own"
+
+        # Once must_change_password is False, voluntary password change MUST still require valid old_password
+        assert alice_c.post("/api/me/password", json={"new_password": "Alice-Second-2026"}).status_code == 422
+        assert alice_c.post("/api/me/password", json={"old_password": "wrong-password", "new_password": "Alice-Second-2026"}).status_code == 400
+        voluntary = alice_c.post("/api/me/password", json={"old_password": "Alice-New-2026", "new_password": "Alice-Second-2026"})
+        assert voluntary.status_code == 200, voluntary.text
 
         assert alice_c.get("/api/batches").status_code == 200
         # Non-admin cannot access admin user list or create projects

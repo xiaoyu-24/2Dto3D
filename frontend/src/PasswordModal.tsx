@@ -20,7 +20,6 @@ export function ForcePasswordChangeModal({
   onChanged: (next: AuthUser) => void;
   onLogout: () => void;
 }) {
-  const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -45,7 +44,7 @@ export function ForcePasswordChangeModal({
     try {
       const updated = await api<AuthUser>('/me/password', {
         method: 'POST',
-        body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+        body: JSON.stringify({ new_password: newPassword }),
       });
       onChanged(updated);
     } catch (err) {
@@ -79,23 +78,11 @@ export function ForcePasswordChangeModal({
         </p>
         <form onSubmit={handleSubmit} className="pwd-modal-form" data-testid="force-password-form">
           <label>
-            原密码
-            <input
-              name="old_password"
-              type="password"
-              autoFocus
-              autoComplete="current-password"
-              required
-              value={oldPassword}
-              onChange={(e) => setOldPassword(e.target.value)}
-              placeholder="输入当前密码（初始为 888888）"
-            />
-          </label>
-          <label>
             新密码（至少 8 位）
             <input
               name="new_password"
               type="password"
+              autoFocus
               autoComplete="new-password"
               required
               minLength={8}
