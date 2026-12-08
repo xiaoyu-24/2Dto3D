@@ -46,7 +46,9 @@ docker compose ps
 | `GET /api/tasks/{id}/dynamic` | 全局成员（受 `own`/`all` 约束） | 查询转化轨迹、用户描述与附件清单、读图规格版本、双读差异、独立校验 5 态表与建模源码 |
 | `PUT /api/tasks/{id}/dynamic/notes` | `operator` / `admin` | 更新任务补充描述（运行中返回 `409`，下次运行生效） |
 | `GET / POST / DELETE /api/tasks/{id}/attachments*` & `GET .../content` | 读：全局成员 / 写：`operator`、`admin` | 查询、新增、删除与预览任务补充附件（最多 5 个、单文件 ≤32 MiB，运行中写操作返回 `409`） |
-| `POST /api/tasks/{id}/dynamic/confirm` / `rerun` | `operator` / `admin` | 人工确认冲突升版 `v2` 续跑，或切换建模/评审模型、更新目标型号/描述重新生成 |
+| `POST /api/tasks/{id}/dynamic/confirm` / `rerun` | `operator` / `admin` | 人工确认冲突升版 `v2` 续跑，或切换建模/评审模型、更新目标型号/描述重新生成（支持 `?bypass_library=1` 绕过正式库 L1 复用） |
+| `GET / POST /api/tasks/{id}/library*` & `GET /api/library*` & `POST /api/library/{id}/revoke` | 读：全局成员 / 写：`operator`、`admin` | 经审核正式库入库预检/入库、查询、引用任务追溯、回归集导出与撤回 |
+| `GET / POST / DELETE /api/admin/library/series-rules` | 仅 `admin` | 维护正式库系列键正则归属规则（用于 L3 同系列参考） |
 | `GET /api/versions` & `GET /api/versions/{id}/drawing` | 全局成员（受 `own`/`all` 约束） | 查询成品库与分屏审核所需的原图页、`part_manifest`、`independent_verification` 与双读元数据 |
 | `GET /api/artifacts/{id}-html/preview` | 全局成员（受 `own`/`all` 约束） | 安全沙箱预览离线单文件 3D HTML（支持 `cad3d:` 被动联动协议） |
 | `GET /api/artifacts/{id}/download` & `POST /api/zip` | 全局成员（受 `own`/`all` 约束） | 下载离线 HTML / STEP / 验收报告或批量打包 ZIP |

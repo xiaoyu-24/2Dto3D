@@ -97,6 +97,9 @@ def cleanup_orphan_blobs(conn, candidate_shas: Iterable[bytes | None]) -> int:
              UNION ALL SELECT 1 FROM dynamic_run
                WHERE job_code_sha=:s OR validation_sha=:s OR reading_sha=:s OR review_diff_sha=:s
              UNION ALL SELECT 1 FROM dynamic_attachment WHERE sha=:s
+             UNION ALL SELECT 1 FROM library_entry
+               WHERE drawing_sha=:s OR reading_sha=:s OR job_code_sha=:s
+                  OR html_sha=:s OR step_sha=:s OR report_sha=:s OR geometry_sha=:s OR validation_sha=:s
            ) refs LIMIT 1"""
     )
     for sha in candidates:
@@ -229,6 +232,15 @@ def delete_task(conn, task_id: int, user_id: int, *, delete_artifacts: bool = Fa
     if any(s["state"] == "running" for s in stages):
         raise HTTPException(409, "任务正在建模执行中，请等待当前步骤结束后再删除")
 
+    active_lib = _in_rows(
+        conn,
+        "SELECT id FROM library_entry WHERE source_task_id IN :tids AND status='active' LIMIT 1",
+        "tids",
+        task_ids,
+    )
+    if active_lib:
+        raise HTTPException(409, "该任务已纳入正式库，请先撤回")
+
     if not delete_artifacts:
         _in_exec(
             conn,
@@ -270,6 +282,15 @@ def delete_version(conn, version_id: int, user_id: int) -> dict:
     stages = rows(conn, "SELECT id, state FROM task_stage WHERE task_id=:tid FOR UPDATE", tid=task_id)
     if any(s["state"] == "running" for s in stages):
         raise HTTPException(409, "关联任务正在建模执行中，请等待当前步骤结束后再删除成品")
+
+    active_lib = one(
+        conn,
+        "SELECT id FROM library_entry WHERE (version_id=:vid OR source_task_id=:tid) AND status='active' LIMIT 1",
+        vid=version_id,
+        tid=task_id,
+    )
+    if active_lib:
+        raise HTTPException(409, "该任务已纳入正式库，请先撤回")
 
     candidate_shas = {bytes(ver[col]) for col in _VERSION_SHA_FIELDS if ver[col]}
     conn.execute(text("DELETE FROM m3_publication WHERE version_id=:vid"), {"vid": version_id})

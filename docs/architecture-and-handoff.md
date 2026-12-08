@@ -57,8 +57,9 @@ flowchart LR
 | `backend/app/agent_runner.py` | 三阶段编排（`READING_PIPELINE_MODE` 默认 `gate`，支持 `shadow` / `legacy`）、读图多规格自动选型（`variant_selection`）、补充资料注入读图与建模上下文（优先级：用户描述 > 主图纸标注 > 补充附件 > 常识推断）、每任务最多 1 次人工确认预算与幻觉调用防御、共用词表 `STANDARD_PART_ID_VOCABULARY`、冻结规格/答复历史注入建模上下文与溯源验收报告生成（含「用户补充资料」及未参与盲读清单） |
 | `backend/app/dynamic_work.py` & `dynamic_routes.py` | Worker 消费、附件预处理并入 `manifest["images"]`（`att-*`）、三阶段状态持久化（`reading_sha`/`reading_version`/`review_diff_sha`）、描述与附件 CRUD 接口（`/dynamic/notes`、`/attachments*`）、人工确认续跑 `/confirm` 与重跑 `/rerun`（重跑清空旧读图字段并重置确认预算） |
 | `backend/app/m2_versions.py` | 成品版本列表/详情 `/api/versions*`、审核分屏图纸（含 `att-*` 附件页分类）与校验元数据 `/api/versions/{id}/drawing`、HTML 预览 `/api/artifacts/{id}-html/preview`、单件下载与全局 ZIP `/api/zip`（附件不进入交付包） |
-| `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha`、`review_diff_sha` 与 `dynamic_attachment.sha` 引用计数检查） |
-| `backend/migrations/versions/011`～`016` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements` → `016_worker_concurrency`（新增单行表 `platform_setting`，默认 `max_concurrent_tasks=2`，支持幂等升级与 `downgrade`） |
+| `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha`、`review_diff_sha`、`dynamic_attachment.sha` 与 `library_entry` 引用计数检查；已入正式库任务/版本删除返回 `409`） |
+| `backend/app/library.py` & `library_routes.py` | 阶段 A 经审核正式库：入库校验（排除 5 张盲测保留集与通配料号）、系列键推导、L1 精确零调用复用 / L2 同料号旧脚本与差异清单 / L3 同系列仅推断部件参考（`basis="library:N"`）、纠正日志（`reading_correction_log`）与自动回归集导出 |
+| `backend/migrations/versions/011`～`017` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements` → `016_worker_concurrency` → `017_approved_library`（新增 `library_entry`、`library_series_rule`、`reading_correction_log` 与 `dynamic_run` 复用列） |
 | `backend/app/worker.py` & `queue.py` & `db.py` | 两级任务并发模型：环境变量 `TASK_CONCURRENCY_LIMIT`（1–16，本地默认 4、GCP 默认 3）决定 Worker `ThreadPoolExecutor` 大小、SQLAlchemy 连接池（`pool_size=2×limit+2, max_overflow=5`）与界面可调硬上限；数据库单行表 `platform_setting.max_concurrent_tasks` 为全局软上限，在 `claim()` 事务开头以 `FOR UPDATE` 锁定并按 `state='running' AND lease_until>UTC_TIMESTAMP(6)` 计数，等待人工确认（`waiting`）与排队（`ready`）不占名额，保持先来先到（`ORDER BY ready_at, id`）；SIGTERM 后按 `WORKER_DRAIN_SECONDS`（默认 60s）优雅排空 |
 
 ### 3.2 无网隔离 CAD 执行器（`cad_runner/`）
@@ -81,14 +82,15 @@ flowchart LR
 | `frontend/src/DrawingViewer.tsx` | 原图与附件查看器：平移/缩放/90° 旋转、像素锁定 `.dv-stage-layer` `bbox` 叠层（实线钴蓝「矢量精准」/ 虚线琥珀「视觉估测」）、附件页（`att-*`）无框展示与跨页居中缩放 |
 | `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、5 态可点选审核抽屉、`user_supplied` 附件切换/无原图提示与「无可靠零件对应」显式提示 |
 | `frontend/src/DynamicDetail.tsx` | 任务详情页：确认框、「补充资料」卡片（描述编辑、附件增删预览、保存并重跑、运行中禁用、`reader` 只读）、双读徽标、冲突对照表、5 态独立校验表每行提供「定位原图」与「3D 联动」直达入口 |
-| `frontend/src/ModelConfigPanel.tsx`、`SystemConfigPanel.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置、独立「系统配置」页（承载任务并发在线调节卡片，5 秒轮询运行/排队数，仅 `admin` 可见）、全局成员三角色与范围管理 |
+| `frontend/src/LibraryPanel.tsx` | 正式库页面（搜索/筛选/撤回/查看引用任务）、入库弹窗（显示未核对项与未确认分歧提示）、复用标识徽章与管理员「系列规则」配置卡片 |
+| `frontend/src/ModelConfigPanel.tsx`、`SystemConfigPanel.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置、独立「系统配置」页（承载任务并发在线调节与正式库系列规则卡片，仅 `admin` 可见）、全局成员三角色与范围管理 |
 | `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、逐文件草稿上传面板（目标型号 / 描述 / 最多 5 个补充附件 + 统一描述批量填入）、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
 
 ### 3.4 离线评测套件（`eval/`）
 
 | 文件 | 核心职责 |
 |---|---|
-| `eval/run.py` | 采集历史任务（`existing`）或批量重跑转换（`convert`，支持 `--profile`、`--reviewer-profile`、`--compare`、`--strict-cross-family`、`--strict-part-ids`） |
+| `eval/run.py` | 采集历史任务（`existing`）、批量重跑转换（`convert`，支持 `--cases-dir`、`--profile`、`--reviewer-profile`、`--compare`、`--strict-cross-family`、`--strict-part-ids`）与正式库自动回归集导出（`library-export --out`） |
 | `eval/score.py` | 只读交付 STEP 独立打分（支持 `part_ids` 精确命中优先 + 关键词兼容回退；`disputed`/`unmatched`/`manual` 不计通过率分母） |
 | `eval/crosscheck.py` | 跨家族盲读核对标准答案草稿（脱敏 + 红框裁切 + 同源检测） |
 | `eval/audit_internal.py` & `make_negatives.py` | 2A 几何自查离线批跑与 5 类注入故障负例回归 |
