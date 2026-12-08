@@ -29,6 +29,16 @@ from app.supplements import load_task_attachments
 logger = logging.getLogger(__name__)
 
 
+def _cad_queue_wait_seconds(default: float = 180.0) -> float:
+    raw = os.environ.get("CAD_QUEUE_WAIT_SECONDS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return default
+
+
 def _cad_runner_build(
     code: str,
     *,
@@ -49,11 +59,12 @@ def _cad_runner_build(
     if reading_spec is not None:
         body["reading_spec"] = reading_spec
         body["independent_verify_mode"] = independent_verify_mode if independent_verify_mode in ("shadow", "gate") else "shadow"
+    http_timeout = float(timeout_seconds) + _cad_queue_wait_seconds() + 20.0
     try:
-        with httpx.Client(timeout=httpx.Timeout(float(timeout_seconds + 20), connect=10.0)) as client:
+        with httpx.Client(timeout=httpx.Timeout(http_timeout, connect=10.0)) as client:
             response = client.post(url, json=body)
     except httpx.TimeoutException:
-        return {"ok": False, "error": f"CAD 执行器通信超时（>{timeout_seconds}s）", "stderr": ""}
+        return {"ok": False, "error": f"CAD 执行器通信超时（>{int(http_timeout)}s）", "stderr": ""}
     except httpx.HTTPError as error:
         return {"ok": False, "error": f"无法连接隔离 CAD 执行器：{type(error).__name__}", "stderr": ""}
     if response.status_code != 200:

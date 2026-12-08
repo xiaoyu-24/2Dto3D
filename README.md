@@ -41,6 +41,7 @@ docker compose ps
 | `POST /api/model-profiles/{pid}/activate-reviewer` / `DELETE /api/model-profiles/default-reviewer` | 仅 `admin` | 设置或清除全局默认评审供应商 |
 | `POST /api/model-profiles/test` | 仅 `admin` | 执行多模态视觉+工具连通性实测探针 |
 | `GET / POST / PATCH /api/admin/users` | 仅 `admin` | 全局成员账号、角色（`admin`/`operator`/`reader`）与范围（`own`/`all`）管理 |
+| `GET / PUT /api/admin/settings/concurrency` | 仅 `admin` | 查询与在线调整全局任务并发上限（1～`TASK_CONCURRENCY_LIMIT`，无需重启）及当前运行/排队计数 |
 | `POST /api/batches` & `POST /api/batches/{id}/files` | `operator` / `admin` | 创建批次并批量上传图纸（支持 `workflow=dynamic`、`profile_id`、`reviewer_profile_id`、`user_hint`、`user_notes`、`attachments`、`attachment_notes`、`is_eval`） |
 | `GET /api/tasks/{id}/dynamic` | 全局成员（受 `own`/`all` 约束） | 查询转化轨迹、用户描述与附件清单、读图规格版本、双读差异、独立校验 5 态表与建模源码 |
 | `PUT /api/tasks/{id}/dynamic/notes` | `operator` / `admin` | 更新任务补充描述（运行中返回 `409`，下次运行生效） |

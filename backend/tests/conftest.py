@@ -63,6 +63,13 @@ def account():
             text("UPDATE project SET daily_budget_cny=500, version_budget_cny=10 WHERE id=:p"),
             {"p": ws_id},
         )
+        conn.execute(
+            text(
+                """INSERT INTO platform_setting (id, max_concurrent_tasks, updated_by)
+                   VALUES (1, 2, NULL)
+                   ON DUPLICATE KEY UPDATE max_concurrent_tasks=2, updated_by=NULL"""
+            )
+        )
         user_id = conn.execute(
             text("INSERT INTO app_user (login,password_hash) VALUES (:login,:hash)"),
             {"login": login, "hash": password_hash.hash(password)},

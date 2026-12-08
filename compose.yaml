@@ -13,6 +13,7 @@ x-backend: &backend
     DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
     DEEPSEEK_PROTOCOL: ${DEEPSEEK_PROTOCOL:-anthropic}
     READING_PIPELINE_MODE: ${READING_PIPELINE_MODE:-gate}
+    TASK_CONCURRENCY_LIMIT: ${TASK_CONCURRENCY_LIMIT:-4}
   init: true
 services:
   mysql:
@@ -54,6 +55,9 @@ services:
       M3_BACKUP_HARNESS_URL: ${M3_BACKUP_HARNESS_URL:-}
       M1_VISION_PROJECT_ID: ${M1_VISION_PROJECT_ID:-1}
       M1_VISION_BUDGET_CNY: ${M1_VISION_BUDGET_CNY:-}
+      CAD_QUEUE_WAIT_SECONDS: ${CAD_QUEUE_WAIT_SECONDS:-180}
+      WORKER_DRAIN_SECONDS: ${WORKER_DRAIN_SECONDS:-60}
+    stop_grace_period: 75s
     networks: [default, cad_internal, vision]
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -61,6 +65,9 @@ services:
     restart: unless-stopped
   cad-runner:
     build: ./cad_runner
+    environment:
+      CAD_MAX_JOBS: ${CAD_MAX_JOBS:-2}
+      CAD_QUEUE_WAIT_SECONDS: ${CAD_QUEUE_WAIT_SECONDS:-180}
     networks: [cad_internal]
     read_only: true
     init: true
