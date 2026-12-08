@@ -6416,6 +6416,82 @@ label.studio-att-dropzone.is-disabled {
   border: 1px solid #fcd34d;
 }
 
+.detail-read-pill.is-info {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #7dd3fc;
+}
+
+.detail-read-pill.is-normalized {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+.review-meta-card {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle, #f8fafc);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.review-meta-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.review-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.review-meta-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.review-meta-tag.is-normalized {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.review-meta-tag.is-info {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.review-meta-tag.is-l2 {
+  background: #dbeafe;
+  color: #1e40af;
+}
+
+.review-meta-tag.is-l3 {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.review-meta-sublist {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--ink-2, #334155);
+}
+
 .library-diff-tag {
   display: inline-block;
   margin-left: 6px;

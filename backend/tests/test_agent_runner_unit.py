@@ -1216,6 +1216,48 @@ def test_reading_prompt_and_schema_support_hole_to_face_and_solid_span():
     assert "solid_span" in READING_SYSTEM_PROMPT
 
 
+def test_new_measures_prompt_and_schema_positive_negative_examples_and_pcb_guidance():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+
+    # 1. Prompt includes positive + negative examples for gap, solid_span, face_offset, hole_to_face
+    for term in ("gap", "solid_span", "face_offset", "hole_to_face"):
+        assert term in READING_SYSTEM_PROMPT
+    assert READING_SYSTEM_PROMPT.count("正例") >= 4
+    assert READING_SYSTEM_PROMPT.count("反例") >= 4
+    # Distinctions vs extent and pitch
+    assert "与 `extent`" in READING_SYSTEM_PROMPT or "与 extent" in READING_SYSTEM_PROMPT
+    assert "与 `pitch`" in READING_SYSTEM_PROMPT or "与 pitch" in READING_SYSTEM_PROMPT
+    # Non-modeled PCB / pad reference dimensions -> manual + manual_category=geometry
+    assert "焊盘" in READING_SYSTEM_PROMPT
+    assert "PCB" in READING_SYSTEM_PROMPT
+    assert 'manual_category="geometry"' in READING_SYSTEM_PROMPT or "manual_category=geometry" in READING_SYSTEM_PROMPT
+    # Generic examples only: must NOT leak concrete eval drawing numbers or part numbers
+    for leaked in ("15.84", "4.8", "WL-B21", "0119-0595", "B200528F0", "FLG-8050", "PSB-10"):
+        assert leaked not in READING_SYSTEM_PROMPT, f"Found eval-specific token {leaked!r} in READING_SYSTEM_PROMPT"
+
+    # 2. Schema carries descriptive guidance on measure and preserves all original fields
+    dim_props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["dimensions"]["items"]["properties"]
+    measure_desc = dim_props["measure"].get("description") or ""
+    for term in ("gap", "solid_span", "face_offset", "hole_to_face", "manual"):
+        assert term in measure_desc
+    assert "正例" in measure_desc and "反例" in measure_desc
+    assert "PCB" in measure_desc or "焊盘" in measure_desc
+
+    expected_measures = {
+        "extent", "single_solid_extent", "count", "pitch", "exists", "touch",
+        "face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span",
+        "manual", "not_applicable",
+    }
+    assert set(dim_props["measure"]["enum"]) == expected_measures
+    for orig_field in (
+        "id", "desc", "value", "tol", "unit", "measure", "rank", "of", "of_face",
+        "to", "to_face", "axis", "mode", "direction", "select", "count",
+        "source", "ref", "page", "bbox", "segment_ids", "derived_from", "critical", "reason", "manual_category",
+    ):
+        assert orig_field in dim_props
+
+
+
 
 
 

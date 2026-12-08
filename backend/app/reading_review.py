@@ -7,6 +7,7 @@ import json
 import math
 import re
 from typing import Any
+import unicodedata
 
 from app.deepseek_client import DeepSeekAPIError, DeepSeekClient, RuntimeModelConfig
 from app.drawing_input import PreparedDrawing, encode_vision_image
@@ -277,6 +278,80 @@ def _is_template_part_number_match(a: str, b: str) -> str | None:
     return _matches_pn_template(na, nb) or _matches_pn_template(nb, na)
 
 
+_PN_TOKEN_EXTRACT_RE = re.compile(r"[A-Z0-9](?:[A-Z0-9\-/._]*[A-Z0-9])?")
+
+
+def _is_allowed_pn_affix_char(ch: str) -> bool:
+    if ch.isspace():
+        return True
+    cp = ord(ch)
+    if (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0xF900 <= cp <= 0xFAFF):
+        return True
+    return unicodedata.category(ch).startswith("P")
+
+
+def _normalize_pn_affix_match(modeling_pn: str, reviewer_pn: str) -> dict[str, str] | None:
+    """Extract ASCII part-number fragment ([A-Z0-9-/._]) from reviewer_pn after NFKC & case normalization.
+    Matches ONLY when:
+      1. Exactly one ASCII part-number fragment exists and equals normalized modeling_pn verbatim; AND
+      2. Every extra character outside that fragment is strictly CJK text, whitespace, or punctuation
+         (zero differing letters, digits, or symbols).
+    """
+    mod_norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(modeling_pn or ""))).upper()
+    if not mod_norm or not re.fullmatch(r"[A-Z0-9\-/._]+", mod_norm):
+        return None
+    rev_nfkc = unicodedata.normalize("NFKC", str(reviewer_pn or "")).strip()
+    if not rev_nfkc:
+        return None
+    rev_upper = rev_nfkc.upper()
+    matches = list(_PN_TOKEN_EXTRACT_RE.finditer(rev_upper))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    if m.group(0) != mod_norm:
+        return None
+    before = rev_nfkc[: m.start()]
+    after = rev_nfkc[m.end() :]
+    if not all(_is_allowed_pn_affix_char(ch) for ch in (before + after)):
+        return None
+    prefix_clean = before.strip()
+    suffix_clean = after.strip()
+    if prefix_clean and suffix_clean:
+        detail = f"已归一：去除前缀『{prefix_clean}』与后缀『{suffix_clean}』"
+    elif prefix_clean:
+        detail = f"已归一：去除前缀『{prefix_clean}』"
+    elif suffix_clean:
+        detail = f"已归一：去除后缀『{suffix_clean}』"
+    else:
+        detail = "已归一：全半角统一"
+    return {
+        "extracted_value": m.group(0),
+        "removed_prefix": prefix_clean,
+        "removed_suffix": suffix_clean,
+        "detail": detail,
+    }
+
+
+def _format_not_reviewable_reason(
+    derived_from: dict[str, Any],
+    reading_spec: dict[str, Any],
+) -> tuple[str, str | None]:
+    formula = str(derived_from.get("formula") or "").strip()
+    inputs = derived_from.get("inputs") if isinstance(derived_from.get("inputs"), dict) else {}
+    inputs_txt = "，".join(f"{k}={v}" for k, v in inputs.items())
+    reason = (
+        f"未经二次盲读（公式推算值：{formula}，{inputs_txt}）"
+        if inputs_txt
+        else f"未经二次盲读（公式推算值：{formula}）"
+    )
+    auto_selected: str | None = None
+    vs = reading_spec.get("variant_selection")
+    if isinstance(vs, dict) and str(vs.get("mode") or "").strip() == "auto":
+        auto_selected = str(vs.get("selected") or (reading_spec.get("part_number") or {}).get("value") or "").strip() or "auto"
+        reason += f"；推算输入来自系列图自动选型（{auto_selected}）"
+    return reason, auto_selected
+
+
 def _as_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
@@ -361,6 +436,7 @@ def compare_reading_and_review(
         r_note = str(reviewer_error or r_pn.get("note") or "").strip()
         norm_hint = _norm_pn(user_hint)
         norm_expected = _norm_pn(pn_expected)
+        pn_normalization: dict[str, str] | None = None
         if norm_hint and norm_expected and norm_hint == norm_expected:
             pn_status = "user_specified"
             pn_note = f"用户指定型号；评审读数 {r_val or '无'}"
@@ -376,7 +452,14 @@ def compare_reading_and_review(
                     tpl_note = f"具体型号匹配图面通配模板 {matched_tpl}"
                     r_note = f"{r_note}；{tpl_note}" if r_note else tpl_note
                 else:
-                    pn_status = "disputed"
+                    affix_norm = _normalize_pn_affix_match(pn_expected, r_val)
+                    if affix_norm is not None:
+                        pn_status = "consistent_normalized"
+                        pn_normalization = affix_norm
+                        norm_note = affix_norm["detail"]
+                        r_note = f"{norm_note}（{r_note}）" if r_note else norm_note
+                    else:
+                        pn_status = "disputed"
             if reviewer_error:
                 pn_note = r_note or "评审响应解析失败"
             elif not has_r_pn:
@@ -392,6 +475,8 @@ def compare_reading_and_review(
             "crop_image_key": ckeys.get("__part_number__"),
             "note": pn_note,
         }
+        if pn_normalization is not None:
+            pn_diff["normalization"] = pn_normalization
         if pn_status == "disputed":
             conflicts.append(
                 {
@@ -438,14 +523,37 @@ def compare_reading_and_review(
                 if r_present is True:
                     status = "consistent"
 
+        derived_from = item.get("derived_from")
+        has_valid_derived = (
+            isinstance(derived_from, dict)
+            and bool(str(derived_from.get("formula") or "").strip())
+            and isinstance(derived_from.get("inputs"), dict)
+            and bool(derived_from.get("inputs"))
+        )
+        raw_rev_val = rev.get("present") if measure in ("exists", "touch") else rev.get("value")
+        rev_display = r_present if measure in ("exists", "touch") else r_val
+        nr_reason: str | None = None
+        nr_auto_selected: str | None = None
+        if (
+            status == "disputed"
+            and has_valid_derived
+            and not reviewer_error
+            and review_json is not None
+            and rev_display is None
+            and raw_rev_val is None
+        ):
+            status = "not_reviewable"
+            nr_reason, nr_auto_selected = _format_not_reviewable_reason(derived_from, reading_spec)
+
         if reviewer_error:
             item_note = note or "评审响应解析失败"
+        elif status == "not_reviewable" and nr_reason:
+            item_note = f"{nr_reason}；评审备注：{note}" if note else nr_reason
         elif rev_missing:
             item_note = note or "评审未返回该检查项"
         else:
             item_note = note
 
-        rev_display = r_present if measure in ("exists", "touch") else r_val
         diff_row = {
             "id": did,
             "desc": item.get("desc") or did,
@@ -460,6 +568,12 @@ def compare_reading_and_review(
             "crop_image_key": ckeys.get(did),
             "note": item_note,
         }
+        if has_valid_derived:
+            diff_row["derived_from"] = derived_from
+        if nr_reason is not None:
+            diff_row["not_reviewable_reason"] = nr_reason
+        if nr_auto_selected is not None:
+            diff_row["auto_variant_selected"] = nr_auto_selected
         item_diffs.append(diff_row)
         if status == "disputed":
             conflicts.append(
@@ -481,6 +595,13 @@ def compare_reading_and_review(
     else:
         overall = "consistent"
 
+    summary = {
+        "consistent": sum(1 for r in item_diffs if r["status"] == "consistent"),
+        "consistent_normalized": (1 if (pn_diff and pn_diff.get("status") == "consistent_normalized") else 0),
+        "not_reviewable": sum(1 for r in item_diffs if r["status"] == "not_reviewable"),
+        "disputed": sum(1 for r in item_diffs if r["status"] == "disputed"),
+    }
+
     return {
         "schema": "review-diff-v1",
         "status": overall,
@@ -489,6 +610,7 @@ def compare_reading_and_review(
         "part_number_diff": pn_diff,
         "item_diffs": item_diffs,
         "conflicts": conflicts,
+        "summary": summary,
     }
 
 

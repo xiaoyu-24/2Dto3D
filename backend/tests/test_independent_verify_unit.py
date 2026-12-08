@@ -1297,5 +1297,54 @@ def test_hole_to_face_and_solid_span_pass_fail_invalid_and_unmatched():
     assert nh_res["validation"]["independent_verification"]["items"][0]["status"] == "verified_fail"
 
 
+def test_inferred_parts_not_required_and_new_measures_default_shadow():
+    from cad_runner.scripts.independent_verify import (
+        _REQUIRED_SOURCES,
+        resolve_new_measures_mode,
+        verify_against_reading_spec,
+    )
+
+    assert "inferred" not in _REQUIRED_SOURCES
+    assert resolve_new_measures_mode(None) == "shadow"
+
+    class _DummySolid:
+        pass
+
+    class _DummyShape:
+        def Solids(self):
+            return [_DummySolid()]
+
+        def BoundingBox(self):
+            class _BB:
+                xmin = ymin = zmin = 0.0
+                xmax = 40.0
+                ymax = 10.0
+                zmax = 10.0
+                xlen = 40.0
+                ylen = 10.0
+                zlen = 10.0
+
+            return _BB()
+
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "parts": [
+            {"part_id": "metal_shell", "label": "金属外壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing"},
+            {"part_id": "conductors", "label": "内部铜芯", "role": "conductor", "expected_solids": 3, "source": "inferred", "basis": "library:16"},
+            {"part_id": "cable_seal", "label": "线缆密封塞", "role": "seal", "expected_solids": 1, "source": "inferred"},
+        ],
+        "dimensions": [
+            {"id": "D_DRAW", "desc": "外壳长度", "value": 40.0, "tol": [-0.5, 0.5], "measure": "extent", "rank": "max", "of": "metal_shell", "source": "drawing", "page": 1},
+            {"id": "D_INF", "desc": "推断导体数", "value": 3, "tol": [0.0, 0.0], "measure": "count", "of": "conductors", "source": "inferred", "page": 1},
+        ],
+        "technical_notes": [],
+    }
+    iv = verify_against_reading_spec({"metal_shell": (_DummyShape(), "金属外壳")}, spec, mode="gate")
+    assert iv["part_manifest_diff"]["missing_drawing_parts"] == []
+    assert iv["blocking_failures"] == 0
+
+
+
 
 

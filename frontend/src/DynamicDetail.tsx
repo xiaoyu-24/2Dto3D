@@ -60,6 +60,31 @@ type AttachmentMeta = {
   created_at: string | null;
 };
 
+type ReviewDiffPartNumber = {
+  modeling_value?: string | null;
+  reviewer_value?: string | null;
+  status?: string;
+  note?: string;
+  normalization?: {
+    extracted_value?: string;
+    removed_prefix?: string;
+    removed_suffix?: string;
+    detail?: string;
+  };
+};
+
+type ReviewDiffItem = {
+  id: string;
+  desc?: string;
+  modeling_value?: unknown;
+  reviewer_value?: unknown;
+  status?: string;
+  note?: string;
+  derived_from?: { formula?: string; inputs?: Record<string, unknown> };
+  not_reviewable_reason?: string;
+  auto_variant_selected?: string;
+};
+
 type DynamicDetailData = {
   task_id: number;
   filename: string;
@@ -111,7 +136,20 @@ type DynamicDetailData = {
     };
     confirmation_history?: { round?: number; question?: string; answer?: string }[];
   } | null;
-  review_diff?: { status: string; reviewer_model?: string; reviewer_family?: string; conflicts?: ReviewConflict[] } | null;
+  review_diff?: {
+    status: string;
+    reviewer_model?: string;
+    reviewer_family?: string;
+    part_number_diff?: ReviewDiffPartNumber | null;
+    item_diffs?: ReviewDiffItem[];
+    conflicts?: ReviewConflict[];
+    summary?: {
+      consistent?: number;
+      consistent_normalized?: number;
+      not_reviewable?: number;
+      disputed?: number;
+    };
+  } | null;
   library_mode?: 'l1' | 'l2' | 'l3' | null;
   library_refs?: LibraryRefsSnapshot | null;
   library_entry?: LibraryEntry | null;
@@ -622,6 +660,21 @@ export function DynamicDetail({
     .filter(Boolean)
     .join('；') || '系列图自动选型';
   const hasUnconfirmedConflicts = data.steps.some((s) => s.kind === 'review_conflicts_unconfirmed');
+  const pnDiff = data.review_diff?.part_number_diff ?? null;
+  const pnNormalizedDetail =
+    pnDiff?.status === 'consistent_normalized'
+      ? (pnDiff.normalization?.detail || pnDiff.note || '已归一')
+      : null;
+  const notReviewableItems = (data.review_diff?.item_diffs ?? []).filter(
+    (it) => it.status === 'not_reviewable',
+  );
+  const l2RenamedItems =
+    data.library_mode === 'l2' ? (data.library_refs?.diff?.renamed ?? []) : [];
+  const l3InjectedParts =
+    data.library_mode === 'l3' ? (data.library_refs?.injected_parts ?? []) : [];
+  const hasReviewOrLibraryNotices = Boolean(
+    pnNormalizedDetail || notReviewableItems.length > 0 || l2RenamedItems.length > 0 || l3InjectedParts.length > 0,
+  );
 
   return (
     <div className="dynamic-detail">
@@ -802,7 +855,17 @@ export function DynamicDetail({
                 <span className="detail-read-pill">读图 v{data.reading_version}</span>
                 {data.review_diff ? (
                   data.review_diff.status === 'consistent' ? (
-                    <span className="reviewer-badge">双读一致</span>
+                    notReviewableItems.length > 0 ? (
+                      <span
+                        className="detail-read-pill is-info"
+                        data-testid="review-not-reviewable-pill"
+                        title="存在公式推算值未经二次盲读（不计入一致项）"
+                      >
+                        双读通过（含 {notReviewableItems.length} 项未盲读）
+                      </span>
+                    ) : (
+                      <span className="reviewer-badge">双读一致</span>
+                    )
                   ) : (
                     <span className="detail-read-pill is-warn">
                       双读存疑 {data.review_diff.conflicts?.length || 1} 项
@@ -811,6 +874,15 @@ export function DynamicDetail({
                   )
                 ) : (
                   <span className="detail-family-pill">未执行双读</span>
+                )}
+                {pnNormalizedDetail && (
+                  <span
+                    className="detail-read-pill is-normalized"
+                    data-testid="review-pn-normalized-pill"
+                    title={pnNormalizedDetail}
+                  >
+                    {pnNormalizedDetail}
+                  </span>
                 )}
               </span>
             )}
@@ -994,6 +1066,83 @@ export function DynamicDetail({
           )}
         </div>
       </div>
+
+      {/* 2.2 盲读说明与正式库参考摘要 */}
+      {hasReviewOrLibraryNotices && (
+        <section className="review-meta-card" aria-label="盲读与正式库参考说明" data-testid="review-meta-card">
+          {pnNormalizedDetail && pnDiff && (
+            <div className="review-meta-row" data-testid="review-pn-normalized-note">
+              <span className="review-meta-tag is-normalized">料号归一</span>
+              <span>
+                建模 <code className="mono">{pnDiff.modeling_value}</code> vs 评审{' '}
+                <code className="mono">{pnDiff.reviewer_value}</code>：{pnNormalizedDetail}
+              </span>
+            </div>
+          )}
+          {notReviewableItems.length > 0 && (
+            <div className="review-meta-block" data-testid="review-not-reviewable-list">
+              <div className="review-meta-row">
+                <span className="review-meta-tag is-info">公式推算</span>
+                <span>
+                  以下 {notReviewableItems.length} 项为公式推算值，未经二次盲读（不计入一致项）：
+                </span>
+              </div>
+              <ul className="review-meta-sublist">
+                {notReviewableItems.map((it) => {
+                  const inputsTxt = it.derived_from?.inputs
+                    ? Object.entries(it.derived_from.inputs)
+                        .map(([k, v]) => `${k}=${String(v)}`)
+                        .join('，')
+                    : '';
+                  const fallbackReason = it.derived_from?.formula
+                    ? `未经二次盲读（公式推算值：${it.derived_from.formula}${inputsTxt ? `，${inputsTxt}` : ''}）`
+                    : '未经二次盲读（公式推算值）';
+                  const reasonText = it.not_reviewable_reason || it.note || fallbackReason;
+                  return (
+                    <li key={it.id} data-testid={`review-not-reviewable-item-${it.id}`}>
+                      <code className="mono">{it.id}</code> {it.desc || ''}：{reasonText}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+          {l2RenamedItems.length > 0 && (
+            <div className="review-meta-block" data-testid="l2-renamed-list">
+              <div className="review-meta-row">
+                <span className="review-meta-tag is-l2">L2 改名</span>
+                <span>以下尺寸项仅 ID 命名变化（数值与公差一致，不计为新增或移除）：</span>
+              </div>
+              <ul className="review-meta-sublist">
+                {l2RenamedItems.map((rn) => (
+                  <li key={`${rn.old_id}-${rn.new_id}`} data-testid={`l2-renamed-item-${rn.old_id}`}>
+                    {rn.label || `改名：${rn.old_id} → ${rn.new_id}`}
+                    {rn.desc ? `（${rn.desc}）` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {l3InjectedParts.length > 0 && (
+            <div className="review-meta-block" data-testid="l3-reference-list">
+              <div className="review-meta-row">
+                <span className="review-meta-tag is-l3">L3 同系列参考</span>
+                <span>
+                  已参考同系列已审核内部件（均标 <code className="mono">source=inferred</code>，不含图纸标注尺寸）：
+                </span>
+              </div>
+              <ul className="review-meta-sublist">
+                {l3InjectedParts.map((p) => (
+                  <li key={p.part_id} data-testid={`l3-injected-part-${p.part_id}`}>
+                    <code className="mono">{p.part_id}</code> {p.label || ''}
+                    {p.basis ? `（${p.basis}）` : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 2.5 补充资料卡片 */}
       <section className="supplements-card" aria-label="补充资料" data-testid="supplements-card">

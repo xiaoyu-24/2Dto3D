@@ -198,6 +198,34 @@ def _normalize_part_basis(raw: Any, source: str, ctx: str) -> str | None:
     return val
 
 
+def _normalize_derived_from(raw: Any, ctx: str) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{ctx}.derived_from 必须为对象 {{formula, inputs}}")
+    formula = str(raw.get("formula") or "").strip()
+    raw_inputs = raw.get("inputs")
+    if not formula or not isinstance(raw_inputs, dict) or not raw_inputs:
+        raise ValueError(f"{ctx}.derived_from 必须包含非空 formula 字符串与非空 inputs 字典")
+    clean_inputs: dict[str, Any] = {}
+    for k, v in raw_inputs.items():
+        key = str(k or "").strip()
+        if not key:
+            raise ValueError(f"{ctx}.derived_from.inputs 键名不能为空")
+        if isinstance(v, bool):
+            raise ValueError(f"{ctx}.derived_from.inputs[{key!r}] 不能为布尔值")
+        if isinstance(v, (int, float)):
+            fval = float(v)
+            if not math.isfinite(fval):
+                raise ValueError(f"{ctx}.derived_from.inputs[{key!r}] 必须为有限数值")
+            clean_inputs[key] = int(v) if isinstance(v, int) else fval
+        elif isinstance(v, str) and v.strip():
+            clean_inputs[key] = v.strip()
+        else:
+            raise ValueError(f"{ctx}.derived_from.inputs[{key!r}] 必须为数值或非空字符串")
+    return {"formula": formula[:160], "inputs": clean_inputs}
+
+
 def _page_info(drawing: PreparedDrawing | None, page: int) -> dict[str, Any]:
     if drawing is None or not drawing.pages:
         return {}
@@ -815,6 +843,9 @@ def normalize_and_validate_reading_spec(
         d_ref = _normalize_user_ref(rd.get("ref"), src)
         if d_ref is not None:
             entry["ref"] = d_ref
+        d_derived = _normalize_derived_from(rd.get("derived_from"), f"dimensions[{did}]")
+        if d_derived is not None:
+            entry["derived_from"] = d_derived
         dimensions.append(entry)
 
     # technical_notes

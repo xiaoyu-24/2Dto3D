@@ -319,3 +319,315 @@ def test_library_eval_export_filters_holdout_and_keeps_only_consistent_and_confi
     assert exported["items"][0]["origin_source"] == "drawing"
     assert exported["items"][1]["source"] == "drawing"
     assert exported["items"][1]["origin_source"] == "user_confirmed"
+
+
+def test_l3_extracts_extra_parts_from_part_manifest_and_sanitized_notes_without_dimensions():
+    from app.library import HOLDOUT_DRAWING_SHAS, extract_l3_inferred_reference, format_l3_context
+
+    # Real-shape fixture modeled after #16 M08A03-02-010:
+    # reading_spec.parts are ALL source="drawing"; PART_MANIFEST has 4 extra internal parts.
+    entry_spec = normalize_and_validate_reading_spec(
+        _base_spec(
+            part_number="M08A03-02-010",
+            parts=[
+                {"part_id": "metal_shell", "label": "金属外壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+                {"part_id": "sockets", "label": "插孔端子", "role": "pin", "expected_solids": 3, "source": "drawing", "page": 1},
+                {"part_id": "insulator", "label": "绝缘体", "role": "insulator", "expected_solids": 1, "source": "drawing", "page": 1},
+                {"part_id": "o_ring", "label": "密封圈", "role": "seal", "expected_solids": 1, "source": "drawing", "page": 1},
+            ],
+            dimensions=[
+                {"id": "total_len", "desc": "总长 42.0", "value": 42.0, "tol": 0.5, "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1},
+                {"id": "shell_od", "desc": "外径 12.5", "value": 12.5, "tol": 0.2, "measure": "extent", "rank": "min", "of": "metal_shell", "source": "drawing", "page": 1},
+            ],
+        ),
+        None,
+    )
+    entry_validation = {
+        "part_manifest": {
+            "metal_shell": {"label": "金属外壳", "role": "metal_shell", "expected_solids": 1},
+            "sockets": {"label": "插孔端子", "role": "pin", "expected_solids": 3},
+            "insulator": {"label": "绝缘体", "role": "insulator", "expected_solids": 1},
+            "o_ring": {"label": "密封圈", "role": "seal", "expected_solids": 1},
+            "cable_jacket": {"label": "电缆护套样段 Ø5.6", "role": "cable_jacket", "expected_solids": 1},
+            "conductors": {"label": "内部铜线样段", "role": "conductor", "expected_solids": 3},
+            "core_sleeves": {"label": "芯线绝缘层", "role": "cable_core", "expected_solids": 3},
+            "screws": {"label": "压线螺钉", "role": "fastener", "expected_solids": 3},
+        },
+        "notes": [
+            "图纸未示，按常识补全：插孔深度、端子位置、压线螺钉、密封槽、内部0.20 mm²铜芯及Ø5.6电缆样段为装配示意。",
+            "一般线性公差 42.0 ±0.35 mm，非内部件说明。",
+        ],
+    }
+
+    current_spec = normalize_and_validate_reading_spec(
+        _base_spec(
+            part_number="M08A03-01-010",
+            parts=[
+                {"part_id": "metal_shell", "label": "金属外壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+                {"part_id": "pins", "label": "公针", "role": "pin", "expected_solids": 3, "source": "drawing", "page": 1},
+                {"part_id": "insulator", "label": "绝缘座", "role": "insulator", "expected_solids": 1, "source": "drawing", "page": 1},
+            ],
+            dimensions=[],
+        ),
+        None,
+    )
+
+    l3 = extract_l3_inferred_reference(
+        [
+            {
+                "id": 16,
+                "part_number": "M08A03-02-010",
+                "status": "active",
+                "drawing_sha256": "1" * 64,
+                "reading_spec": entry_spec,
+                "validation": entry_validation,
+                "job_code": "import cadquery as cq\ndef build():\n    return cq.Workplane('XY').box(42.0, 12.5, 12.5)\n",
+            }
+        ],
+        current_spec=current_spec,
+    )
+
+    injected_by_id = {p["part_id"]: p for p in l3["injected_parts"]}
+    assert set(injected_by_id.keys()) == {"cable_jacket", "conductors", "core_sleeves", "screws"}
+    for pid, p in injected_by_id.items():
+        assert p["source"] == "inferred"
+        assert p["basis"] == "library:16"
+        assert p["entry_id"] == 16
+        assert p["role"] in ("cable_jacket", "conductor", "cable_core", "fastener")
+        assert p["expected_solids"] >= 1
+
+    # Sanitized structural note extracted; non-inferred note excluded
+    assert l3.get("inferred_notes")
+    note_text = l3["inferred_notes"][0]["text"]
+    assert "图纸未示，按常识补全" in note_text
+    assert "压线螺钉" in note_text
+
+    ctx = format_l3_context(l3, phase="modeling")
+    assert "conductors" in ctx and "cable_jacket" in ctx and "core_sleeves" in ctx and "screws" in ctx
+    assert "library:16" in ctx
+    assert "图纸未示，按常识补全" in ctx
+    # Must NEVER contain drawing parts, drawing dimension values, note dimension values, or code snippets
+    for forbidden in ("metal_shell", "sockets", "o_ring", "42.0", "12.5", "0.20", "5.6", "def build", "Workplane"):
+        assert forbidden not in ctx, f"leaked {forbidden!r} into L3 context:\n{ctx}"
+
+
+def test_l3_fallback_ast_extraction_from_job_code_and_excludes_revoked_and_holdout():
+    from app.library import HOLDOUT_DRAWING_SHAS, extract_l3_inferred_reference, format_l3_context
+
+    entry_spec = normalize_and_validate_reading_spec(
+        _base_spec(
+            part_number="E200916077B",
+            parts=[
+                {"part_id": "housing", "label": "胶壳", "role": "outer_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+            ],
+            dimensions=[],
+        ),
+        None,
+    )
+    job_code = (
+        "import cadquery as cq\n"
+        "PART_MANIFEST = {\n"
+        "    'housing': {'label': '胶壳', 'role': 'outer_shell', 'expected_solids': 1},\n"
+        "    'conductors': {'label': '内部铜芯', 'role': 'conductor', 'expected_solids': 3},\n"
+        "}\n"
+        "NOTES = [\n"
+        "    '图纸未示，按常识补全：铜芯直径0.255 mm与压接结构为示意。',\n"
+        "    '其他备注 999 mm',\n"
+        "]\n"
+        "def build():\n"
+        "    return None\n"
+    )
+
+    holdout_sha = next(iter(HOLDOUT_DRAWING_SHAS))
+    l3 = extract_l3_inferred_reference(
+        [
+            # Revoked entry MUST be ignored
+            {
+                "id": 91,
+                "part_number": "E200916077A",
+                "status": "revoked",
+                "drawing_sha256": "2" * 64,
+                "reading_spec": entry_spec,
+                "job_code": job_code,
+            },
+            # Holdout entry MUST be ignored
+            {
+                "id": 92,
+                "part_number": "E200916071B",
+                "status": "active",
+                "drawing_sha256": holdout_sha,
+                "reading_spec": entry_spec,
+                "job_code": job_code,
+            },
+            # Valid active entry without validation blob falls back to AST parsing of job_code
+            {
+                "id": 15,
+                "part_number": "E200916077B",
+                "status": "active",
+                "drawing_sha256": "3" * 64,
+                "reading_spec": entry_spec,
+                "job_code": job_code,
+            },
+        ],
+        current_spec=None,
+    )
+    assert [e["id"] for e in l3["entries"]] == [15]
+    assert [p["part_id"] for p in l3["injected_parts"]] == ["conductors"]
+    assert l3["injected_parts"][0]["basis"] == "library:15"
+    ctx = format_l3_context(l3, phase="modeling")
+    assert "conductors" in ctx
+    assert "0.255" not in ctx
+    assert "999" not in ctx
+    assert "def build" not in ctx
+
+
+def test_l3_manifest_extra_part_conflict_with_current_drawing_wins():
+    from app.library import extract_l3_inferred_reference
+
+    entry_spec = normalize_and_validate_reading_spec(
+        _base_spec(
+            part_number="M08A03-02-010",
+            parts=[{"part_id": "metal_shell", "label": "金属外壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1}],
+            dimensions=[],
+        ),
+        None,
+    )
+    entry_val = {
+        "part_manifest": {
+            "metal_shell": {"label": "金属外壳", "role": "metal_shell", "expected_solids": 1},
+            "conductors": {"label": "内部铜芯", "role": "conductor", "expected_solids": 3},
+            "screws": {"label": "压线螺钉", "role": "fastener", "expected_solids": 3},
+        }
+    }
+    current_spec = normalize_and_validate_reading_spec(
+        _base_spec(
+            part_number="M08A04-01-010",
+            parts=[
+                {"part_id": "metal_shell", "label": "金属外壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+                {"part_id": "conductors", "label": "图纸明示4芯铜导体", "role": "conductor", "expected_solids": 4, "source": "drawing", "page": 1},
+            ],
+            dimensions=[],
+        ),
+        None,
+    )
+    l3 = extract_l3_inferred_reference(
+        [{"id": 16, "part_number": "M08A03-02-010", "status": "active", "reading_spec": entry_spec, "validation": entry_val}],
+        current_spec=current_spec,
+    )
+    assert [p["part_id"] for p in l3["injected_parts"]] == ["screws"]
+    assert len(l3["conflicts"]) == 1
+    assert l3["conflicts"][0]["part_id"] == "conductors"
+    assert l3["conflicts"][0]["resolution"] == "drawing_wins"
+
+
+def test_inferred_internal_parts_excluded_from_blind_review():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+    from app.reading_review import select_key_review_items
+
+    # 1. Reading prompt & tool schema support inferred internal parts + basis
+    assert "source=\"inferred\"" in READING_SYSTEM_PROMPT or "source='inferred'" in READING_SYSTEM_PROMPT
+    assert "建模必需" in READING_SYSTEM_PROMPT
+    part_props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["parts"]["items"]["properties"]
+    assert "basis" in part_props
+
+    # 2. Inferred parts and inferred dimensions NEVER enter blind review
+    spec = normalize_and_validate_reading_spec(
+        _base_spec(
+            parts=[
+                {"part_id": "metal_shell", "label": "金属外壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+                {"part_id": "conductors", "label": "内部铜芯", "role": "conductor", "expected_solids": 3, "source": "inferred", "basis": "library:16", "page": 1},
+                {"part_id": "cable_seal", "label": "线缆密封塞", "role": "seal", "expected_solids": 1, "source": "inferred", "page": 1},
+            ],
+            dimensions=[
+                {"id": "D_DRAW", "desc": "外壳长度", "value": 40.0, "tol": 0.5, "measure": "extent", "rank": "max", "of": "metal_shell", "source": "drawing", "page": 1},
+                {"id": "D_INF", "desc": "推断导体数", "value": 3, "tol": 0, "measure": "count", "of": "conductors", "source": "inferred", "page": 1},
+            ],
+        ),
+        None,
+    )
+    selected = select_key_review_items(spec)
+    sel_ids = [it["id"] for it in selected["items"]]
+    assert "D_DRAW" in sel_ids
+    assert "D_INF" not in sel_ids
+
+
+def test_l2_diff_detects_rename_on_flg8050_fixture_and_preserves_real_changes():
+    from app.library import compute_reading_spec_diff, format_l2_reading_naming_hint
+
+    # Real FLG-8050 old (#233) vs new (#258) specs
+    old_spec = normalize_and_validate_reading_spec(
+        {
+            "part_number": {"value": "FLG-8050", "source": "drawing", "page": 1},
+            "title": "法兰安装板",
+            "unit": "mm",
+            "parts": [{"part_id": "flange_plate", "label": "法兰安装板", "role": "plate", "expected_solids": 1, "source": "drawing", "page": 1}],
+            "dimensions": [
+                {"id": "length_x", "desc": "板外形 X 向总长", "value": 80.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1, "bbox": [0.115, 0.112, 0.52, 0.157]},
+                {"id": "width_y", "desc": "板外形 Y 向总宽", "value": 50.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "mid", "of": "*", "source": "drawing", "page": 1, "bbox": [0.024, 0.206, 0.075, 0.577]},
+                {"id": "thickness_z", "desc": "板厚 T", "value": 10.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "min", "of": "*", "source": "drawing", "page": 1, "bbox": [0.922, 0.351, 1.0, 0.43]},
+                {"id": "center_bore", "desc": "板几何中心的通孔，沿 Z 贯穿板厚", "value": 24.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 1, "source": "drawing", "page": 1, "bbox": [0.38, 0.28, 0.618, 0.309]},
+                {"id": "mount_bores", "desc": "四个安装通孔，沿 Z 贯穿板厚", "value": 6.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 4, "source": "drawing", "page": 1, "bbox": [0.122, 0.676, 0.701, 0.711]},
+                {"id": "mount_pitch_x", "desc": "同一行两安装孔中心的 X 向跨距", "value": 64.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "x", "source": "drawing", "page": 1, "bbox": [0.154, 0.612, 0.48, 0.659]},
+                {"id": "mount_pitch_y", "desc": "同一列两安装孔中心的 Y 向跨距", "value": 34.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "y", "source": "drawing", "page": 1, "bbox": [0.545, 0.263, 0.67, 0.519]},
+                {"id": "solid_qty", "desc": "单一零件，一个实体", "value": 1, "tol": [0.0, 0.0], "measure": "count", "of": "flange_plate", "source": "drawing", "page": 1, "bbox": [0.615, 0.906, 0.832, 0.942]},
+            ],
+            "technical_notes": [],
+        },
+        None,
+    )
+    new_spec = normalize_and_validate_reading_spec(
+        {
+            "part_number": {"value": "FLG-8050", "source": "drawing", "page": 1},
+            "title": "法兰安装板",
+            "unit": "mm",
+            "parts": [{"part_id": "flange_plate", "label": "法兰安装板", "role": "plate", "expected_solids": 1, "source": "drawing", "page": 1}],
+            "dimensions": [
+                {"id": "length_x", "desc": "板长 X", "value": 90.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1, "bbox": [0.116, 0.113, 0.519, 0.156]},
+                {"id": "width_y", "desc": "板宽 Y", "value": 50.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "mid", "of": "*", "source": "drawing", "page": 1, "bbox": [0.024, 0.206, 0.074, 0.576]},
+                {"id": "thickness_z", "desc": "板厚 Z", "value": 10.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "min", "of": "*", "source": "drawing", "page": 1, "bbox": [0.923, 0.351, 1.0, 0.429]},
+                {"id": "center_bore", "desc": "板中心沿 Z 贯穿的圆孔", "value": 24.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 1, "source": "drawing", "page": 1, "bbox": [0.38, 0.284, 0.616, 0.31]},
+                {"id": "mounting_bores", "desc": "四个对称布置的安装通孔，沿 Z 贯穿", "value": 6.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 4, "source": "drawing", "page": 1, "bbox": [0.123, 0.676, 0.699, 0.709]},
+                {"id": "mount_pitch_x", "desc": "安装孔阵列的左右列中心距", "value": 64.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "x", "source": "drawing", "page": 1, "bbox": [0.155, 0.613, 0.479, 0.658]},
+                {"id": "mount_pitch_y", "desc": "安装孔阵列的上下行中心距", "value": 34.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "y", "source": "drawing", "page": 1, "bbox": [0.544, 0.264, 0.671, 0.519]},
+            ],
+            "technical_notes": [],
+        },
+        None,
+    )
+
+    diff = compute_reading_spec_diff(old_spec, new_spec)
+    # Only length_x (changed) and solid_qty (removed) remain as real diff items!
+    assert {(it["item_id"], it["kind"]) for it in diff["items"]} == {("length_x", "changed"), ("solid_qty", "removed")}
+    assert "length_x" in diff["changed_item_ids"]
+    assert "mount_bores" not in diff["changed_item_ids"]
+    assert "mounting_bores" not in diff["changed_item_ids"]
+    # Rename captured cleanly
+    assert len(diff["renamed"]) == 1
+    assert diff["renamed"][0]["old_id"] == "mount_bores"
+    assert diff["renamed"][0]["new_id"] == "mounting_bores"
+    assert diff["renamed"][0]["label"] == "改名：mount_bores → mounting_bores"
+    assert "改名：mount_bores → mounting_bores" in diff["summary_lines"]
+
+    # Negative: if value differs (6.0 vs 6.5), MUST NOT be treated as a rename
+    new_diff_val = normalize_and_validate_reading_spec(
+        {
+            **new_spec,
+            "dimensions": [
+                {**d, "value": 6.5} if d["id"] == "mounting_bores" else d
+                for d in new_spec["dimensions"]
+            ],
+        },
+        None,
+    )
+    diff_neg = compute_reading_spec_diff(old_spec, new_diff_val)
+    assert diff_neg["renamed"] == []
+    assert ("mount_bores", "removed") in {(it["item_id"], it["kind"]) for it in diff_neg["items"]}
+    assert ("mounting_bores", "added") in {(it["item_id"], it["kind"]) for it in diff_neg["items"]}
+
+    # L2 reading naming hint includes old dimension IDs ONLY (no old numeric values!)
+    hint_txt = format_l2_reading_naming_hint({"id": 5, "part_number": "FLG-8050", "reading_spec": old_spec})
+    assert "mount_bores" in hint_txt and "length_x" in hint_txt and "solid_qty" in hint_txt
+    for num in ("80.0", "64.0", "34.0", "24.0"):
+        assert num not in hint_txt
+
+

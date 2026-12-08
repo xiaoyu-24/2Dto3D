@@ -3,7 +3,9 @@ correction logging, and automatic regression-set export."""
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import difflib
 import json
 import os
 import re
@@ -242,14 +244,102 @@ def count_review_warnings(
     }
 
 
+def _norm_target_key(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, list):
+        return ",".join(sorted(str(x).strip() for x in val if str(x or "").strip()))
+    return str(val).strip()
+
+
+def _values_equal(a: Any, b: Any, eps: float = 1e-6) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None or isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    try:
+        return abs(float(a) - float(b)) <= eps
+    except (TypeError, ValueError):
+        return a == b
+
+
+def _tols_equal(t1: Any, t2: Any, eps: float = 1e-6) -> bool:
+    def _pair(t: Any) -> tuple[float, float]:
+        if isinstance(t, (list, tuple)) and len(t) == 2:
+            try:
+                return (float(t[0]), float(t[1]))
+            except (TypeError, ValueError):
+                return (0.0, 0.0)
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
+            v = abs(float(t))
+            return (-v, v)
+        return (0.0, 0.0)
+
+    a, b = _pair(t1), _pair(t2)
+    return abs(a[0] - b[0]) <= eps and abs(a[1] - b[1]) <= eps
+
+
+def _bbox_iou(b1: Any, b2: Any) -> float | None:
+    if not (isinstance(b1, (list, tuple)) and len(b1) == 4 and isinstance(b2, (list, tuple)) and len(b2) == 4):
+        return None
+    try:
+        x1a, y1a, x2a, y2a = (float(v) for v in b1)
+        x1b, y1b, x2b, y2b = (float(v) for v in b2)
+    except (TypeError, ValueError):
+        return None
+    wa, ha = x2a - x1a, y2a - y1a
+    wb, hb = x2b - x1b, y2b - y1b
+    if wa <= 0 or ha <= 0 or wb <= 0 or hb <= 0:
+        return None
+    ix1, iy1 = max(x1a, x1b), max(y1a, y1b)
+    ix2, iy2 = min(x2a, x2b), min(y2a, y2b)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    union = wa * ha + wb * hb - inter
+    if union <= 0:
+        return None
+    return inter / union
+
+
+def _desc_similarity(d1: Any, d2: Any) -> float:
+    s1 = re.sub(r"[\s,，。、；;：:（）()\-_]+", "", str(d1 or "").lower())
+    s2 = re.sub(r"[\s,，。、；;：:（）()\-_]+", "", str(d2 or "").lower())
+    if not s1 or not s2:
+        return 0.0
+    return difflib.SequenceMatcher(None, s1, s2).ratio()
+
+
+def _is_semantic_dim_rename(od: dict[str, Any], nd: dict[str, Any]) -> tuple[bool, float | None, float, float]:
+    """Return `(matched, iou, desc_sim, score)` if `od` and `nd` represent the same dimension renamed."""
+    if str(od.get("measure") or "") != str(nd.get("measure") or ""):
+        return False, None, 0.0, 0.0
+    if _norm_target_key(od.get("of")) != _norm_target_key(nd.get("of")):
+        return False, None, 0.0, 0.0
+    if _norm_target_key(od.get("to")) != _norm_target_key(nd.get("to")):
+        return False, None, 0.0, 0.0
+    if not _values_equal(od.get("value"), nd.get("value")):
+        return False, None, 0.0, 0.0
+    if not _tols_equal(od.get("tol"), nd.get("tol")):
+        return False, None, 0.0, 0.0
+    for qk in ("rank", "axis", "direction", "mode", "of_face", "to_face"):
+        if str(od.get(qk) or "").lower() != str(nd.get(qk) or "").lower():
+            return False, None, 0.0, 0.0
+    iou = _bbox_iou(od.get("bbox"), nd.get("bbox"))
+    sim = _desc_similarity(od.get("desc"), nd.get("desc"))
+    if (iou is not None and iou > 0.7) or sim >= 0.75:
+        score = max(iou or 0.0, sim)
+        return True, iou, sim, score
+    return False, iou, sim, 0.0
+
+
 def compute_reading_spec_diff(
     old_spec: dict[str, Any] | None,
     new_spec: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Compare two ReadingSpec objects and return structured diff items + changed item IDs."""
+    """Compare two ReadingSpec objects and return structured diff items, renamed items, + changed item IDs."""
     old_s = old_spec if isinstance(old_spec, dict) else {}
     new_s = new_spec if isinstance(new_spec, dict) else {}
     items: list[dict[str, Any]] = []
+    renamed: list[dict[str, Any]] = []
     changed_ids: list[str] = []
     summary_lines: list[str] = []
 
@@ -331,40 +421,18 @@ def compute_reading_spec_diff(
 
     old_dims = {d["id"]: d for d in (old_s.get("dimensions") or []) if isinstance(d, dict) and d.get("id")}
     new_dims = {d["id"]: d for d in (new_s.get("dimensions") or []) if isinstance(d, dict) and d.get("id")}
+
+    # First handle common IDs; collect unmatched old/new IDs for semantic rename matching
+    unmatched_old: list[str] = []
+    unmatched_new: list[str] = []
     dim_order = list(dict.fromkeys([*(old_dims.keys()), *(new_dims.keys())]))
     for did in dim_order:
         od = old_dims.get(did)
         nd = new_dims.get(did)
         if od is None and nd is not None:
-            items.append(
-                {
-                    "field_path": f"dimensions[{did}]",
-                    "kind": "added",
-                    "item_id": did,
-                    "desc": str(nd.get("desc") or did),
-                    "before": None,
-                    "after": {"value": nd.get("value"), "tol": nd.get("tol"), "measure": nd.get("measure"), "of": nd.get("of"), "source": nd.get("source")},
-                    "page": nd.get("page"),
-                    "bbox": nd.get("bbox"),
-                }
-            )
-            changed_ids.append(did)
-            summary_lines.append(f"新增尺寸 `{did}` {nd.get('desc')} = {nd.get('value')} {nd.get('unit') or ''}".strip())
+            unmatched_new.append(did)
         elif nd is None and od is not None:
-            items.append(
-                {
-                    "field_path": f"dimensions[{did}]",
-                    "kind": "removed",
-                    "item_id": did,
-                    "desc": str(od.get("desc") or did),
-                    "before": {"value": od.get("value"), "tol": od.get("tol"), "measure": od.get("measure"), "of": od.get("of"), "source": od.get("source")},
-                    "after": None,
-                    "page": od.get("page"),
-                    "bbox": od.get("bbox"),
-                }
-            )
-            changed_ids.append(did)
-            summary_lines.append(f"移除尺寸 `{did}` {od.get('desc')}（原 {od.get('value')}）")
+            unmatched_old.append(did)
         elif od is not None and nd is not None:
             key_fields = ("value", "tol", "measure", "rank", "of", "to", "source")
             if any(od.get(k) != nd.get(k) for k in key_fields):
@@ -385,20 +453,193 @@ def compute_reading_spec_diff(
                     f"尺寸 `{did}` {nd.get('desc') or ''}：{od.get('value')} → {nd.get('value')}（公差 {od.get('tol')} → {nd.get('tol')}）"
                 )
 
+    # Semantic 1-to-1 rename matching between unmatched_old and unmatched_new
+    pair_candidates: list[tuple[float, str, str, float | None, float]] = []
+    for oid in unmatched_old:
+        od = old_dims[oid]
+        for nid in unmatched_new:
+            nd = new_dims[nid]
+            ok_rn, iou, sim, score = _is_semantic_dim_rename(od, nd)
+            if ok_rn:
+                pair_candidates.append((score, oid, nid, iou, sim))
+    pair_candidates.sort(key=lambda x: (-x[0], x[1], x[2]))
+
+    matched_old_ids: set[str] = set()
+    matched_new_ids: set[str] = set()
+    for _score, oid, nid, iou, sim in pair_candidates:
+        if oid in matched_old_ids or nid in matched_new_ids:
+            continue
+        matched_old_ids.add(oid)
+        matched_new_ids.add(nid)
+        nd = new_dims[nid]
+        od = old_dims[oid]
+        label = f"改名：{oid} → {nid}"
+        renamed.append(
+            {
+                "field_path": f"dimensions[{oid}->{nid}]",
+                "kind": "renamed",
+                "old_id": oid,
+                "new_id": nid,
+                "desc": str(nd.get("desc") or od.get("desc") or nid),
+                "value": nd.get("value"),
+                "measure": nd.get("measure"),
+                "bbox_iou": round(iou, 4) if iou is not None else None,
+                "desc_similarity": round(sim, 4),
+                "label": label,
+            }
+        )
+        summary_lines.append(label)
+
+    for did in unmatched_old:
+        if did in matched_old_ids:
+            continue
+        od = old_dims[did]
+        items.append(
+            {
+                "field_path": f"dimensions[{did}]",
+                "kind": "removed",
+                "item_id": did,
+                "desc": str(od.get("desc") or did),
+                "before": {"value": od.get("value"), "tol": od.get("tol"), "measure": od.get("measure"), "of": od.get("of"), "source": od.get("source")},
+                "after": None,
+                "page": od.get("page"),
+                "bbox": od.get("bbox"),
+            }
+        )
+        changed_ids.append(did)
+        summary_lines.append(f"移除尺寸 `{did}` {od.get('desc')}（原 {od.get('value')}）")
+
+    for did in unmatched_new:
+        if did in matched_new_ids:
+            continue
+        nd = new_dims[did]
+        items.append(
+            {
+                "field_path": f"dimensions[{did}]",
+                "kind": "added",
+                "item_id": did,
+                "desc": str(nd.get("desc") or did),
+                "before": None,
+                "after": {"value": nd.get("value"), "tol": nd.get("tol"), "measure": nd.get("measure"), "of": nd.get("of"), "source": nd.get("source")},
+                "page": nd.get("page"),
+                "bbox": nd.get("bbox"),
+            }
+        )
+        changed_ids.append(did)
+        summary_lines.append(f"新增尺寸 `{did}` {nd.get('desc')} = {nd.get('value')} {nd.get('unit') or ''}".strip())
+
     return {
         "items": items,
+        "renamed": renamed,
         "changed_item_ids": changed_ids,
         "summary_lines": summary_lines,
     }
+
+
+_L3_DIM_NUM_RE = re.compile(
+    r"(?:±|\+/-|\+\s*\d+(?:\.\d+)?\s*/\s*-\s*\d+(?:\.\d+)?)\s*\d*(?:\.\d+)?\s*(?:mm²|mm2|mm|cm|m|°|deg)?|"
+    r"(?<![A-Za-z0-9_])[ØΦφ∅]\s*\d+(?:\.\d+)?\s*(?:mm²|mm2|mm|cm|m)?(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*(?:mm²|mm2|mm|cm|m|°|deg)(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])\d+\.\d+(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_#第])[1-9]\d*(?![A-Za-z0-9_芯针根位孔排个件页版层])",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_l3_text(text: Any, forbidden_nums: set[str] | None = None) -> str:
+    """Strip numeric dimension values from L3 structural descriptions so no drawing/trial dimensions leak."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _L3_DIM_NUM_RE.sub("", raw)
+    for tok in sorted(forbidden_nums or (), key=len, reverse=True):
+        if not tok:
+            continue
+        cleaned = re.sub(rf"(?<![A-Za-z0-9._-]){re.escape(tok)}(?![A-Za-z0-9._-])", "", cleaned)
+    cleaned = re.sub(r"[ØΦφ∅±]", "", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    cleaned = re.sub(r"([：:、，,;；])\s*([、，,;；])+", r"\1", cleaned)
+    return cleaned.strip(" ，,、;；")
+
+
+def _extract_manifest_and_notes_from_job_code(job_code: str | None) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Statically parse top-level PART_MANIFEST and NOTES literals from immutable job_code (never executes code)."""
+    if not job_code or not isinstance(job_code, str):
+        return {}, []
+    try:
+        tree = ast.parse(job_code)
+    except SyntaxError:
+        return {}, []
+    manifest: dict[str, dict[str, Any]] = {}
+    notes: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if target.id == "PART_MANIFEST":
+                try:
+                    val = ast.literal_eval(node.value)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(val, dict):
+                    for k, v in val.items():
+                        if isinstance(k, str) and isinstance(v, dict):
+                            manifest[k] = dict(v)
+            elif target.id == "NOTES":
+                try:
+                    val = ast.literal_eval(node.value)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(val, list):
+                    notes = [str(x) for x in val if isinstance(x, str) and x.strip()]
+    return manifest, notes
+
+
+def _collect_spec_dimension_tokens(spec: dict[str, Any] | None) -> set[str]:
+    tokens: set[str] = set()
+    if not isinstance(spec, dict):
+        return tokens
+    for d in spec.get("dimensions") or []:
+        if not isinstance(d, dict):
+            continue
+        val = d.get("value")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            f = float(val)
+            tokens.add(f"{f:g}")
+            tokens.add(str(f))
+            if abs(f - round(f)) <= 1e-6:
+                i = int(round(f))
+                tokens.update({str(i), f"{i}.0"})
+    return {t for t in tokens if len(t) >= 2 or "." in t}
+
+
+def _extract_inferred_notes(notes: list[Any], forbidden_nums: set[str]) -> list[str]:
+    out: list[str] = []
+    for raw in notes or []:
+        if not isinstance(raw, str):
+            continue
+        txt = raw.strip()
+        if not txt:
+            continue
+        if "图纸未示" in txt and "按常识补全" in txt:
+            sanitized = _sanitize_l3_text(txt, forbidden_nums)
+            if sanitized and sanitized not in out:
+                out.append(sanitized)
+    return out
 
 
 def extract_l3_inferred_reference(
     entries: list[dict[str, Any]],
     current_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Extract ONLY `source='inferred'` parts from up to 3 active same-series entries.
-    Never injects drawing-annotated values. Conflicts with current drawing spec are dropped
-    (drawing wins) and recorded in `conflicts`.
+    """Extract ONLY inferred/internal parts from up to 3 active non-holdout same-series entries:
+      1. `reading_spec.parts` with `source='inferred'`
+      2. Extra parts in approved `PART_MANIFEST` (from immutable `validation` or `job_code` AST)
+         that are NOT declared in `reading_spec.parts`, plus sanitized `「图纸未示，按常识补全：…」` notes.
+    Never injects drawing-annotated values or modeling code snippets.
+    Conflicts with current drawing spec are dropped (drawing wins) and recorded in `conflicts`.
     """
     current_parts: dict[str, dict[str, Any]] = {}
     if isinstance(current_spec, dict):
@@ -410,22 +651,94 @@ def extract_l3_inferred_reference(
     seen_part_ids: set[str] = set()
     conflicts: list[dict[str, Any]] = []
     ref_entries: list[dict[str, Any]] = []
+    inferred_notes: list[dict[str, Any]] = []
 
-    for entry in (entries or [])[:3]:
+    eligible_entries: list[dict[str, Any]] = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_status = entry.get("status")
+        if raw_status is not None and str(raw_status).strip().lower() != "active":
+            continue
+        if is_holdout_drawing_sha(entry.get("drawing_sha") or entry.get("drawing_sha256")):
+            continue
+        eligible_entries.append(entry)
+        if len(eligible_entries) >= 3:
+            break
+
+    for entry in eligible_entries:
         entry_id = int(entry["id"])
         entry_pn = str(entry.get("part_number") or "")
         spec = entry.get("reading_spec") or {}
         if not isinstance(spec, dict):
-            continue
+            spec = {}
         ref_entries.append({"id": entry_id, "part_number": entry_pn, "drawing_version": entry.get("drawing_version")})
-        for part in spec.get("parts") or []:
-            if not isinstance(part, dict):
-                continue
+
+        forbidden_nums = _collect_spec_dimension_tokens(spec)
+        spec_parts = [p for p in (spec.get("parts") or []) if isinstance(p, dict) and p.get("part_id")]
+        spec_part_ids = {str(p["part_id"]).strip() for p in spec_parts}
+
+        # Gather candidate inferred parts:
+        # (a) reading_spec.parts with source='inferred'
+        candidates: list[dict[str, Any]] = []
+        cand_ids: set[str] = set()
+        for part in spec_parts:
             if str(part.get("source") or "").strip() != "inferred":
                 continue
             pid = str(part.get("part_id") or "").strip()
-            if not pid:
+            if not pid or pid in cand_ids:
                 continue
+            cand_ids.add(pid)
+            candidates.append(
+                {
+                    "part_id": pid,
+                    "label": _sanitize_l3_text(part.get("label") or pid, forbidden_nums) or pid,
+                    "role": str(part.get("role") or "other"),
+                    "expected_solids": int(part.get("expected_solids") or 1),
+                    "origin": "reading_spec_inferred",
+                }
+            )
+
+        # (b) PART_MANIFEST extra internal parts not present in reading_spec.parts
+        validation = entry.get("validation") if isinstance(entry.get("validation"), dict) else {}
+        pm = entry.get("part_manifest") if isinstance(entry.get("part_manifest"), dict) else None
+        if pm is None and isinstance(validation.get("part_manifest"), dict):
+            pm = validation["part_manifest"]
+        raw_notes = list(validation.get("notes") or []) if isinstance(validation.get("notes"), list) else []
+
+        if (not pm or not raw_notes) and entry.get("job_code"):
+            ast_pm, ast_notes = _extract_manifest_and_notes_from_job_code(entry.get("job_code"))
+            if not pm and ast_pm:
+                pm = ast_pm
+            if not raw_notes and ast_notes:
+                raw_notes = ast_notes
+
+        if isinstance(pm, dict):
+            for raw_pid in sorted(pm.keys()):
+                pid = str(raw_pid or "").strip()
+                if not pid or pid in spec_part_ids or pid in cand_ids:
+                    continue
+                meta = pm.get(raw_pid)
+                if not isinstance(meta, dict):
+                    continue
+                try:
+                    solids_n = max(1, int(meta.get("expected_solids") or 1))
+                except (TypeError, ValueError):
+                    solids_n = 1
+                cand_ids.add(pid)
+                candidates.append(
+                    {
+                        "part_id": pid,
+                        "label": _sanitize_l3_text(meta.get("label") or pid, forbidden_nums) or pid,
+                        "role": str(meta.get("role") or "other"),
+                        "expected_solids": solids_n,
+                        "origin": "part_manifest_extra",
+                    }
+                )
+
+        entry_contributed = False
+        for part in candidates:
+            pid = part["part_id"]
             cur = current_parts.get(pid)
             if cur is not None:
                 cur_src = str(cur.get("source") or "drawing")
@@ -451,28 +764,65 @@ def extract_l3_inferred_reference(
                             ),
                         }
                     )
-                continue
+                    continue
+                # If reading phase already adopted this exact library reference, preserve it in injected_parts
+                if str(cur.get("basis") or "").strip() != f"library:{entry_id}":
+                    continue
             if pid in seen_part_ids:
                 continue
             seen_part_ids.add(pid)
+            entry_contributed = True
             injected_parts.append(
                 {
                     "part_id": pid,
-                    "label": str(part.get("label") or pid),
-                    "role": str(part.get("role") or "other"),
-                    "expected_solids": int(part.get("expected_solids") or 1),
+                    "label": part["label"],
+                    "role": part["role"],
+                    "expected_solids": part["expected_solids"],
                     "source": "inferred",
                     "basis": f"library:{entry_id}",
                     "entry_id": entry_id,
                     "entry_part_number": entry_pn,
+                    "origin": part["origin"],
                 }
             )
+
+        if entry_contributed:
+            for note_txt in _extract_inferred_notes(raw_notes, forbidden_nums):
+                inferred_notes.append(
+                    {
+                        "entry_id": entry_id,
+                        "entry_part_number": entry_pn,
+                        "text": note_txt,
+                    }
+                )
 
     return {
         "entries": ref_entries,
         "injected_parts": injected_parts,
+        "inferred_notes": inferred_notes,
         "conflicts": conflicts,
     }
+
+
+def format_l2_reading_naming_hint(entry: dict[str, Any]) -> str:
+    """Build a modeling-side-only naming hint listing old dimensions[].id names (ZERO numeric values)."""
+    spec = entry.get("reading_spec") if isinstance(entry, dict) else None
+    if not isinstance(spec, dict):
+        return ""
+    dim_ids = [
+        str(d.get("id") or "").strip()
+        for d in (spec.get("dimensions") or [])
+        if isinstance(d, dict) and str(d.get("id") or "").strip()
+    ]
+    if not dim_ids:
+        return ""
+    id_list = "、".join(f"`{did}`" for did in dict.fromkeys(dim_ids))
+    return "\n".join(
+        [
+            f"【正式库 L2 尺寸命名提示（仅复用 ID 命名，严禁照搬旧数值）· 参考条目 #{entry.get('id')}（料号 {entry.get('part_number') or ''}）】",
+            f"若本次新版图纸中存在与旧版相同物理意义的尺寸，请优先沿用以下 `dimensions[].id` 命名以减少差异清单改名噪声（所有数值与公差必须严格以本次图纸为准）：{id_list}。",
+        ]
+    )
 
 
 def format_l2_modeling_context(
@@ -510,14 +860,21 @@ def format_l3_context(l3_ref: dict[str, Any], *, phase: str = "modeling") -> str
     )
     lines = [
         header,
-        "以下部件来自同系列已审核条目的 `source=inferred` 内部结构参考（不含任何图纸标注数值）；若与本次图纸存在冲突，必须以本次图纸为准：",
+        "以下部件来自同系列已审核条目的内部推断结构参考（不含任何图纸标注数值或参考代码）；若与本次图纸存在冲突，必须以本次图纸为准：",
     ]
     for p in injected:
         lines.append(
             f"- `{p['part_id']}` ({p['label']}) | role=`{p['role']}` | expected_solids={p['expected_solids']} | source=`inferred` | basis=`{p['basis']}`"
         )
+    notes = l3_ref.get("inferred_notes") or []
+    if notes:
+        lines.append("同系列内部结构补全说明（已去除具体尺寸数值，仅作结构组成参考）：")
+        for n in notes:
+            lines.append(f"- [参考正式库 #{n['entry_id']}] {n['text']}")
     if phase == "reading":
         lines.append("如采纳上述同系列内部推断部件，请在 `parts` 中标注 `source='inferred'` 与对应 `basis`（如 `library:N`）；严禁将任何参考内容标为 `drawing`。")
+    else:
+        lines.append("如采纳上述同系列内部推断部件，请在 `PART_MANIFEST` 中补齐对应内部件，并在 `NOTES` 中注明「图纸未示，按常识补全（参考正式库 #N）：…」；所有尺寸必须严格按本次图纸或物理几何推导。")
     return "\n".join(lines)
 
 
@@ -564,6 +921,7 @@ def render_library_report_section(
     if mode == "l3":
         entry_txt = "、".join(f"#{e['id']}（{e.get('part_number')}）" for e in entries) or "无"
         injected = library_refs.get("injected_parts") or []
+        inferred_notes = library_refs.get("inferred_notes") or []
         conflicts = library_refs.get("conflicts") or []
         sec = [
             "",
@@ -575,6 +933,10 @@ def render_library_report_section(
             sec.append("- 参考的推断部件（均标记 `source=inferred`）：")
             for p in injected:
                 sec.append(f"  - `{p['part_id']}` {p.get('label') or ''}（`basis={p.get('basis')}`，模型推断 · 参考正式库 #{p.get('entry_id')}）")
+        if inferred_notes:
+            sec.append("- 参考的内部结构说明（仅结构描述，不含尺寸值）：")
+            for n in inferred_notes:
+                sec.append(f"  - 参考正式库 #{n.get('entry_id')}：{n.get('text')}")
         if conflicts:
             sec.append(f"- 以下 {len(conflicts)} 项正式库参考与本次图纸冲突，已按图纸为准忽略参考：")
             for c in conflicts:
@@ -897,6 +1259,45 @@ def match_l2_entry(conn, part_number: str | None, drawing_sha: bytes) -> dict[st
     return entry
 
 
+def match_l2_entry_for_reading(
+    conn,
+    *,
+    user_hint: str | None,
+    filename: str | None,
+    drawing_sha: bytes,
+) -> dict[str, Any] | None:
+    """Pre-reading L2 lookup (used ONLY for modeling-side dimension ID naming hints)."""
+    if user_hint:
+        direct = match_l2_entry(conn, user_hint, drawing_sha)
+        if direct is not None:
+            return direct
+    stem = os.path.splitext(os.path.basename(str(filename or "")))[0].strip()
+    if len(stem) < 4:
+        return None
+    stem_upper = stem.upper()
+    candidates = _rows(
+        conn,
+        """SELECT e.*, u.login AS approved_by_login
+           FROM library_entry e
+           LEFT JOIN app_user u ON u.id = e.approved_by
+           WHERE e.drawing_sha <> :dsha AND e.status = 'active'
+           ORDER BY LENGTH(e.part_number) DESC, e.id DESC
+           LIMIT 200""",
+        dsha=bytes(drawing_sha),
+    )
+    for cand in candidates:
+        pn = normalize_part_number(cand.get("part_number")).upper()
+        if len(pn) < 4:
+            continue
+        if stem_upper == pn or (
+            stem_upper.startswith(pn) and len(stem_upper) > len(pn) and stem_upper[len(pn)] in ("-", "_", ".", " ", "(")
+        ):
+            entry = dict(cand)
+            entry["reading_spec"] = _read_json_blob(conn, entry["reading_sha"])
+            return entry
+    return None
+
+
 def match_l3_entries(
     conn,
     series_key: str | None,
@@ -923,7 +1324,14 @@ def match_l3_entries(
     out: list[dict[str, Any]] = []
     for r in found:
         item = dict(r)
+        if is_holdout_drawing_sha(item.get("drawing_sha")):
+            continue
         item["reading_spec"] = _read_json_blob(conn, item["reading_sha"])
+        item["validation"] = _read_json_blob(conn, item.get("validation_sha"))
+        has_pm = isinstance(item["validation"], dict) and bool(item["validation"].get("part_manifest"))
+        has_notes = isinstance(item["validation"], dict) and bool(item["validation"].get("notes"))
+        if not (has_pm and has_notes):
+            item["job_code"] = _read_text_blob(conn, item.get("job_code_sha"))
         out.append(item)
     return out
 

@@ -127,6 +127,10 @@ flowchart LR
      - **L2（同料号新版本）**：同料号不同图纸 SHA 命中时，照常执行读图与跨家族盲读，平台生成规格差异清单并注入旧脚本，独立验收照常执行，详情页分组表中以 `L2 变化` 高亮差异项。
      - **L3（同系列参考）**：系列键命中（图纸通配模板优先，其次 `library_series_rule` 正则）时取最近 3 条 `active` 条目，**只注入 `source=inferred` 部件**，严禁注入任何图纸标注值；与本次图纸冲突时以图纸为准并写入报告；采纳项标记 `source=inferred` 与 `basis="library:<id>"`。
    - **不可变追溯与纠正日志**：每次复用固化在 `dynamic_run.library_refs_json`，后续撤回不影响历史交付复现；`reading_correction_log` 仅记录人工确认、修改资料重跑、入库备注与撤回原因，绝不记录未经人工确认的纯 LLM 输出。
+10. **盲读比对受控归一与公式推算状态契约（不改动零泄漏盲读）**：
+    - 零泄漏盲读（`build_blind_review_payload`、`sanitize_review_desc`、`find_leaked_tokens`）不可改动；
+    - **`consistent_normalized`（料号前缀/前后缀受控归一）**：从评审读数中抽取由大写字母、数字及 `- / . _` 组成的连续料号片段，仅当抽取结果与归一化（大小写与全半角 NFKC）后的建模料号完全相等、且评审读数多出的部分**仅含** CJK 文字、空格或标点（无任何额外字母/数字差异）时判为 `consistent_normalized`，不触发挂起确认，并在报告和界面中写明「已归一：去除前缀『…』」；任何字母或数字差异仍判为 `disputed`；原有通配模板匹配与 `user_specified` 逻辑不变；
+    - **`not_reviewable`（公式推算值不可盲读）**：读图 `dimensions` 可选字段 `derived_from`（`{formula, inputs}`）用于标注由图面公式与选型参数推算而非图纸直接出现的数值。仅当同时满足 ① 存在合法 `derived_from`、② 评审在缺项补全重试后读数仍为 `null`、③ 评审未给出与建模不同的具体数值时，该项记为 `not_reviewable` 而非 `disputed`（若评审给出不同具体数值仍判 `disputed`）。`not_reviewable` **严禁计为 `consistent`**，报告与界面须明确标注「未经二次盲读（公式推算值：…）」，若推算输入来自自动选型（`variant_selection.mode="auto"`）一并标明。
 
 ---
 

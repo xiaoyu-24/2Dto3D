@@ -199,6 +199,10 @@ def convert(client: httpx.Client, cases: list[dict], args: argparse.Namespace, o
             form["disable_reviewer"] = "true"
         if case.get("hint"):
             form["user_hint"] = case["hint"]
+        bypass_all = bool(getattr(args, "bypass_library", False))
+        bypass_non_holdout = bool(getattr(args, "bypass_non_holdout_library", False))
+        if bypass_all or (bypass_non_holdout and str(case.get("drawing_sha256") or "").lower() not in HOLDOUT_DRAWING_SHAS):
+            form["bypass_library"] = "true"
         sent = client.post(
             f"/api/batches/{batch}/files",
             data=form,
@@ -262,6 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=Path, default=ROOT / "output" / "eval" / "library-cases", help="library-export 导出目录")
     parser.add_argument("--include-drafts", action="store_true", help="未核对的草稿也计入指标")
     parser.add_argument("--strict-cross-family", action="store_true", help="检测同源或未知家族时报错退出（并在上传前阻断）")
+    parser.add_argument("--bypass-library", action="store_true", help="上传评测任务时绕过正式库 L1/L2/L3")
+    parser.add_argument("--bypass-non-holdout-library", action="store_true", help="仅对非保留集用例绕过正式库，保留集照常允许 L3 匹配")
     parser.add_argument("--compare", type=Path, help="上一次运行的 results.json")
     return parser
 

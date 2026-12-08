@@ -168,6 +168,7 @@ def upload(
     profile_id: Annotated[int | None, Form(gt=0)] = None,
     reviewer_profile_id: Annotated[int | None, Form(gt=0)] = None,
     disable_reviewer: Annotated[bool, Form()] = False,
+    bypass_library: Annotated[bool, Form()] = False,
 ):
     filename = (file.filename or "drawing.pdf").replace("\\", "/").rsplit("/", 1)[-1]
     if not filename or len(filename) > 255:
@@ -209,6 +210,7 @@ def upload(
         profile_id=profile_id,
         reviewer_profile_id=reviewer_profile_id,
         disable_reviewer=disable_reviewer,
+        bypass_library=bypass_library,
     )
 
 
