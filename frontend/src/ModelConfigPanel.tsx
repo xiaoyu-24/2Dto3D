@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from './api';
+import { ConcurrencySettings } from './ConcurrencySettings';
 
 export type DefaultReviewerInfo = {
   profile_id: number;
@@ -822,6 +823,8 @@ export function ModelConfigPanel({
           </form>
         </section>
       </div>
+
+      {!readOnly && <ConcurrencySettings />}
 
       {pendingDelete && config.can_edit && (
         <div

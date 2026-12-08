@@ -10,11 +10,15 @@ services:
     mem_limit: 900m
     memswap_limit: 1400m
   api:
+    environment:
+      TASK_CONCURRENCY_LIMIT: "3"
     mem_limit: 512m
     memswap_limit: 1024m
   worker:
-    mem_limit: 1024m
-    memswap_limit: 2048m
+    environment:
+      TASK_CONCURRENCY_LIMIT: "3"
+    mem_limit: 2048m
+    memswap_limit: 3072m
   cad-runner:
     environment:
       OMP_NUM_THREADS: "2"

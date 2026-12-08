@@ -12,9 +12,23 @@ def event(conn, stage, kind, detail):
         {"id": stage["id"], "fence": stage["fence"], "kind": kind, "detail": json.dumps(detail)})
 
 
+NON_CAD_STAGES = "'pdf_extract','vision_read','m2_read','m2_prepare','dynamic_convert'"
+
+
 def claim(owner: str, *, cad=False, stage_id=None):
-    stages = "'m2_cad'" if cad else "'pdf_extract','vision_read','m2_read','m2_prepare','dynamic_convert'"
+    stages = "'m2_cad'" if cad else NON_CAD_STAGES
     with engine.begin() as conn:
+        if not cad:
+            setting = one(conn, "SELECT max_concurrent_tasks FROM platform_setting WHERE id=1 FOR UPDATE")
+            limit = int(setting["max_concurrent_tasks"]) if setting else 1
+            active = one(
+                conn,
+                f"""SELECT COUNT(*) AS cnt FROM task_stage
+                    WHERE stage_name IN ({NON_CAD_STAGES})
+                      AND state='running' AND lease_until > UTC_TIMESTAMP(6)""",
+            )
+            if int(active["cnt"]) >= limit:
+                return None
         target = "AND id=:stage_id" if stage_id is not None else ""
         found = one(conn, f"""SELECT * FROM task_stage WHERE stage_name IN ({stages}) {target} AND
             ((state='ready' AND ready_at<=UTC_TIMESTAMP(6)) OR

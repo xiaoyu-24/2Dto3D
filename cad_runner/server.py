@@ -1,6 +1,8 @@
 import base64
 import binascii
 import json
+import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +13,32 @@ from sandbox import run_cad_job
 from scripts.internal_audit import audit_step
 
 MAX_AUDIT_BODY_BYTES = 64 * 1024 * 1024
+CAD_BUSY_ERROR = "CAD 执行器繁忙，排队超时，请稍后重试"
+
+
+def _parse_cad_max_jobs(default: int = 2) -> int:
+    raw = os.environ.get("CAD_MAX_JOBS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(1, int(str(raw).strip()))
+    except ValueError:
+        return default
+
+
+def _parse_cad_queue_wait_seconds(default: float = 180.0) -> float:
+    raw = os.environ.get("CAD_QUEUE_WAIT_SECONDS")
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return default
+
+
+CAD_MAX_JOBS = _parse_cad_max_jobs()
+CAD_QUEUE_WAIT_SECONDS = _parse_cad_queue_wait_seconds()
+JOB_SLOTS = threading.BoundedSemaphore(CAD_MAX_JOBS)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -62,14 +90,20 @@ class Handler(BaseHTTPRequestHandler):
             if verify_mode not in ("shadow", "gate"):
                 self._respond({"ok": False, "error": "independent_verify_mode 仅支持 shadow 或 gate"}, 400)
                 return
-            result = run_cad_job(
-                code,
-                timeout_seconds=timeout,
-                require_part_manifest=require_part_manifest,
-                expected_part_manifest=expected_part_manifest,
-                reading_spec=reading_spec,
-                independent_verify_mode=verify_mode,
-            )
+            if not JOB_SLOTS.acquire(timeout=CAD_QUEUE_WAIT_SECONDS):
+                self._respond({"ok": False, "error": CAD_BUSY_ERROR}, 200)
+                return
+            try:
+                result = run_cad_job(
+                    code,
+                    timeout_seconds=timeout,
+                    require_part_manifest=require_part_manifest,
+                    expected_part_manifest=expected_part_manifest,
+                    reading_spec=reading_spec,
+                    independent_verify_mode=verify_mode,
+                )
+            finally:
+                JOB_SLOTS.release()
             self._respond(result, 200)
             return
 
@@ -89,18 +123,24 @@ class Handler(BaseHTTPRequestHandler):
             part_labels = payload.get("part_labels")
             part_manifest = payload.get("part_manifest")
             expected_solids = payload.get("expected_solids")
-            with TemporaryDirectory(prefix=".audit-") as tmp:
-                step_path = Path(tmp) / "model.step"
-                step_path.write_bytes(step_bytes)
-                result = audit_step(
-                    step_path,
-                    part_labels=part_labels if isinstance(part_labels, dict) else None,
-                    expected_solids=int(expected_solids) if expected_solids is not None else None,
-                    part_manifest=part_manifest if isinstance(part_manifest, dict) else None,
-                    materials=payload.get("materials") if isinstance(payload.get("materials"), dict) else None,
-                    harness=payload.get("harness") if isinstance(payload.get("harness"), dict) else None,
-                    verify_labels=bool(part_labels and payload.get("verify_labels", True)),
-                )
+            if not JOB_SLOTS.acquire(timeout=CAD_QUEUE_WAIT_SECONDS):
+                self._respond({"ok": False, "error": CAD_BUSY_ERROR}, 200)
+                return
+            try:
+                with TemporaryDirectory(prefix=".audit-") as tmp:
+                    step_path = Path(tmp) / "model.step"
+                    step_path.write_bytes(step_bytes)
+                    result = audit_step(
+                        step_path,
+                        part_labels=part_labels if isinstance(part_labels, dict) else None,
+                        expected_solids=int(expected_solids) if expected_solids is not None else None,
+                        part_manifest=part_manifest if isinstance(part_manifest, dict) else None,
+                        materials=payload.get("materials") if isinstance(payload.get("materials"), dict) else None,
+                        harness=payload.get("harness") if isinstance(payload.get("harness"), dict) else None,
+                        verify_labels=bool(part_labels and payload.get("verify_labels", True)),
+                    )
+            finally:
+                JOB_SLOTS.release()
             self._respond(result, 200)
             return
 

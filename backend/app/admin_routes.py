@@ -14,7 +14,8 @@ from app.auth import (
     password_hash,
     require_system_admin,
 )
-from app.db import engine, one, rows
+from app.db import engine, one, rows, task_concurrency_limit
+from app.queue import NON_CAD_STAGES
 
 router = APIRouter(prefix="/api")
 User = Annotated[dict, Depends(current_user)]
@@ -43,6 +44,34 @@ class UpdateUserInput(BaseModel):
     is_active: bool | None = None
     role: Literal["admin", "operator", "reader"] | None = None
     view_scope: Literal["all", "own"] | None = None
+
+
+class ConcurrencySettingsInput(BaseModel):
+    max_concurrent_tasks: int = Field(ge=1, le=16)
+
+
+def _read_concurrency_state(conn) -> dict:
+    limit = task_concurrency_limit()
+    setting = one(conn, "SELECT max_concurrent_tasks, updated_at FROM platform_setting WHERE id=1")
+    running = one(
+        conn,
+        f"""SELECT COUNT(*) AS cnt FROM task_stage
+            WHERE stage_name IN ({NON_CAD_STAGES})
+              AND state='running' AND lease_until > UTC_TIMESTAMP(6)""",
+    )
+    queued = one(
+        conn,
+        f"""SELECT COUNT(*) AS cnt FROM task_stage
+            WHERE stage_name IN ({NON_CAD_STAGES})
+              AND state='ready' AND ready_at <= UTC_TIMESTAMP(6)""",
+    )
+    return {
+        "max_concurrent_tasks": int(setting["max_concurrent_tasks"]) if setting else 1,
+        "limit": limit,
+        "running": int(running["cnt"]) if running else 0,
+        "queued": int(queued["cnt"]) if queued else 0,
+        "updated_at": _iso_utc(setting["updated_at"]) if setting else None,
+    }
 
 
 def _effective_scope(role: str, view_scope: str) -> str:
@@ -214,6 +243,33 @@ def reset_user_password(target_id: int, user: User):
         "must_change_password": True,
         "initial_password": DEFAULT_INITIAL_PASSWORD,
     }
+
+
+@router.get("/admin/settings/concurrency")
+def get_concurrency_settings(user: User):
+    require_system_admin(user)
+    with engine.connect() as conn:
+        return _read_concurrency_state(conn)
+
+
+@router.put("/admin/settings/concurrency")
+def update_concurrency_settings(data: ConcurrencySettingsInput, user: User):
+    require_system_admin(user)
+    limit = task_concurrency_limit()
+    if data.max_concurrent_tasks > limit:
+        raise HTTPException(422, f"超过服务器允许的上限 {limit}")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """INSERT INTO platform_setting (id, max_concurrent_tasks, updated_by)
+                   VALUES (1, :val, :uid)
+                   ON DUPLICATE KEY UPDATE
+                     max_concurrent_tasks=VALUES(max_concurrent_tasks),
+                     updated_by=VALUES(updated_by)"""
+            ),
+            {"val": data.max_concurrent_tasks, "uid": user["id"]},
+        )
+        return _read_concurrency_state(conn)
 
 
 def _multi_project_gone():

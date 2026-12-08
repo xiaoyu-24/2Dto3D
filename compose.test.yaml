@@ -7,6 +7,7 @@ services:
       DB_USER: root
       DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
       M12_PDF: /fixtures/m12.pdf
+      TASK_CONCURRENCY_LIMIT: ${TASK_CONCURRENCY_LIMIT:-}
     volumes:
       - ./backend:/app:ro
       - ./m1:/workspace/m1:ro

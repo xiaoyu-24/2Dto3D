@@ -47,7 +47,7 @@ flowchart LR
 | 文件 | 核心职责 |
 |---|---|
 | `backend/app/main.py` | FastAPI 入口、健康检查 `/api/health`、登录/会话 `/api/login` `/api/me`、全局批次/任务路由（`/api/batches*`、`/api/tasks*`）；旧 `/api/projects/{id}/batches` 返回 `410 Gone` |
-| `backend/app/auth.py` & `admin_routes.py` | 全局三角色鉴权（`admin` / `operator` / `reader`）、`view_scope`（`own` / `all`）、`require_workspace_access` / `require_owner_if_own`、用户管理 `/api/admin/users*`、强制首次改密 `/api/me/password` |
+| `backend/app/auth.py` & `admin_routes.py` | 全局三角色鉴权（`admin` / `operator` / `reader`）、`view_scope`（`own` / `all`）、`require_workspace_access` / `require_owner_if_own`、用户管理 `/api/admin/users*`、任务并发设置 `/api/admin/settings/concurrency`、强制首次改密 `/api/me/password` |
 | `backend/app/model_family.py` | 模型家族归一化检测（`detect_model_family`）与跨家族断言（`assert_cross_family`），后端与评测共用同一口径 |
 | `backend/app/model_config.py` | 全局模型供应商 CRUD `/api/model-profiles*`、默认建模激活、默认评审激活（`activate-reviewer` / `DELETE /default-reviewer`）、密钥对称加密与连通性探针 |
 | `backend/app/drawing_input.py` | `pdftotext -bbox-layout -cropbox -r 72` 矢量文字与坐标提取（兼容 `/Rotate 90/270`）、页类型判定（`vector` / `raster_or_outlined`）、`calibrate_bbox()` 矢量校准、红框裁切与补充附件渲染 `prepare_attachments()`（PDF 前 4 页、坏件跳过） |
@@ -58,13 +58,14 @@ flowchart LR
 | `backend/app/dynamic_work.py` & `dynamic_routes.py` | Worker 消费、附件预处理并入 `manifest["images"]`（`att-*`）、三阶段状态持久化（`reading_sha`/`reading_version`/`review_diff_sha`）、描述与附件 CRUD 接口（`/dynamic/notes`、`/attachments*`）、人工确认续跑 `/confirm` 与重跑 `/rerun`（重跑清空旧读图字段并重置确认预算） |
 | `backend/app/m2_versions.py` | 成品版本列表/详情 `/api/versions*`、审核分屏图纸（含 `att-*` 附件页分类）与校验元数据 `/api/versions/{id}/drawing`、HTML 预览 `/api/artifacts/{id}-html/preview`、单件下载与全局 ZIP `/api/zip`（附件不进入交付包） |
 | `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha`、`review_diff_sha` 与 `dynamic_attachment.sha` 引用计数检查） |
-| `backend/migrations/versions/011`～`015` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements`（新增 `dynamic_run.user_notes` 与 `dynamic_attachment` 表；均不支持自动 `downgrade`，升迁前须备份库） |
+| `backend/migrations/versions/011`～`016` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements` → `016_worker_concurrency`（新增单行表 `platform_setting`，默认 `max_concurrent_tasks=2`，支持幂等升级与 `downgrade`） |
+| `backend/app/worker.py` & `queue.py` & `db.py` | 两级任务并发模型：环境变量 `TASK_CONCURRENCY_LIMIT`（1–16，本地默认 4、GCP 默认 3）决定 Worker `ThreadPoolExecutor` 大小、SQLAlchemy 连接池（`pool_size=2×limit+2, max_overflow=5`）与界面可调硬上限；数据库单行表 `platform_setting.max_concurrent_tasks` 为全局软上限，在 `claim()` 事务开头以 `FOR UPDATE` 锁定并按 `state='running' AND lease_until>UTC_TIMESTAMP(6)` 计数，等待人工确认（`waiting`）与排队（`ready`）不占名额，保持先来先到（`ORDER BY ready_at, id`）；SIGTERM 后按 `WORKER_DRAIN_SECONDS`（默认 60s）优雅排空 |
 
 ### 3.2 无网隔离 CAD 执行器（`cad_runner/`）
 
 | 文件 | 核心职责 |
 |---|---|
-| `cad_runner/server.py` & `sandbox.py` | 无外网沙箱 HTTP 服务（`/health`、`/build`），透传 `reading_spec`、`independent_verify_mode` 与 `require_part_manifest` |
+| `cad_runner/server.py` & `sandbox.py` | 无外网沙箱 HTTP 服务（`/health`、`/build`、`/audit`），以模块级 `BoundedSemaphore(CAD_MAX_JOBS)`（默认 2）限制并发建模/审计作业并支持 `CAD_QUEUE_WAIT_SECONDS`（默认 180s）排队超时返回繁忙提示（`/health` 免限流），透传 `reading_spec`、`independent_verify_mode` 与 `require_part_manifest` |
 | `cad_runner/scripts/part_contract.py` | `PART_MANIFEST` 规范化与强校验（13 个规范 `role`、小写蛇形 `part_id`、`expected_solids` 核验） |
 | `cad_runner/scripts/internal_audit.py` | 阶段 2A 通用几何内部自查（孤立悬空实体、插针-导体脱芯检测、严重穿插检测） |
 | `cad_runner/scripts/independent_verify.py` | 阶段 3C 平台派生独立 STEP 5 态校验（`extent`、`single_solid_extent`、`count`、`pitch`、`exists`、`touch`、`manual`、`not_applicable`；对 `drawing` / `user_confirmed` / `user_supplied` 均执行实测并透传 `ref`） |
@@ -80,7 +81,7 @@ flowchart LR
 | `frontend/src/DrawingViewer.tsx` | 原图与附件查看器：平移/缩放/90° 旋转、像素锁定 `.dv-stage-layer` `bbox` 叠层（实线钴蓝「矢量精准」/ 虚线琥珀「视觉估测」）、附件页（`att-*`）无框展示与跨页居中缩放 |
 | `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、5 态可点选审核抽屉、`user_supplied` 附件切换/无原图提示与「无可靠零件对应」显式提示 |
 | `frontend/src/DynamicDetail.tsx` | 任务详情页：确认框、「补充资料」卡片（描述编辑、附件增删预览、保存并重跑、运行中禁用、`reader` 只读）、双读徽标、冲突对照表、5 态独立校验表每行提供「定位原图」与「3D 联动」直达入口 |
-| `frontend/src/ModelConfigPanel.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置（仅 `admin` 可见）、全局成员三角色与范围管理 |
+| `frontend/src/ModelConfigPanel.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置、任务并发在线调节卡片（5 秒轮询运行/排队数，仅 `admin` 可见）、全局成员三角色与范围管理 |
 | `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、逐文件草稿上传面板（目标型号 / 描述 / 最多 5 个补充附件 + 统一描述批量填入）、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
 
 ### 3.4 离线评测套件（`eval/`）

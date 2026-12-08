@@ -1279,6 +1279,167 @@ def checks(parts):
         assert "JS_SYNTAX_OK" in proc.stdout
 
 
+def _load_cad_server_module(monkeypatch, *, max_jobs: str, queue_wait: str, fake_run_cad_job, fake_audit_step):
+    import importlib.util
+    import types
+
+    monkeypatch.setenv("CAD_MAX_JOBS", max_jobs)
+    monkeypatch.setenv("CAD_QUEUE_WAIT_SECONDS", queue_wait)
+
+    fake_cq = types.ModuleType("cadquery")
+    fake_cq.__version__ = "2.8.0-test"
+    fake_sandbox = types.ModuleType("sandbox")
+    fake_sandbox.run_cad_job = fake_run_cad_job
+    fake_scripts = types.ModuleType("scripts")
+    fake_audit_mod = types.ModuleType("scripts.internal_audit")
+    fake_audit_mod.audit_step = fake_audit_step
+
+    monkeypatch.setitem(sys.modules, "cadquery", fake_cq)
+    monkeypatch.setitem(sys.modules, "sandbox", fake_sandbox)
+    monkeypatch.setitem(sys.modules, "scripts", fake_scripts)
+    monkeypatch.setitem(sys.modules, "scripts.internal_audit", fake_audit_mod)
+
+    spec = importlib.util.spec_from_file_location("cad_server_under_test", ROOT / "cad_runner" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cad_runner_semaphore_serializes_when_max_jobs_one_and_health_stays_fast(monkeypatch):
+    import http.client
+    import json
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    def fake_build(code, **_kwargs):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            is_first = not first_entered.is_set()
+            first_entered.set()
+        if is_first:
+            release_first.wait(timeout=5)
+        else:
+            time.sleep(0.05)
+        with lock:
+            in_flight -= 1
+        return {"ok": True, "product": code}
+
+    srv = _load_cad_server_module(
+        monkeypatch,
+        max_jobs="1",
+        queue_wait="5",
+        fake_run_cad_job=fake_build,
+        fake_audit_step=lambda *a, **kw: {"ok": True},
+    )
+    httpd = srv.ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    def post_build(label: str):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        body = json.dumps({"code": label}).encode("utf-8")
+        conn.request("POST", "/build", body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(post_build, "job-1")
+            assert first_entered.wait(timeout=3)
+            f2 = pool.submit(post_build, "job-2")
+
+            # /health must remain responsive even while all CAD job slots are busy
+            hconn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            hconn.request("GET", "/health")
+            hresp = hconn.getresponse()
+            assert hresp.status == 200
+            assert json.loads(hresp.read().decode("utf-8"))["ok"] is True
+
+            time.sleep(0.1)
+            assert not f2.done()
+            release_first.set()
+
+            s1, r1 = f1.result(timeout=5)
+            s2, r2 = f2.result(timeout=5)
+            assert s1 == 200 and r1["ok"] is True
+            assert s2 == 200 and r2["ok"] is True
+            assert max_in_flight == 1
+    finally:
+        release_first.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_cad_runner_queue_timeout_returns_busy_error_for_build_and_audit(monkeypatch):
+    import http.client
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    first_entered = threading.Event()
+    release_first = threading.Event()
+
+    def blocking_build(code, **_kwargs):
+        first_entered.set()
+        release_first.wait(timeout=5)
+        return {"ok": True, "product": code}
+
+    srv = _load_cad_server_module(
+        monkeypatch,
+        max_jobs="1",
+        queue_wait="0.1",
+        fake_run_cad_job=blocking_build,
+        fake_audit_step=lambda *a, **kw: {"ok": True},
+    )
+    httpd = srv.ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+
+    def post_json(path: str, payload: dict):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        body = json.dumps(payload).encode("utf-8")
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f1 = pool.submit(post_json, "/build", {"code": "holder"})
+            assert first_entered.wait(timeout=3)
+
+            s_build, r_build = post_json("/build", {"code": "waiter"})
+            assert s_build == 200
+            assert r_build["ok"] is False
+            assert "繁忙" in r_build["error"]
+
+            step_b64 = base64.b64encode(b"ISO-10303-21;\nEND-ISO-10303-21;\n").decode("ascii")
+            s_audit, r_audit = post_json("/audit", {"step_b64": step_b64})
+            assert s_audit == 200
+            assert r_audit["ok"] is False
+            assert "繁忙" in r_audit["error"]
+
+            release_first.set()
+            s1, r1 = f1.result(timeout=5)
+            assert s1 == 200 and r1["ok"] is True
+    finally:
+        release_first.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+
 
 
 
