@@ -8,16 +8,14 @@ import {
   type ModelProfile,
 } from './ModelConfigPanel';
 import {
-  formatExpectedWithTol,
   formatNum,
-  getSourceBadgeMeta,
   normalizeBbox,
   parseAttachmentRef,
-  VERIFY_STATUS_META,
   type IndependentVerification,
   type IndependentVerifyItem,
   type PreviewOpenOptions,
 } from './reviewLinkage';
+import { DetailVerifyItemsView } from './ManualItemGroups';
 import { VersionFiles, type Version } from './Versions';
 
 type StepItem = {
@@ -1273,96 +1271,19 @@ export function DynamicDetail({
                     </span>
                   </div>
                   <p className="iv-disclaimer">{iv.disclaimer}</p>
-                  <div className="table-scroll" style={{ marginBottom: 16 }}>
-                    <table className="val-table">
-                      <thead>
-                        <tr>
-                          <th>检查项</th>
-                          <th>出处</th>
-                          <th>页码 / 置信度</th>
-                          <th>目标零件</th>
-                          <th className="num-col">期望与公差</th>
-                          <th className="num-col">实测</th>
-                          <th>结论与原因</th>
-                          <th>联动</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {iv.items.map((it) => {
-                          const st = VERIFY_STATUS_META[it.status] || { label: it.status, pillCls: 'is-muted', statusCls: '' };
-                          const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
-                          const targetTxt = Array.isArray(it.of) ? it.of.join(', ') : (it.of || '无可靠零件对应');
-                          const reasonText = (it.detail || it.reason || '').trim();
-                          const confLabel =
-                            srcMeta.kind === 'user_supplied'
-                              ? it.ref === 'notes'
-                                ? '用户描述'
-                                : it.ref?.startsWith('attachment:')
-                                  ? `附件 ${it.ref.slice('attachment:'.length)}`
-                                  : '用户资料'
-                              : `P${it.page || 1} · ${it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测'}`;
-                          return (
-                            <tr key={it.id} className={it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}>
-                              <td>
-                                <code className="mono">{it.id}</code> <strong>{it.desc}</strong>
-                              </td>
-                              <td>
-                                <span
-                                  className={`detail-source-badge ${srcMeta.cls}`}
-                                  data-source-kind={srcMeta.kind}
-                                >
-                                  {srcMeta.label}
-                                </span>
-                              </td>
-                              <td className="mono">
-                                {confLabel}
-                              </td>
-                              <td className={it.of ? 'mono' : 'muted'}>{targetTxt}</td>
-                              <td className="num-col mono">{formatExpectedWithTol(it.expected, it.tol)}</td>
-                              <td className="num-col mono">
-                                {it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}
-                              </td>
-                              <td>
-                                <div className="detail-iv-status">
-                                  <span className={`status ${st.statusCls}`}>{st.label}</span>
-                                  {reasonText && <span className="detail-iv-reason">{reasonText}</span>}
-                                </div>
-                              </td>
-                              <td>
-                                <div className="detail-iv-actions">
-                                  <button
-                                    type="button"
-                                    className="secondary btn-sm"
-                                    data-testid={`detail-locate-${it.id}`}
-                                    disabled={!hasImages && srcMeta.kind !== 'user_supplied'}
-                                    onClick={() => handleLocateOnDrawing(it)}
-                                  >
-                                    定位原图
-                                  </button>
-                                  {data.version?.files.html && (
-                                    <button
-                                      type="button"
-                                      className="secondary btn-sm"
-                                      data-testid={`detail-link3d-${it.id}`}
-                                      onClick={() =>
-                                        onPreview(data.version!, {
-                                          initialCompareOpen: true,
-                                          initialChecksOpen: true,
-                                          initialFocusItemId: it.id,
-                                        })
-                                      }
-                                    >
-                                      3D 联动
-                                    </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                  <DetailVerifyItemsView
+                    items={iv.items}
+                    hasImages={hasImages}
+                    hasHtml={Boolean(data.version?.files.html)}
+                    onLocate={handleLocateOnDrawing}
+                    onLink3D={(it) =>
+                      onPreview(data.version!, {
+                        initialCompareOpen: true,
+                        initialChecksOpen: true,
+                        initialFocusItemId: it.id,
+                      })
+                    }
+                  />
                   <h4 className="val-section-title">建模脚本补充校验（model_extra）</h4>
                 </section>
               );

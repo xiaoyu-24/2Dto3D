@@ -1226,6 +1226,256 @@ def test_blind_payload_contains_no_notes_or_attachment_keys():
     assert all(not k.startswith("att-") for k in payload["crop_images"])
 
 
+def test_new_measures_validation_and_missing_part_or_param_errors():
+    from app.reading_spec import (
+        VALID_MEASURES,
+        format_reading_spec_for_modeling,
+        normalize_and_validate_reading_spec,
+    )
+
+    for m in ("face_offset", "gap", "hole_diameter", "hole_pitch"):
+        assert m in VALID_MEASURES
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["parts"].append(
+        {
+            "part_id": "flange_plate",
+            "label": "安装法兰板",
+            "role": "plate",
+            "expected_solids": 1,
+            "source": "drawing",
+            "page": 1,
+        }
+    )
+    raw["dimensions"].extend(
+        [
+            {
+                "id": "D_FO",
+                "desc": "胶壳与法兰端面距",
+                "value": 48.0,
+                "tol": 0.5,
+                "measure": "face_offset",
+                "of": "plug_body",
+                "of_face": "+X",
+                "to": "flange_plate",
+                "to_face": "-x",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.21, 0.11, 0.28, 0.15],
+            },
+            {
+                "id": "D_GAP",
+                "desc": "胶壳与法兰净间隙",
+                "value": 4.5,
+                "tol": 0.1,
+                "measure": "gap",
+                "of": "plug_body",
+                "to": "flange_plate",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_HDIA",
+                "desc": "安装孔直径",
+                "value": 6.0,
+                "tol": 0.1,
+                "measure": "hole_diameter",
+                "of": "flange_plate",
+                "axis": "Z",
+                "count": 4,
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_HPITCH",
+                "desc": "相邻安装孔距",
+                "value": 34.0,
+                "tol": 0.2,
+                "measure": "hole_pitch",
+                "of": "flange_plate",
+                "axis": "z",
+                "mode": "adjacent",
+                "direction": "y",
+                "source": "drawing",
+                "page": 1,
+            },
+        ]
+    )
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    by_id = {d["id"]: d for d in spec["dimensions"]}
+    assert by_id["D_FO"]["of_face"] == "+x"
+    assert by_id["D_FO"]["to_face"] == "-x"
+    assert by_id["D_FO"]["bbox_confidence"] == "vector_calibrated"
+    assert by_id["D_HDIA"]["axis"] == "z"
+    assert by_id["D_HDIA"]["count"] == 4
+    assert by_id["D_HPITCH"]["mode"] == "adjacent"
+    assert by_id["D_HPITCH"]["direction"] == "y"
+
+    prompt_txt = format_reading_spec_for_modeling(spec)
+    assert "of_face=+x" in prompt_txt and "to_face=-x" in prompt_txt
+    assert "axis=z" in prompt_txt and "mode=adjacent" in prompt_txt
+
+    def _expect_err(dim_override: dict, match: str):
+        bad = _valid_raw_spec()
+        bad["dimensions"].append(dim_override)
+        with pytest.raises(ValueError, match=match):
+            normalize_and_validate_reading_spec(bad, drawing)
+
+    # face_offset error cases
+    _expect_err({"id": "E1", "desc": "缺面", "value": 10, "measure": "face_offset", "of": "plug_body", "to": "pins"}, "of_face")
+    _expect_err({"id": "E2", "desc": "异轴", "value": 10, "measure": "face_offset", "of": "plug_body", "of_face": "+x", "to": "pins", "to_face": "-y"}, "同一坐标轴")
+    _expect_err({"id": "E3", "desc": "缺to", "value": 10, "measure": "face_offset", "of": "plug_body", "of_face": "+x", "to_face": "-x"}, "to")
+    _expect_err({"id": "E4", "desc": "未知of", "value": 10, "measure": "face_offset", "of": "ghost_a", "of_face": "+x", "to": "pins", "to_face": "-x"}, "ghost_a")
+    _expect_err({"id": "E5", "desc": "未知to", "value": 10, "measure": "face_offset", "of": "plug_body", "of_face": "+x", "to": "ghost_b", "to_face": "-x"}, "ghost_b")
+    _expect_err({"id": "E6", "desc": "缺值", "measure": "face_offset", "of": "plug_body", "of_face": "+x", "to": "pins", "to_face": "-x"}, "value")
+
+    # gap error cases
+    _expect_err({"id": "G1", "desc": "缺to", "value": 2.0, "measure": "gap", "of": "plug_body"}, "to")
+    _expect_err({"id": "G2", "desc": "未知零件", "value": 2.0, "measure": "gap", "of": "plug_body", "to": "ghost_c"}, "ghost_c")
+    _expect_err({"id": "G3", "desc": "负间隙", "value": -1.0, "measure": "gap", "of": "plug_body", "to": "pins"}, "value")
+
+    # hole_diameter error cases
+    _expect_err({"id": "H1", "desc": "缺axis", "value": 6.0, "measure": "hole_diameter", "of": "plug_body"}, "axis")
+    _expect_err({"id": "H2", "desc": "非法count", "value": 6.0, "measure": "hole_diameter", "of": "plug_body", "axis": "z", "count": 0}, "count")
+    _expect_err({"id": "H3", "desc": "未知of", "value": 6.0, "measure": "hole_diameter", "of": "ghost_plate", "axis": "z"}, "ghost_plate")
+
+    # hole_pitch error cases
+    _expect_err({"id": "P1", "desc": "缺mode", "value": 3.96, "measure": "hole_pitch", "of": "plug_body", "axis": "z"}, "mode")
+    _expect_err({"id": "P2", "desc": "非法mode", "value": 3.96, "measure": "hole_pitch", "of": "plug_body", "axis": "z", "mode": "diag"}, "mode")
+    _expect_err({"id": "P3", "desc": "同轴dir", "value": 3.96, "measure": "hole_pitch", "of": "plug_body", "axis": "z", "mode": "span", "direction": "z"}, "direction")
+    _expect_err({"id": "P4", "desc": "未知of", "value": 3.96, "measure": "hole_pitch", "of": "ghost_plate", "axis": "z", "mode": "adjacent"}, "ghost_plate")
+
+
+def test_manual_category_normalization_and_keyword_fallback():
+    from app.reading_spec import VALID_MANUAL_CATEGORIES, normalize_and_validate_reading_spec
+
+    assert VALID_MANUAL_CATEGORIES == frozenset({"geometry", "wiring", "test", "compliance", "revision", "other"})
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"].extend(
+        [
+            {"id": "DM_MODEL", "desc": "特殊工艺项", "measure": "manual", "manual_category": "wiring", "page": 1},
+            {"id": "DM_GEO", "desc": "PCB侧针尖至安装基面", "value": 3.5, "measure": "manual", "page": 1},
+            {"id": "DM_BAD_CAT", "desc": "建议PCB孔径", "value": 1.65, "measure": "manual", "manual_category": "unknown_xyz", "page": 1},
+        ]
+    )
+    raw["technical_notes"] = [
+        {"id": "N_REV", "text": "V1.1 日期2025-12-18，核对受控发行版次", "page": 1, "status_hint": "manual_required"},
+        {"id": "N_WIR", "text": "P1至P2为1→1、2→2，红黑蓝绿线序", "page": 1, "status_hint": "manual_required"},
+        {"id": "N_COM", "text": "成品符合RoHS2.0环保标准，纸箱包装", "page": 1, "status_hint": "manual_required"},
+        {"id": "N_TST", "text": "拉力要求1.5KG，中性盐雾12H，耐压1500V", "page": 1, "status_hint": "manual_required"},
+        {"id": "N_GEO", "text": "未注尺寸公差按图中IT11表执行", "page": 1, "status_hint": "manual_required"},
+        {"id": "N_OTH", "text": "投产前确认客户特殊备注", "page": 1, "status_hint": "manual_required"},
+        {"id": "N_MODEL", "text": "模型显式指定合规类", "page": 1, "status_hint": "manual_required", "manual_category": "compliance"},
+        {"id": "N_NA", "text": "不适用条目", "page": 1, "status_hint": "not_applicable"},
+    ]
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    dims = {d["id"]: d for d in spec["dimensions"]}
+    assert dims["DM_MODEL"]["manual_category"] == "wiring"
+    assert dims["DM_GEO"]["manual_category"] == "geometry"
+    assert dims["DM_BAD_CAT"]["manual_category"] == "geometry"
+
+    notes = {n["id"]: n for n in spec["technical_notes"]}
+    assert notes["N_REV"]["manual_category"] == "revision"
+    assert notes["N_WIR"]["manual_category"] == "wiring"
+    assert notes["N_COM"]["manual_category"] == "compliance"
+    assert notes["N_TST"]["manual_category"] == "test"
+    assert notes["N_GEO"]["manual_category"] == "geometry"
+    assert notes["N_OTH"]["manual_category"] == "other"
+    assert notes["N_MODEL"]["manual_category"] == "compliance"
+    # Status hints must NEVER be mutated to not_applicable for manual items
+    assert all(notes[k]["status_hint"] == "manual_required" for k in ("N_REV", "N_WIR", "N_COM", "N_TST", "N_GEO", "N_OTH", "N_MODEL"))
+    assert notes["N_NA"]["status_hint"] == "not_applicable"
+
+
+def test_hole_to_face_and_solid_span_spec_validation():
+    from app.reading_spec import (
+        VALID_MEASURES,
+        format_reading_spec_for_modeling,
+        normalize_and_validate_reading_spec,
+    )
+
+    assert "hole_to_face" in VALID_MEASURES
+    assert "solid_span" in VALID_MEASURES
+
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"].extend(
+        [
+            {
+                "id": "D_H2F",
+                "desc": "插口孔心到底面高度",
+                "value": 4.5,
+                "tol": 0.15,
+                "measure": "hole_to_face",
+                "of": "plug_body",
+                "axis": "+X",
+                "to": "plug_body",
+                "to_face": "-Z",
+                "count": 1,
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.73, 0.29, 0.78, 0.33],
+            },
+            {
+                "id": "D_SPAN",
+                "desc": "首末插针中心跨距",
+                "value": 13.5,
+                "tol": 0.2,
+                "measure": "solid_span",
+                "of": "pins",
+                "direction": "+Y",
+                "count": 4,
+                "source": "drawing",
+                "page": 1,
+            },
+        ]
+    )
+
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    by_id = {d["id"]: d for d in spec["dimensions"]}
+    assert by_id["D_H2F"]["axis"] == "+x"
+    assert by_id["D_H2F"]["to_face"] == "-z"
+    assert by_id["D_H2F"]["select"] == "nearest"
+    assert by_id["D_H2F"]["count"] == 1
+    assert by_id["D_H2F"]["bbox_confidence"] == "vector_calibrated"
+    assert by_id["D_SPAN"]["direction"] == "+y"
+    assert by_id["D_SPAN"]["count"] == 4
+
+    prompt_txt = format_reading_spec_for_modeling(spec)
+    assert "measure=hole_to_face" in prompt_txt and "to_face=-z" in prompt_txt and "select=nearest" in prompt_txt
+    assert "measure=solid_span" in prompt_txt and "direction=+y" in prompt_txt
+
+    def _expect_err(dim_override: dict, match: str):
+        bad = _valid_raw_spec()
+        bad["dimensions"].append(dim_override)
+        with pytest.raises(ValueError, match=match):
+            normalize_and_validate_reading_spec(bad, drawing)
+
+    # hole_to_face errors
+    _expect_err({"id": "HF1", "desc": "缺axis", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "to": "plug_body", "to_face": "-z"}, "axis")
+    _expect_err({"id": "HF2", "desc": "缺to", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to_face": "-z"}, "to")
+    _expect_err({"id": "HF3", "desc": "缺to_face", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body"}, "to_face")
+    _expect_err({"id": "HF4", "desc": "平行", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "+x", "to": "plug_body", "to_face": "-x"}, "平行")
+    _expect_err({"id": "HF5", "desc": "非法select", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body", "to_face": "-z", "select": "middle"}, "select")
+    _expect_err({"id": "HF6", "desc": "非法count", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body", "to_face": "-z", "count": 0}, "count")
+    _expect_err({"id": "HF7", "desc": "未知of", "value": 4.0, "measure": "hole_to_face", "of": "ghost_a", "axis": "x", "to": "plug_body", "to_face": "-z"}, "ghost_a")
+    _expect_err({"id": "HF8", "desc": "未知to", "value": 4.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "ghost_b", "to_face": "-z"}, "ghost_b")
+    _expect_err({"id": "HF9", "desc": "负值", "value": -1.0, "measure": "hole_to_face", "of": "plug_body", "axis": "x", "to": "plug_body", "to_face": "-z"}, "value")
+
+    # solid_span errors
+    _expect_err({"id": "SS1", "desc": "缺dir", "value": 10.0, "measure": "solid_span", "of": "pins"}, "direction")
+    _expect_err({"id": "SS2", "desc": "非法dir", "value": 10.0, "measure": "solid_span", "of": "pins", "direction": "xy"}, "direction")
+    _expect_err({"id": "SS3", "desc": "非法count", "value": 10.0, "measure": "solid_span", "of": "pins", "direction": "+x", "count": 1}, "count")
+    _expect_err({"id": "SS4", "desc": "未知of", "value": 10.0, "measure": "solid_span", "of": "ghost_pins", "direction": "+x"}, "ghost_pins")
+    _expect_err({"id": "SS5", "desc": "非正值", "value": 0.0, "measure": "solid_span", "of": "pins", "direction": "+x"}, "value")
+
+
+
+
 
 
 

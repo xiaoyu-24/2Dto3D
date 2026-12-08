@@ -16,6 +16,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from cad_runner.scripts.build_cad import _aabb_gap, bounds, placed_parts  # noqa: E402
+from cad_runner.scripts.independent_verify import (  # noqa: E402
+    VALID_AXES,
+    VALID_FACES,
+    VALID_HOLE_PITCH_MODES,
+    VALID_HOLE_TO_FACE_SELECTS,
+    VALID_SIGNED_AXES,
+    _format_tol,
+    measure_brep_gap,
+    measure_face_offset,
+    measure_hole_diameter,
+    measure_hole_pitch,
+    measure_hole_to_face,
+    measure_solid_span,
+)
 from cad_runner.scripts.part_contract import is_valid_part_manifest  # noqa: E402
 from eval.model_family import check_cross_family  # noqa: E402
 
@@ -26,6 +40,12 @@ REQUIRED = {
     "pitch": ("parts", "value", "tol"),
     "exists": ("parts",),
     "touch": ("parts", "to"),
+    "face_offset": ("parts", "of_face", "to", "to_face", "value", "tol"),
+    "gap": ("parts", "to", "value", "tol"),
+    "hole_diameter": ("parts", "axis", "value", "tol"),
+    "hole_pitch": ("parts", "axis", "mode", "value", "tol"),
+    "hole_to_face": ("parts", "axis", "to", "to_face", "value", "tol"),
+    "solid_span": ("parts", "direction", "value", "tol"),
     "manual": (),
 }
 RANKS = ("min", "mid", "max")
@@ -54,6 +74,31 @@ def problems(case):
         found += [f"{label}：缺少 {key}" for key in REQUIRED[item["kind"]] if key not in item]
         if item["kind"] == "extent" and item.get("rank") not in RANKS:
             found.append(f"{label}：rank 无效")
+        if item["kind"] == "face_offset":
+            f1 = str(item.get("of_face") or "").strip().lower()
+            f2 = str(item.get("to_face") or "").strip().lower()
+            if f1 not in VALID_FACES or f2 not in VALID_FACES or f1[1] != f2[1]:
+                found.append(f"{label}：of_face/to_face 无效或不同轴")
+        if item["kind"] in ("hole_diameter", "hole_pitch"):
+            ax = str(item.get("axis") or "").strip().lower()
+            if ax not in VALID_AXES:
+                found.append(f"{label}：axis 无效")
+        if item["kind"] == "hole_pitch":
+            md = str(item.get("mode") or "").strip().lower()
+            if md not in VALID_HOLE_PITCH_MODES:
+                found.append(f"{label}：mode 无效")
+        if item["kind"] == "hole_to_face":
+            ax = str(item.get("axis") or "").strip().lower()
+            tf = str(item.get("to_face") or "").strip().lower()
+            sel = str(item.get("select") or "nearest").strip().lower()
+            if ax not in VALID_SIGNED_AXES or tf not in VALID_FACES or ax[-1] == tf[1]:
+                found.append(f"{label}：axis/to_face 无效或法向平行")
+            if sel not in VALID_HOLE_TO_FACE_SELECTS:
+                found.append(f"{label}：select 无效")
+        if item["kind"] == "solid_span":
+            dr = str(item.get("direction") or "").strip().lower()
+            if dr not in VALID_SIGNED_AXES:
+                found.append(f"{label}：direction 无效")
         for pid_field in ("part_ids", "to_part_ids"):
             pid_val = item.get(pid_field)
             if pid_val is not None:
@@ -174,6 +219,111 @@ def check(item, parts, *, strict_part_ids: bool = False):
             )
         ]
         return ("fail" if loose else "pass"), len(names) - len(loose), "未接触：" + "、".join(loose) if loose else "", comb_mode
+    if kind in ("face_offset", "gap"):
+        to_raw, to_mode = matching_with_mode(
+            parts,
+            item.get("to", []),
+            part_ids=item.get("to_part_ids"),
+            strict_part_ids=strict_part_ids,
+        )
+        if match_mode == "part_id" and to_mode == "part_id":
+            comb_mode = "part_id"
+        elif "keyword_fallback" in (match_mode, to_mode):
+            comb_mode = "keyword_fallback"
+        else:
+            comb_mode = match_mode
+        if not to_raw:
+            to_miss = (
+                f"缺少目标标准部件 ID：{item['to_part_ids']}"
+                if (strict_part_ids and item.get("to_part_ids"))
+                else "没有零件命中 to 关键词"
+            )
+            return "unmatched", None, to_miss, comb_mode
+        of_shapes = [parts[n][0] for n in names]
+        to_shapes = [parts[n][0] for n in to_raw]
+        if kind == "face_offset":
+            measured, detail = measure_face_offset(
+                of_shapes, str(item.get("of_face") or ""), to_shapes, str(item.get("to_face") or "")
+            )
+        else:
+            measured, detail = measure_brep_gap(of_shapes, to_shapes)
+        if measured is None:
+            return "fail", None, detail, comb_mode
+        tol = _format_tol(item.get("tol"))
+        exp_f = float(item["value"])
+        ok = (exp_f + tol[0] - 1e-6) <= measured <= (exp_f + tol[1] + 1e-6)
+        return ("pass" if ok else "fail"), measured, ("" if ok else detail), comb_mode
+    if kind == "hole_diameter":
+        of_shapes = [parts[n][0] for n in names]
+        tol = _format_tol(item.get("tol"))
+        st, measured, detail = measure_hole_diameter(
+            of_shapes,
+            str(item.get("axis") or ""),
+            float(item["value"]),
+            tol,
+            count=int(item["count"]) if item.get("count") is not None else None,
+        )
+        return ("pass" if st == "verified_pass" else "fail"), measured, ("" if st == "verified_pass" else detail), match_mode
+    if kind == "hole_pitch":
+        of_shapes = [parts[n][0] for n in names]
+        tol = _format_tol(item.get("tol"))
+        st, measured, detail = measure_hole_pitch(
+            of_shapes,
+            str(item.get("axis") or ""),
+            str(item.get("mode") or ""),
+            float(item["value"]),
+            tol,
+            direction=str(item["direction"]) if item.get("direction") else None,
+            count=int(item["count"]) if item.get("count") is not None else None,
+        )
+        return ("pass" if st == "verified_pass" else "fail"), measured, ("" if st == "verified_pass" else detail), match_mode
+    if kind == "hole_to_face":
+        to_raw, to_mode = matching_with_mode(
+            parts,
+            item.get("to", []),
+            part_ids=item.get("to_part_ids"),
+            strict_part_ids=strict_part_ids,
+        )
+        if match_mode == "part_id" and to_mode == "part_id":
+            comb_mode = "part_id"
+        elif "keyword_fallback" in (match_mode, to_mode):
+            comb_mode = "keyword_fallback"
+        else:
+            comb_mode = match_mode
+        if not to_raw:
+            to_miss = (
+                f"缺少目标标准部件 ID：{item['to_part_ids']}"
+                if (strict_part_ids and item.get("to_part_ids"))
+                else "没有零件命中 to 关键词"
+            )
+            return "unmatched", None, to_miss, comb_mode
+        of_shapes = [parts[n][0] for n in names]
+        to_shapes = [parts[n][0] for n in to_raw]
+        tol = _format_tol(item.get("tol"))
+        st, measured, detail = measure_hole_to_face(
+            of_shapes,
+            str(item.get("axis") or ""),
+            to_shapes,
+            str(item.get("to_face") or ""),
+            float(item["value"]),
+            tol,
+            select=str(item.get("select") or "nearest"),
+            count=int(item["count"]) if item.get("count") is not None else None,
+        )
+        if st == "unmatched":
+            return "unmatched", measured, detail, comb_mode
+        return ("pass" if st == "verified_pass" else "fail"), measured, ("" if st == "verified_pass" else detail), comb_mode
+    if kind == "solid_span":
+        of_shapes = [parts[n][0] for n in names]
+        tol = _format_tol(item.get("tol"))
+        st, measured, detail = measure_solid_span(
+            of_shapes,
+            str(item.get("direction") or ""),
+            float(item["value"]),
+            tol,
+            count=int(item["count"]) if item.get("count") is not None else None,
+        )
+        return ("pass" if st == "verified_pass" else "fail"), measured, ("" if st == "verified_pass" else detail), match_mode
     if kind == "extent":
         box = cq.Compound.makeCompound([parts[name][0] for name in names]).BoundingBox()
         measured = sorted((box.xlen, box.ylen, box.zlen))[RANKS.index(item["rank"])]

@@ -90,6 +90,14 @@ class Handler(BaseHTTPRequestHandler):
             if verify_mode not in ("shadow", "gate"):
                 self._respond({"ok": False, "error": "independent_verify_mode 仅支持 shadow 或 gate"}, 400)
                 return
+            raw_new_mode = payload.get("new_measures_mode")
+            new_measures_mode: str | None = None
+            if raw_new_mode is not None and str(raw_new_mode).strip():
+                nm = str(raw_new_mode).strip().lower()
+                if nm not in ("shadow", "gate"):
+                    self._respond({"ok": False, "error": "new_measures_mode 仅支持 shadow 或 gate"}, 400)
+                    return
+                new_measures_mode = nm
             if not JOB_SLOTS.acquire(timeout=CAD_QUEUE_WAIT_SECONDS):
                 self._respond({"ok": False, "error": CAD_BUSY_ERROR}, 200)
                 return
@@ -101,6 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                     expected_part_manifest=expected_part_manifest,
                     reading_spec=reading_spec,
                     independent_verify_mode=verify_mode,
+                    new_measures_mode=new_measures_mode,
                 )
             finally:
                 JOB_SLOTS.release()

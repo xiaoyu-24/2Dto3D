@@ -741,3 +741,126 @@ def test_eval_convert_submits_reviewer_profile_when_given(tmp_path):
     assert 'name="disable_reviewer"' not in seen_forms[0]
 
 
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_make_negatives_includes_three_new_faults_and_score_supports_new_measures(tmp_path):
+    neg_dir = tmp_path / "negatives_v2"
+    maker = ROOT / "eval" / "make_negatives.py"
+    gen = subprocess.run(
+        [str(CAD_PYTHON), str(maker), "--out", str(neg_dir), "--synthetic-only"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    scored = score(neg_dir, neg_dir / "cases")
+    assert scored.returncode == 0, scored.stderr
+    report = json.loads((neg_dir / "results.json").read_text(encoding="utf-8"))
+    case_ids = {c["case"] for c in report["cases"]}
+    for required_new in ("neg_face_offset_shifted", "neg_hole_diameter_wrong", "neg_hole_pitch_wrong"):
+        assert required_new in case_ids, f"missing {required_new} in {case_ids}"
+    assert report["summary"]["cases"] >= 8
+    assert report["summary"]["unmatched"] == 0
+    for c in report["cases"]:
+        assert c["state"] == "published"
+        for it in c["items"]:
+            assert it["status"] == "fail", f"negative {c['case']}.{it['id']} got {it['status']} ({it['note']})"
+
+    # Positive + negative check for gap and face_offset in score.py
+    run, cases = tmp_path / "run_gap", tmp_path / "cases_gap"
+    (run / "gap_demo").mkdir(parents=True)
+    build_gap_script = tmp_path / "build_gap.py"
+    build_gap_script.write_text(
+        """import sys, cadquery as cq
+assy = cq.Assembly(name="GapDemo")
+p1 = cq.Solid.makeBox(10, 10, 8, cq.Vector(0, -5, 0))
+p2 = cq.Solid.makeBox(10, 10, 8, cq.Vector(25, -5, 0))
+plate = cq.Workplane("XY").box(50, 30, 6).faces(">Z").workplane().pushPoints([(-10, 0), (10, 0)]).hole(6.0).translate((0, 20, 0)).val()
+assy.add(p1, name="p1_housing")
+assy.add(p2, name="p2_housing")
+assy.add(plate, name="flange_plate")
+assy.export(sys.argv[1])
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([str(CAD_PYTHON), str(build_gap_script), str(run / "gap_demo" / "model.step")], check=True)
+    write_json(run / "gap_demo" / "detail.json", {
+        "task_id": 99, "state": "published", "part_number": "DEMO-01", "model_name": "test-model",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+        "validation": {"part_labels": {"p1_housing": "P1", "p2_housing": "P2", "flange_plate": "法兰"}},
+        "steps": [{"kind": "cad_succeeded", "elapsed_ms": 100}],
+    })
+    write_json(cases / "gap_demo.json", case("gap_demo", [
+        item("fo_ok", "face_offset", parts=["p1_housing"], of_face="+x", to=["p2_housing"], to_face="-x", value=15.0, tol=0.2),
+        item("gap_ok", "gap", parts=["p1_housing"], to=["p2_housing"], value=15.0, tol=0.2),
+        item("gap_bad", "gap", parts=["p1_housing"], to=["p2_housing"], value=20.0, tol=0.2),
+        item("hd_ok", "hole_diameter", parts=["flange_plate"], axis="z", count=2, value=6.0, tol=0.1),
+        item("hp_ok", "hole_pitch", parts=["flange_plate"], axis="z", mode="span", value=20.0, tol=0.1),
+    ]))
+    res = score(run, cases, "--include-drafts")
+    assert res.returncode == 0, res.stderr
+    gap_rep = json.loads((run / "results.json").read_text(encoding="utf-8"))
+    st_map = {it["id"]: it["status"] for it in gap_rep["cases"][0]["items"]}
+    assert st_map == {"fo_ok": "pass", "gap_ok": "pass", "gap_bad": "fail", "hd_ok": "pass", "hp_ok": "pass"}
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_make_negatives_ten_faults_and_score_supports_hole_to_face_and_solid_span(tmp_path):
+    neg_dir = tmp_path / "negatives_ten"
+    maker = ROOT / "eval" / "make_negatives.py"
+    gen = subprocess.run(
+        [str(CAD_PYTHON), str(maker), "--out", str(neg_dir), "--synthetic-only"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    scored = score(neg_dir, neg_dir / "cases")
+    assert scored.returncode == 0, scored.stderr
+    report = json.loads((neg_dir / "results.json").read_text(encoding="utf-8"))
+    case_ids = {c["case"] for c in report["cases"]}
+    for req in ("neg_hole_to_face_shifted", "neg_solid_span_wrong"):
+        assert req in case_ids, f"missing {req} in {case_ids}"
+    assert report["summary"]["cases"] >= 10
+    assert report["summary"]["unmatched"] == 0
+    for c in report["cases"]:
+        assert c["state"] == "published"
+        for it in c["items"]:
+            assert it["status"] == "fail", f"negative {c['case']}.{it['id']} got {it['status']} ({it['note']})"
+
+    # Positive + negative check for hole_to_face and solid_span in score.py
+    run, cases = tmp_path / "run_h2f", tmp_path / "cases_h2f"
+    (run / "h2f_demo").mkdir(parents=True)
+    build_script = tmp_path / "build_h2f.py"
+    build_script.write_text(
+        """import sys, cadquery as cq
+assy = cq.Assembly(name="H2FDemo")
+housing = cq.Solid.makeBox(20, 12, 10, cq.Vector(0, 0, 0))
+hole = cq.Solid.makeCylinder(2.1, 22, cq.Vector(-1, 6, 4.8), cq.Vector(1, 0, 0))
+housing = cq.Workplane(obj=housing).cut(cq.Workplane(obj=hole)).val()
+pins = cq.Compound.makeCompound([cq.Solid.makeCylinder(0.5, 6, cq.Vector(2 + i * 3.96, 6, 10), cq.Vector(0, 0, 1)) for i in range(5)])
+assy.add(housing, name="housing")
+assy.add(pins, name="pins")
+assy.export(sys.argv[1])
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([str(CAD_PYTHON), str(build_script), str(run / "h2f_demo" / "model.step")], check=True)
+    write_json(run / "h2f_demo" / "detail.json", {
+        "task_id": 100, "state": "published", "part_number": "DEMO-01", "model_name": "test-model",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+        "validation": {"part_labels": {"housing": "壳体", "pins": "插针"}},
+        "steps": [{"kind": "cad_succeeded", "elapsed_ms": 100}],
+    })
+    write_json(cases / "h2f_demo.json", case("h2f_demo", [
+        item("h2f_ok", "hole_to_face", parts=["housing"], axis="+x", to=["housing"], to_face="-z", select="nearest", value=4.8, tol=0.2),
+        item("h2f_bad", "hole_to_face", parts=["housing"], axis="+x", to=["housing"], to_face="-z", select="nearest", value=6.0, tol=0.2),
+        item("span_ok", "solid_span", parts=["pins"], direction="+x", count=5, value=15.84, tol=0.2),
+        item("span_bad", "solid_span", parts=["pins"], direction="+x", count=5, value=12.0, tol=0.2),
+    ]))
+    res = score(run, cases, "--include-drafts")
+    assert res.returncode == 0, res.stderr
+    h2f_rep = json.loads((run / "results.json").read_text(encoding="utf-8"))
+    st_map = {it["id"]: it["status"] for it in h2f_rep["cases"][0]["items"]}
+    assert st_map == {"h2f_ok": "pass", "h2f_bad": "fail", "span_ok": "pass", "span_bad": "fail"}
+
+
+
+

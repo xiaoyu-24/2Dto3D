@@ -13,6 +13,7 @@ x-backend: &backend
     DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
     DEEPSEEK_PROTOCOL: ${DEEPSEEK_PROTOCOL:-anthropic}
     READING_PIPELINE_MODE: ${READING_PIPELINE_MODE:-gate}
+    NEW_MEASURES_MODE: ${NEW_MEASURES_MODE:-shadow}
     TASK_CONCURRENCY_LIMIT: ${TASK_CONCURRENCY_LIMIT:-4}
   init: true
 services:
@@ -68,6 +69,7 @@ services:
     environment:
       CAD_MAX_JOBS: ${CAD_MAX_JOBS:-2}
       CAD_QUEUE_WAIT_SECONDS: ${CAD_QUEUE_WAIT_SECONDS:-180}
+      NEW_MEASURES_MODE: ${NEW_MEASURES_MODE:-shadow}
     networks: [cad_internal]
     read_only: true
     init: true
