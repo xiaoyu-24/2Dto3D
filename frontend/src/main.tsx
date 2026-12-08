@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { api, ApiError } from './api';
 import { AccessControlPanel } from './AccessControlPanel';
 import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './ModelConfigPanel';
+import { SystemConfigPanel } from './SystemConfigPanel';
 import { ChangePasswordModal, ForcePasswordChangeModal, type AuthUser } from './PasswordModal';
 import { PreviewModal } from './PreviewModal';
 import type { PreviewOpenOptions } from './reviewLinkage';
@@ -32,7 +33,7 @@ import './style.css';
 
 type User = AuthUser;
 type Receipt = { task_id: number; reused: boolean; message: string };
-type WorkspaceTab = 'workbench' | 'upload' | 'versions' | 'model' | 'access';
+type WorkspaceTab = 'workbench' | 'upload' | 'versions' | 'model' | 'access' | 'system';
 
 const ROLE_TEXT: Record<string, string> = {
   admin: '管理员',
@@ -381,6 +382,9 @@ function Workspace({
       setActiveTab('workbench');
     }
     if (!canManageAccess && activeTab === 'access') {
+      setActiveTab('workbench');
+    }
+    if (!isAdmin && activeTab === 'system') {
       setActiveTab('workbench');
     }
   }, [canWrite, isAdmin, canManageAccess, activeTab]);
@@ -1086,6 +1090,7 @@ function Workspace({
     versions: '3D 成品库',
     model: '模型供应商',
     access: '用户与权限',
+    system: '系统配置',
   };
 
   const pickerDisabled = uploadBusy || batchesLoading;
@@ -1205,6 +1210,28 @@ function Workspace({
                 <path d="M10.4 9.7c1.6.2 2.9 1.2 3.4 3.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
               </svg>
               <span className="nav-label">用户与权限</span>
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              type="button"
+              className={`nav-button ${activeTab === 'system' ? 'active' : ''}`}
+              data-tooltip="系统配置"
+              data-testid="nav-system-config"
+              title={railExpanded ? undefined : '系统配置'}
+              aria-label="系统配置"
+              onClick={() => setActiveTab('system')}
+            >
+              <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="2.2" stroke="currentColor" strokeWidth="1.4" />
+                <path
+                  d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <span className="nav-label">系统配置</span>
             </button>
           )}
         </nav>
@@ -1360,6 +1387,18 @@ function Workspace({
                 用户与权限
               </button>
             )}
+            {isAdmin && (
+              <button
+                type="button"
+                className={`mobile-nav-item ${activeTab === 'system' ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveTab('system');
+                  setMobileNavOpen(false);
+                }}
+              >
+                系统配置
+              </button>
+            )}
           </nav>
         )}
 
@@ -1379,7 +1418,9 @@ function Workspace({
             activeTab === 'workbench' || activeTab === 'upload' ? 'content-workbench' : ''
           }`}
         >
-          {activeTab === 'access' && canManageAccess ? (
+          {activeTab === 'system' && isAdmin ? (
+            <SystemConfigPanel />
+          ) : activeTab === 'access' && canManageAccess ? (
             <AccessControlPanel
               currentUser={user}
               onUsersChanged={() => {
