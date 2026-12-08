@@ -2,17 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
 import {
-  formatExpectedWithTol,
   formatNum,
-  getSourceBadgeMeta,
+  needsHumanJudgment,
   normalizeBbox,
   parseAttachmentRef,
   resolveItemPartIds,
-  VERIFY_STATUS_META,
   type IndependentVerification,
   type IndependentVerifyItem,
   type PartResolveResult,
 } from './reviewLinkage';
+import { PreviewGroupedRows, type ReviewFilterMode } from './ManualItemGroups';
 import type { Version } from './Versions';
 
 type DrawingCheck = {
@@ -57,7 +56,7 @@ type VersionDrawingResponse = {
   } | null;
 };
 
-type CheckFilter = 'all' | 'issues' | 'manual' | 'pass';
+type CheckFilter = ReviewFilterMode;
 
 type HighlightResultState = {
   requestId?: string;
@@ -366,8 +365,11 @@ export function PreviewModal({
     return [];
   }, [viewerReady, viewerPartIds, drawingData]);
 
+  const judgmentCount = useMemo(() => ivItems.filter(needsHumanJudgment).length, [ivItems]);
+
   const filteredIvItems = useMemo(() => {
     if (checkFilter === 'all') return ivItems;
+    if (checkFilter === 'judgment') return ivItems.filter(needsHumanJudgment);
     if (checkFilter === 'issues') {
       return ivItems.filter((it) => it.status === 'verified_fail' || it.status === 'unmatched');
     }
@@ -545,9 +547,18 @@ export function PreviewModal({
                 <button
                   type="button"
                   className={`preview-filter-chip ${checkFilter === 'all' ? 'is-active' : ''}`}
+                  data-testid="preview-filter-all"
                   onClick={() => setCheckFilter('all')}
                 >
                   全部 ({ivItems.length})
+                </button>
+                <button
+                  type="button"
+                  className={`preview-filter-chip ${checkFilter === 'judgment' ? 'is-active' : ''}`}
+                  data-testid="preview-filter-judgment"
+                  onClick={() => setCheckFilter('judgment')}
+                >
+                  只看需要我判断的 ({judgmentCount})
                 </button>
                 <button
                   type="button"
@@ -631,84 +642,12 @@ export function PreviewModal({
                 </tr>
               </thead>
               <tbody>
-                {filteredIvItems.map((it) => {
-                  const st = VERIFY_STATUS_META[it.status] || {
-                    label: it.status,
-                    pillCls: 'is-muted',
-                    statusCls: '',
-                  };
-                  const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
-                  const resolved = resolveItemPartIds(it, availablePartIds);
-                  const isSelected = selectedItemId === it.id;
-                  const reasonText = (it.detail || it.reason || '').trim();
-                  const partDisplay =
-                    resolved.kind === 'parts'
-                      ? resolved.partIds.join(', ')
-                      : resolved.kind === 'whole'
-                        ? '整机 (*)'
-                        : '无可靠零件对应';
-                  return (
-                    <tr
-                      key={it.id}
-                      data-testid={`review-item-row-${it.id}`}
-                      tabIndex={0}
-                      className={`preview-review-row ${isSelected ? 'is-selected' : ''} ${
-                        it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-issue' : ''
-                      }`}
-                      onClick={() => handleSelectReviewItem(it)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          handleSelectReviewItem(it);
-                        }
-                      }}
-                    >
-                      <td>
-                        <div className="preview-item-cell">
-                          <code className="mono">{it.id}</code>
-                          <span>{it.desc}</span>
-                          <span className="preview-page-tag mono">
-                            {srcMeta.kind === 'user_supplied'
-                              ? it.ref === 'notes'
-                                ? '用户描述'
-                                : it.ref?.startsWith('attachment:')
-                                  ? `附件${it.ref.slice('attachment:'.length)}`
-                                  : '用户资料'
-                              : `P${it.page || 1}`}
-                          </span>
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          className={`detail-source-badge ${srcMeta.cls}`}
-                          data-source-kind={srcMeta.kind}
-                        >
-                          {srcMeta.label}
-                        </span>
-                      </td>
-                      <td className="mono num">{formatExpectedWithTol(it.expected, it.tol)}</td>
-                      <td className="mono num">
-                        {it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}
-                      </td>
-                      <td className={resolved.kind === 'none' ? 'preview-unmapped-part' : 'mono'}>
-                        {partDisplay}
-                      </td>
-                      <td>
-                        <div className="preview-status-cell">
-                          <span className={`preview-check-pill ${st.pillCls}`}>{st.label}</span>
-                          {reasonText && <span className="preview-reason-text">{reasonText}</span>}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {filteredIvItems.length === 0 && (
-                  <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', color: '#9fb0c7', padding: '12px' }}>
-                      当前筛选条件下无检查项。
-                    </td>
-                  </tr>
-                )}
+                <PreviewGroupedRows
+                  items={filteredIvItems}
+                  availablePartIds={availablePartIds}
+                  selectedItemId={selectedItemId}
+                  onSelect={handleSelectReviewItem}
+                />
               </tbody>
             </table>
           </div>

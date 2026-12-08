@@ -8,7 +8,11 @@ from typing import Any, Callable
 
 from app.deepseek_client import DeepSeekAPIError
 from app.drawing_input import PreparedAttachment, PreparedDrawing, encode_vision_image
-from app.reading_spec import format_reading_spec_for_modeling, normalize_and_validate_reading_spec
+from app.reading_spec import (
+    classify_manual_category,
+    format_reading_spec_for_modeling,
+    normalize_and_validate_reading_spec,
+)
 
 MAX_ZOOMS = 4
 
@@ -246,11 +250,30 @@ SUBMIT_READING_SPEC_TOOL = {
                         "unit": {"type": "string"},
                         "measure": {
                             "type": "string",
-                            "enum": ["extent", "single_solid_extent", "count", "pitch", "exists", "touch", "manual", "not_applicable"],
+                            "enum": [
+                                "extent",
+                                "single_solid_extent",
+                                "count",
+                                "pitch",
+                                "exists",
+                                "touch",
+                                "face_offset",
+                                "gap",
+                                "hole_diameter",
+                                "hole_pitch",
+                                "manual",
+                                "not_applicable",
+                            ],
                         },
                         "rank": {"type": ["string", "null"], "enum": ["min", "mid", "max", None]},
                         "of": {},
+                        "of_face": {"type": ["string", "null"], "enum": ["+x", "-x", "+y", "-y", "+z", "-z", None]},
                         "to": {},
+                        "to_face": {"type": ["string", "null"], "enum": ["+x", "-x", "+y", "-y", "+z", "-z", None]},
+                        "axis": {"type": ["string", "null"], "enum": ["x", "y", "z", None]},
+                        "mode": {"type": ["string", "null"], "enum": ["adjacent", "span", None]},
+                        "direction": {"type": ["string", "null"], "enum": ["x", "y", "z", None]},
+                        "count": {"type": ["integer", "null"], "minimum": 1},
                         "source": {"type": "string", "enum": ["drawing", "user_confirmed", "user_supplied", "inferred"]},
                         "ref": {"type": "string", "description": "当 source='user_supplied' 时填 'notes' 或 'attachment:<n>'"},
                         "page": {"type": "integer", "minimum": 1},
@@ -258,11 +281,33 @@ SUBMIT_READING_SPEC_TOOL = {
                         "segment_ids": {"type": "array", "items": {"type": "string"}},
                         "critical": {"type": "boolean"},
                         "reason": {"type": "string"},
+                        "manual_category": {
+                            "type": ["string", "null"],
+                            "enum": ["geometry", "wiring", "test", "compliance", "revision", "other", None],
+                            "description": "当 measure='manual' 时必填或由平台兜底：geometry(几何疑点)/wiring(接线与针位)/test(试验与电性能)/compliance(材料合规与包装)/revision(版本与标题栏)/other(其他)",
+                        },
                     },
                     "required": ["id", "desc", "measure"],
                 },
             },
-            "technical_notes": {"type": "array", "items": {"type": "object"}},
+            "technical_notes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "page": {"type": "integer", "minimum": 1},
+                        "bbox": {"type": ["array", "null"]},
+                        "status_hint": {"type": "string", "enum": ["manual_required", "not_applicable"]},
+                        "reason": {"type": "string"},
+                        "manual_category": {
+                            "type": ["string", "null"],
+                            "enum": ["geometry", "wiring", "test", "compliance", "revision", "other", None],
+                        },
+                    },
+                },
+            },
             "variant_selection": {
                 "type": "object",
                 "properties": {
@@ -294,13 +339,17 @@ READING_SYSTEM_PROMPT = (
     + STANDARD_PART_ID_VOCABULARY
     + """
 2. 提取关键几何与技术要求 `dimensions`（并尽量标出原图归一化 `[left, top, right, bottom]` 坐标框 `bbox`）：
-   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触可靠测量的关键尺寸才设 `measure` 为 `extent`/`single_solid_extent`/`count`/`pitch`/`exists`/`touch`；
+   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触或 4 类扩展几何（`face_offset`/`gap`/`hole_diameter`/`hole_pitch`）可靠测量的关键尺寸才设对应自动 `measure`：
+     - `face_offset`：两个具体零件包围盒指定面沿同一轴向的坐标差（必填 `of`、`of_face`、`to`、`to_face`，面取 `±x/±y/±z` 且同轴，如两壳体相向出线端面间距或针尖至安装基面伸出量）；
+     - `gap`：两个具体零件 BRep 间的精确最小净间隙（必填 `of`、`to`）；
+     - `hole_diameter`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔直径（可选 `count` 指定孔数，如安装通孔或中心孔直径；推荐 PCB 孔径若未建 PCB 实体仍用 `manual`）；
+     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）。
    - **区分 `extent` 与 `single_solid_extent` 及必选 `rank`**：`extent` 仅用于单实体零件或整组合成外部包络范围；当 `pins`/`terminals`/`contacts` 等**多实体阵列部件**标的是“单个实体长度/直径”而非整组排布总跨度时，必须设 `measure="single_solid_extent"`！`extent` 与 `single_solid_extent` 都**必须**显式指定 `rank`（`"min"` / `"mid"` / `"max"`），无法确定主次轴请改为 `measure="manual"`。
-   - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸填对应单个 `part_id` 字符串；切勿把对象字典传入 `of`。
-   - **严格限制 `pitch` 适用范围**：`pitch` 仅用于至少 2 个独立实体部件的最小中心距（`expected_solids >= 2`）；单实体内部孔距、槽距或局部特征距必须设为 `measure="manual"`。
-   - 复杂倒角/圆角/配合/孔径局部特征请设为 `manual`；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
+   - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸与 4 类扩展测量填对应具体 `part_id` 字符串；切勿把对象字典传入 `of`。
+   - **严格限制 `pitch` 适用范围**：`pitch` 仅用于至少 2 个独立实体部件的最小中心距（`expected_solids >= 2`）；单实体内部圆孔距请使用 `hole_pitch`（仅槽距或非圆局部特征距设 `manual`）。
+   - 复杂倒角/圆角/配合/非实体参考尺寸请设为 `manual` 并标注 `manual_category`（`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
-3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因）。
+3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因，并标注 `manual_category`：`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）。
 4. **用户补充资料（描述与附件）出处与冲突优先级**：
    - 优先级固定为：**用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 常识推断**；
    - 凡采用用户描述或补充附件中的料号、部件或尺寸，该条目必须设 `source="user_supplied"` 并填写 `ref`（来自描述填 `"notes"`，来自第 n 个附件填 `"attachment:<n>"`，例如 `"attachment:1"`），**严禁**将用户资料项标成 `source="drawing"`；
@@ -319,6 +368,70 @@ def _clean_part_number(candidate: str | None, fallback: str) -> str:
     raw = (candidate or "").strip() or fallback
     clean = re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]+", "-", raw).strip("-")
     return (clean or "PART")[:140]
+
+
+_NON_GEOMETRY_MANUAL_CATEGORIES = frozenset({"test", "compliance", "revision"})
+_MANUAL_CATEGORY_LABELS = {
+    "geometry": "几何疑点",
+    "wiring": "接线与针位",
+    "test": "试验与电性能",
+    "compliance": "材料合规与包装",
+    "revision": "版本与标题栏",
+    "other": "其他人工项",
+}
+
+
+def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
+    """Render grouped manual_required items for acceptance report (display only; counts unchanged)."""
+    manual_rows = [row for row in (iv.get("items") or []) if isinstance(row, dict) and row.get("status") == "manual_required"]
+    if not manual_rows:
+        return []
+    buckets: dict[str, list[dict[str, Any]]] = {
+        "geometry": [],
+        "wiring": [],
+        "other": [],
+        "non_geometry": [],
+    }
+    for row in manual_rows:
+        cat = classify_manual_category(
+            row.get("manual_category"),
+            str(row.get("desc") or ""),
+            str(row.get("reason") or row.get("detail") or ""),
+            is_dimension=bool(row.get("expected") is not None or row.get("of")),
+            value=row.get("expected"),
+        )
+        item_copy = {**row, "_cat": cat}
+        if cat in _NON_GEOMETRY_MANUAL_CATEGORIES:
+            buckets["non_geometry"].append(item_copy)
+        else:
+            buckets[cat].append(item_copy)
+
+    out = [
+        "",
+        f"### 人工核对项分组（共 {len(manual_rows)} 项，均保持 `manual_required`，不计入自动通过率分母）",
+    ]
+    sections = [
+        ("geometry", "几何疑点"),
+        ("wiring", "接线与针位"),
+        ("other", "其他人工项"),
+        ("non_geometry", "非 3D 几何范畴（试验/合规/版本）"),
+    ]
+    for key, title in sections:
+        group = buckets[key]
+        if not group:
+            continue
+        out.append("")
+        if key == "non_geometry":
+            out.append(f"#### 非 3D 几何范畴（{len(group)} 项 · 试验/合规/版本）")
+        else:
+            out.append(f"#### {title}（{len(group)} 项）")
+        out.append("")
+        for row in group:
+            cat_tag = f"[{_MANUAL_CATEGORY_LABELS.get(row['_cat'], row['_cat'])}] " if key == "non_geometry" else ""
+            reason = str(row.get("reason") or row.get("detail") or "").strip()
+            suffix = f"（{reason}）" if reason else ""
+            out.append(f"- {cat_tag}`{row.get('id')}` {row.get('desc') or ''}{suffix}")
+    return out
 
 
 def render_acceptance_report(
@@ -560,6 +673,7 @@ def render_acceptance_report(
                 f"{row.get('expected') if row.get('expected') is not None else '—'} | "
                 f"{row.get('measured') if row.get('measured') is not None else '—'} | `{row.get('status')}` |"
             )
+        lines.extend(_render_manual_item_groups(iv))
 
     labels = validation.get("part_labels") or {}
     triangles = validation.get("triangles_by_part") or {}

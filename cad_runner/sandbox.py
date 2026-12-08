@@ -112,7 +112,7 @@ def _clean_env(work: Path) -> dict[str, str]:
         "TEMP": str(work),
         "TMP": str(work),
     }
-    for key in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH", "OMP_NUM_THREADS"):
+    for key in ("PATH", "SYSTEMROOT", "WINDIR", "LD_LIBRARY_PATH", "OMP_NUM_THREADS", "NEW_MEASURES_MODE"):
         if key in os.environ:
             env[key] = os.environ[key]
     return env
@@ -127,6 +127,7 @@ def run_cad_job(
     expected_part_manifest: dict[str, Any] | None = None,
     reading_spec: dict[str, Any] | None = None,
     independent_verify_mode: str = "shadow",
+    new_measures_mode: str | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     try:
@@ -159,6 +160,8 @@ def run_cad_job(
             spec_file.write_text(json.dumps(reading_spec, ensure_ascii=False), encoding="utf-8")
             mode = independent_verify_mode if independent_verify_mode in ("shadow", "gate") else "shadow"
             cmd.extend(["--reading-spec", str(spec_file), "--verify-mode", mode])
+            if new_measures_mode in ("shadow", "gate"):
+                cmd.extend(["--new-measures-mode", new_measures_mode])
         try:
             proc = subprocess.run(
                 cmd,

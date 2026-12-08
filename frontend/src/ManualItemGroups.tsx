@@ -1,0 +1,512 @@
+import { useMemo, useState } from 'react';
+import {
+  formatExpectedWithTol,
+  formatNum,
+  getSourceBadgeMeta,
+  MANUAL_CATEGORY_META,
+  needsHumanJudgment,
+  partitionReviewItems,
+  resolveItemPartIds,
+  resolveManualCategory,
+  VERIFY_STATUS_META,
+  type IndependentVerifyItem,
+} from './reviewLinkage';
+
+export type ReviewFilterMode = 'all' | 'judgment' | 'issues' | 'manual' | 'pass';
+
+type DetailVerifyItemsViewProps = {
+  items: IndependentVerifyItem[];
+  hasImages: boolean;
+  hasHtml: boolean;
+  onLocate: (item: IndependentVerifyItem) => void;
+  onLink3D: (item: IndependentVerifyItem) => void;
+};
+
+function renderDetailRows(
+  rows: IndependentVerifyItem[],
+  opts: {
+    hasImages: boolean;
+    hasHtml: boolean;
+    showCategoryTag?: boolean;
+    onLocate: (item: IndependentVerifyItem) => void;
+    onLink3D: (item: IndependentVerifyItem) => void;
+  },
+) {
+  return rows.map((it) => {
+    const st = VERIFY_STATUS_META[it.status] || { label: it.status, pillCls: 'is-muted', statusCls: '' };
+    const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
+    const targetTxt = Array.isArray(it.of) ? it.of.join(', ') : (it.of || '无可靠零件对应');
+    const reasonText = (it.detail || it.reason || '').trim();
+    const confLabel =
+      srcMeta.kind === 'user_supplied'
+        ? it.ref === 'notes'
+          ? '用户描述'
+          : it.ref?.startsWith('attachment:')
+            ? `附件 ${it.ref.slice('attachment:'.length)}`
+            : '用户资料'
+        : `P${it.page || 1} · ${it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测'}`;
+    const catMeta = it.status === 'manual_required' ? MANUAL_CATEGORY_META[resolveManualCategory(it)] : null;
+    return (
+      <tr
+        key={it.id}
+        data-testid={`detail-iv-row-${it.id}`}
+        className={it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-fail' : ''}
+      >
+        <td>
+          <code className="mono">{it.id}</code> <strong>{it.desc}</strong>
+          {it.shadow && <span className="manual-shadow-pill">观测</span>}
+          {opts.showCategoryTag && catMeta && (
+            <span className={`manual-cat-pill ${catMeta.cls}`}>{catMeta.label}</span>
+          )}
+        </td>
+        <td>
+          <span className={`detail-source-badge ${srcMeta.cls}`} data-source-kind={srcMeta.kind}>
+            {srcMeta.label}
+          </span>
+        </td>
+        <td className="mono">{confLabel}</td>
+        <td className={it.of ? 'mono' : 'muted'}>{targetTxt}</td>
+        <td className="num-col mono">{formatExpectedWithTol(it.expected, it.tol)}</td>
+        <td className="num-col mono">
+          {it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}
+        </td>
+        <td>
+          <div className="detail-iv-status">
+            <span className={`status ${st.statusCls}`}>{st.label}</span>
+            {reasonText && <span className="detail-iv-reason">{reasonText}</span>}
+          </div>
+        </td>
+        <td>
+          <div className="detail-iv-actions">
+            <button
+              type="button"
+              className="secondary btn-sm"
+              data-testid={`detail-locate-${it.id}`}
+              disabled={!opts.hasImages && srcMeta.kind !== 'user_supplied'}
+              onClick={() => opts.onLocate(it)}
+            >
+              定位原图
+            </button>
+            {opts.hasHtml && (
+              <button
+                type="button"
+                className="secondary btn-sm"
+                data-testid={`detail-link3d-${it.id}`}
+                onClick={() => opts.onLink3D(it)}
+              >
+                3D 联动
+              </button>
+            )}
+          </div>
+        </td>
+      </tr>
+    );
+  });
+}
+
+function DetailTable({
+  rows,
+  hasImages,
+  hasHtml,
+  showCategoryTag,
+  onLocate,
+  onLink3D,
+}: {
+  rows: IndependentVerifyItem[];
+  hasImages: boolean;
+  hasHtml: boolean;
+  showCategoryTag?: boolean;
+  onLocate: (item: IndependentVerifyItem) => void;
+  onLink3D: (item: IndependentVerifyItem) => void;
+}) {
+  return (
+    <div className="table-scroll">
+      <table className="val-table">
+        <thead>
+          <tr>
+            <th>检查项</th>
+            <th>出处</th>
+            <th>页码 / 置信度</th>
+            <th>目标零件</th>
+            <th className="num-col">期望与公差</th>
+            <th className="num-col">实测</th>
+            <th>结论与原因</th>
+            <th>联动</th>
+          </tr>
+        </thead>
+        <tbody>
+          {renderDetailRows(rows, { hasImages, hasHtml, showCategoryTag, onLocate, onLink3D })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+export function DetailVerifyItemsView({
+  items,
+  hasImages,
+  hasHtml,
+  onLocate,
+  onLink3D,
+}: DetailVerifyItemsViewProps) {
+  const [filter, setFilter] = useState<ReviewFilterMode>('all');
+  const [geometryOpen, setGeometryOpen] = useState(true);
+  const [wiringOtherOpen, setWiringOtherOpen] = useState(true);
+  const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
+
+  const stats = useMemo(() => {
+    let issues = 0;
+    let manual = 0;
+    let pass = 0;
+    let judgment = 0;
+    for (const it of items) {
+      if (it.status === 'verified_fail' || it.status === 'unmatched') issues += 1;
+      if (it.status === 'manual_required') manual += 1;
+      if (it.status === 'verified_pass') pass += 1;
+      if (needsHumanJudgment(it)) judgment += 1;
+    }
+    return { issues, manual, pass, judgment };
+  }, [items]);
+
+  const filtered = useMemo(() => {
+    if (filter === 'all') return items;
+    if (filter === 'judgment') return items.filter(needsHumanJudgment);
+    if (filter === 'issues') return items.filter((it) => it.status === 'verified_fail' || it.status === 'unmatched');
+    if (filter === 'manual') return items.filter((it) => it.status === 'manual_required');
+    return items.filter((it) => it.status === 'verified_pass');
+  }, [items, filter]);
+
+  const groups = useMemo(() => partitionReviewItems(filtered), [filtered]);
+  const hasManualGroups =
+    groups.geometryManual.length > 0 ||
+    groups.wiringOtherManual.length > 0 ||
+    groups.nonGeometryManual.length > 0;
+
+  return (
+    <div className="detail-iv-grouped" data-testid="detail-iv-grouped">
+      <div className="detail-iv-filterbar" role="group" aria-label="校验项筛选">
+        <button
+          type="button"
+          className={`detail-filter-chip ${filter === 'all' ? 'is-active' : ''}`}
+          data-testid="detail-filter-all"
+          onClick={() => setFilter('all')}
+        >
+          全部 ({items.length})
+        </button>
+        <button
+          type="button"
+          className={`detail-filter-chip ${filter === 'judgment' ? 'is-active' : ''}`}
+          data-testid="detail-filter-judgment"
+          onClick={() => setFilter('judgment')}
+        >
+          只看需要我判断的 ({stats.judgment})
+        </button>
+        <button
+          type="button"
+          className={`detail-filter-chip ${filter === 'issues' ? 'is-active' : ''}`}
+          data-testid="detail-filter-issues"
+          onClick={() => setFilter('issues')}
+        >
+          异常 ({stats.issues})
+        </button>
+        <button
+          type="button"
+          className={`detail-filter-chip ${filter === 'manual' ? 'is-active' : ''}`}
+          data-testid="detail-filter-manual"
+          onClick={() => setFilter('manual')}
+        >
+          人工 ({stats.manual})
+        </button>
+        <button
+          type="button"
+          className={`detail-filter-chip ${filter === 'pass' ? 'is-active' : ''}`}
+          data-testid="detail-filter-pass"
+          onClick={() => setFilter('pass')}
+        >
+          通过 ({stats.pass})
+        </button>
+      </div>
+
+      {filtered.length === 0 ? (
+        <p className="muted" style={{ padding: '12px 0' }}>
+          当前筛选条件下无检查项。
+        </p>
+      ) : (
+        <div className="manual-groups-stack">
+          {groups.autoItems.length > 0 && (
+            <div className="manual-group-block" data-testid="detail-group-auto">
+              {hasManualGroups && (
+                <div className="manual-group-static-head">
+                  <span>自动校验项（{groups.autoItems.length} 项）</span>
+                </div>
+              )}
+              <DetailTable
+                rows={groups.autoItems}
+                hasImages={hasImages}
+                hasHtml={hasHtml}
+                onLocate={onLocate}
+                onLink3D={onLink3D}
+              />
+            </div>
+          )}
+
+          {groups.geometryManual.length > 0 && (
+            <div className="manual-group-block is-geometry" data-testid="manual-group-geometry">
+              <button
+                type="button"
+                className="manual-group-toggle"
+                aria-expanded={geometryOpen}
+                data-testid="manual-group-geometry-toggle"
+                onClick={() => setGeometryOpen((v) => !v)}
+              >
+                <span className="manual-group-caret">{geometryOpen ? '▾' : '▸'}</span>
+                <strong>几何疑点（{groups.geometryManual.length} 项）</strong>
+                <span className="manual-group-hint">需优先核对的局部几何与标注</span>
+              </button>
+              {geometryOpen && (
+                <div data-testid="manual-group-geometry-body">
+                  <DetailTable
+                    rows={groups.geometryManual}
+                    hasImages={hasImages}
+                    hasHtml={hasHtml}
+                    onLocate={onLocate}
+                    onLink3D={onLink3D}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {groups.wiringOtherManual.length > 0 && (
+            <div className="manual-group-block" data-testid="manual-group-wiring-other">
+              <button
+                type="button"
+                className="manual-group-toggle"
+                aria-expanded={wiringOtherOpen}
+                data-testid="manual-group-wiring-other-toggle"
+                onClick={() => setWiringOtherOpen((v) => !v)}
+              >
+                <span className="manual-group-caret">{wiringOtherOpen ? '▾' : '▸'}</span>
+                <strong>接线与针位 / 其他人工项（{groups.wiringOtherManual.length} 项）</strong>
+              </button>
+              {wiringOtherOpen && (
+                <div data-testid="manual-group-wiring-other-body">
+                  <DetailTable
+                    rows={groups.wiringOtherManual}
+                    hasImages={hasImages}
+                    hasHtml={hasHtml}
+                    showCategoryTag
+                    onLocate={onLocate}
+                    onLink3D={onLink3D}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {groups.nonGeometryManual.length > 0 && (
+            <div className="manual-group-block is-non-geometry" data-testid="manual-group-non-geometry">
+              <button
+                type="button"
+                className="manual-group-toggle"
+                aria-expanded={nonGeometryOpen}
+                data-testid="manual-group-non-geometry-toggle"
+                onClick={() => setNonGeometryOpen((v) => !v)}
+              >
+                <span className="manual-group-caret">{nonGeometryOpen ? '▾' : '▸'}</span>
+                <strong>非 3D 几何范畴（{groups.nonGeometryManual.length} 项）</strong>
+                <span className="manual-group-hint">
+                  试验 / 合规 / 版本类人工项（仍保持 manual_required，不计入自动通过率分母）
+                </span>
+              </button>
+              {nonGeometryOpen && (
+                <div data-testid="manual-group-non-geometry-body">
+                  <DetailTable
+                    rows={groups.nonGeometryManual}
+                    hasImages={hasImages}
+                    hasHtml={hasHtml}
+                    showCategoryTag
+                    onLocate={onLocate}
+                    onLink3D={onLink3D}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type PreviewGroupedRowsProps = {
+  items: IndependentVerifyItem[];
+  availablePartIds: string[];
+  selectedItemId: string | null;
+  onSelect: (item: IndependentVerifyItem) => void;
+};
+
+export function PreviewGroupedRows({
+  items,
+  availablePartIds,
+  selectedItemId,
+  onSelect,
+}: PreviewGroupedRowsProps) {
+  const [geometryOpen, setGeometryOpen] = useState(true);
+  const [wiringOtherOpen, setWiringOtherOpen] = useState(true);
+  const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
+
+  const groups = useMemo(() => partitionReviewItems(items), [items]);
+
+  const renderRow = (it: IndependentVerifyItem, showCatTag: boolean) => {
+    const st = VERIFY_STATUS_META[it.status] || {
+      label: it.status,
+      pillCls: 'is-muted',
+      statusCls: '',
+    };
+    const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
+    const resolved = resolveItemPartIds(it, availablePartIds);
+    const isSelected = selectedItemId === it.id;
+    const reasonText = (it.detail || it.reason || '').trim();
+    const partDisplay =
+      resolved.kind === 'parts'
+        ? resolved.partIds.join(', ')
+        : resolved.kind === 'whole'
+          ? '整机 (*)'
+          : '无可靠零件对应';
+    const catMeta = showCatTag && it.status === 'manual_required'
+      ? MANUAL_CATEGORY_META[resolveManualCategory(it)]
+      : null;
+
+    return (
+      <tr
+        key={it.id}
+        data-testid={`review-item-row-${it.id}`}
+        tabIndex={0}
+        className={`preview-review-row ${isSelected ? 'is-selected' : ''} ${
+          it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-issue' : ''
+        }`}
+        onClick={() => onSelect(it)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onSelect(it);
+          }
+        }}
+      >
+        <td>
+          <div className="preview-item-cell">
+            <code className="mono">{it.id}</code>
+            <span>{it.desc}</span>
+            {it.shadow && <span className="manual-shadow-pill is-dark">观测</span>}
+            {catMeta && <span className={`manual-cat-pill is-dark ${catMeta.cls}`}>{catMeta.label}</span>}
+            <span className="preview-page-tag mono">
+              {srcMeta.kind === 'user_supplied'
+                ? it.ref === 'notes'
+                  ? '用户描述'
+                  : it.ref?.startsWith('attachment:')
+                    ? `附件${it.ref.slice('attachment:'.length)}`
+                    : '用户资料'
+                : `P${it.page || 1}`}
+            </span>
+          </div>
+        </td>
+        <td>
+          <span className={`detail-source-badge ${srcMeta.cls}`} data-source-kind={srcMeta.kind}>
+            {srcMeta.label}
+          </span>
+        </td>
+        <td className="mono num">{formatExpectedWithTol(it.expected, it.tol)}</td>
+        <td className="mono num">
+          {it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}
+        </td>
+        <td className={resolved.kind === 'none' ? 'preview-unmapped-part' : 'mono'}>
+          {partDisplay}
+        </td>
+        <td>
+          <div className="preview-status-cell">
+            <span className={`preview-check-pill ${st.pillCls}`}>{st.label}</span>
+            {reasonText && <span className="preview-reason-text">{reasonText}</span>}
+          </div>
+        </td>
+      </tr>
+    );
+  };
+
+  if (items.length === 0) {
+    return (
+      <tr>
+        <td colSpan={6} style={{ textAlign: 'center', color: '#9fb0c7', padding: '12px' }}>
+          当前筛选条件下无检查项。
+        </td>
+      </tr>
+    );
+  }
+
+  return (
+    <>
+      {groups.autoItems.map((it) => renderRow(it, false))}
+
+      {groups.geometryManual.length > 0 && (
+        <>
+          <tr className="preview-group-row is-geometry">
+            <td colSpan={6}>
+              <button
+                type="button"
+                className="preview-group-toggle"
+                aria-expanded={geometryOpen}
+                data-testid="preview-group-geometry-toggle"
+                onClick={() => setGeometryOpen((v) => !v)}
+              >
+                <span>{geometryOpen ? '▾' : '▸'}</span>
+                <strong>几何疑点（{groups.geometryManual.length} 项）</strong>
+              </button>
+            </td>
+          </tr>
+          {geometryOpen && groups.geometryManual.map((it) => renderRow(it, false))}
+        </>
+      )}
+
+      {groups.wiringOtherManual.length > 0 && (
+        <>
+          <tr className="preview-group-row">
+            <td colSpan={6}>
+              <button
+                type="button"
+                className="preview-group-toggle"
+                aria-expanded={wiringOtherOpen}
+                data-testid="preview-group-wiring-other-toggle"
+                onClick={() => setWiringOtherOpen((v) => !v)}
+              >
+                <span>{wiringOtherOpen ? '▾' : '▸'}</span>
+                <strong>接线与针位 / 其他人工项（{groups.wiringOtherManual.length} 项）</strong>
+              </button>
+            </td>
+          </tr>
+          {wiringOtherOpen && groups.wiringOtherManual.map((it) => renderRow(it, true))}
+        </>
+      )}
+
+      {groups.nonGeometryManual.length > 0 && (
+        <>
+          <tr className="preview-group-row is-non-geometry">
+            <td colSpan={6}>
+              <button
+                type="button"
+                className="preview-group-toggle"
+                aria-expanded={nonGeometryOpen}
+                data-testid="preview-group-non-geometry-toggle"
+                onClick={() => setNonGeometryOpen((v) => !v)}
+              >
+                <span>{nonGeometryOpen ? '▾' : '▸'}</span>
+                <strong>非 3D 几何范畴（{groups.nonGeometryManual.length} 项）</strong>
+                <span className="preview-group-hint">试验 / 合规 / 版本</span>
+              </button>
+            </td>
+          </tr>
+          {nonGeometryOpen && groups.nonGeometryManual.map((it) => renderRow(it, true))}
+        </>
+      )}
+    </>
+  );
+}

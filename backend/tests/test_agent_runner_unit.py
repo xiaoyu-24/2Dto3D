@@ -1117,6 +1117,92 @@ def test_acceptance_report_lists_supplements_and_unreviewed_user_items():
     assert "未执行二次盲读" in rep
 
 
+def test_reading_prompt_and_schema_support_four_new_measures_and_manual_category():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+
+    dim_props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["dimensions"]["items"]["properties"]
+    measure_enum = dim_props["measure"]["enum"]
+    for m in ("face_offset", "gap", "hole_diameter", "hole_pitch"):
+        assert m in measure_enum
+        assert m in READING_SYSTEM_PROMPT
+
+    for field in ("of_face", "to_face", "axis", "mode", "count", "direction", "manual_category"):
+        assert field in dim_props
+
+    assert {v for v in dim_props["manual_category"]["enum"] if v is not None} == {
+        "geometry",
+        "wiring",
+        "test",
+        "compliance",
+        "revision",
+        "other",
+    }
+    assert "manual_category" in READING_SYSTEM_PROMPT
+
+
+def test_acceptance_report_groups_manual_items_without_changing_counts_or_denominator():
+    from app.agent_runner import render_acceptance_report
+
+    iv = {
+        "schema": "independent-verify-v1",
+        "mode": "gate",
+        "new_measures_mode": "shadow",
+        "reading_version": 1,
+        "disclaimer": "覆盖率基于已识别标注清单。",
+        "counts": {
+            "total": 8,
+            "verified_pass": 2,
+            "verified_fail": 1,
+            "manual_required": 4,
+            "unmatched": 0,
+            "not_applicable": 1,
+        },
+        "auto_checked_rate": 0.375,
+        "auto_pass_rate": 0.6667,
+        "blocking_failures": 0,
+        "items": [
+            {"id": "D1", "desc": "总长", "measure": "extent", "source": "drawing", "page": 1, "bbox_confidence": "vector_calibrated", "of": "*", "expected": 100.0, "measured": 100.0, "status": "verified_pass"},
+            {"id": "D2", "desc": "端面距", "measure": "face_offset", "source": "drawing", "page": 1, "bbox_confidence": "vector_calibrated", "of": "p1", "expected": 45.0, "measured": 45.0, "status": "verified_pass", "shadow": True},
+            {"id": "D3", "desc": "孔径", "measure": "hole_diameter", "source": "drawing", "page": 1, "bbox_confidence": "vector_calibrated", "of": "plate", "expected": 6.0, "measured": 7.0, "status": "verified_fail", "shadow": True},
+            {"id": "D4", "desc": "针尖至安装面", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": "pins", "expected": 3.5, "measured": None, "status": "manual_required", "manual_category": "geometry", "reason": "局部几何细节"},
+            {"id": "N1", "desc": "1→1 2→2 线序", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": None, "expected": None, "measured": None, "status": "manual_required", "manual_category": "wiring", "reason": "核对线序"},
+            {"id": "N2", "desc": "中性盐雾12H", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": None, "expected": None, "measured": None, "status": "manual_required", "manual_category": "test", "reason": "试验报告"},
+            {"id": "N3", "desc": "符合RoHS2.0", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": None, "expected": None, "measured": None, "status": "manual_required", "manual_category": "compliance", "reason": "环保文件"},
+            {"id": "D5", "desc": "电性能说明", "measure": "not_applicable", "source": "drawing", "page": 1, "bbox_confidence": "not_applicable", "of": None, "expected": None, "measured": None, "status": "not_applicable", "reason": "非几何项"},
+        ],
+    }
+
+    rep = render_acceptance_report(
+        part_number="GRP-01",
+        title="分组报告测试",
+        filename="grp.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation={
+            "solids": 2,
+            "part_labels": {"p1": "壳体"},
+            "triangles_by_part": {"p1": 10},
+            "checks": [{"label": "L", "expected": 100, "measured": 100.0, "tolerance": 0.1}],
+            "independent_verification": iv,
+        },
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+    ).decode("utf-8")
+
+    # Counts and denominator are strictly unchanged
+    assert "自动可测覆盖率：37.5% | 自动项通过率：66.7%" in rep
+    assert "通过 2 / 未通过 1 / 人工确认 4 / 未匹配零件 0 / 不适用 1" in rep
+    # Grouped manual subsections appear
+    assert "### 人工核对项分组（共 4 项，均保持 `manual_required`，不计入自动通过率分母）" in rep
+    assert "几何疑点（1 项）" in rep
+    assert "接线与针位（1 项）" in rep
+    assert "非 3D 几何范畴（2 项" in rep
+    assert "N2" in rep and "N3" in rep and "D4" in rep and "N1" in rep
+
+
+
 
 
 

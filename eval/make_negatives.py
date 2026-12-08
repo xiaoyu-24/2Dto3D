@@ -330,6 +330,118 @@ def _build_synthetic_connector_faults(out_dir: Path, include_base_three: bool) -
         "合成针距偏移负例（-2.5 / 0.0 / 1.5 -> 最小中心距 1.5 mm）",
     )
 
+    # 6. 端面距偏移（期望 P1 +x 至 P2 -x 为 450±5 mm，实际偏移至 410 mm）
+    p1_housing = cq.Solid.makeBox(12.0, 10.0, 8.0, cq.Vector(0.0, -5.0, 0.0))
+    p2_housing = cq.Solid.makeBox(12.0, 10.0, 8.0, cq.Vector(422.0, -5.0, 0.0))  # 422 - 12 = 410 mm
+    bridge_cable = cq.Solid.makeCylinder(1.5, 410.0, cq.Vector(12.0, 0.0, 4.0), cq.Vector(1, 0, 0))
+    offset_assy = _assembly_from_parts(
+        "NEG-FACE-OFFSET-SHIFTED",
+        {
+            "p1_housing": p1_housing,
+            "p2_housing": p2_housing,
+            "cable_jacket": bridge_cable,
+        },
+    )
+    _export_case(
+        out_dir,
+        "neg_face_offset_shifted",
+        offset_assy,
+        {"p1_housing": "P1连接器胶壳", "p2_housing": "P2连接器胶壳", "cable_jacket": "线缆外被"},
+        [
+            {
+                "id": "wire_span",
+                "desc": "端面距偏移负例（期望 P1/P2 相向端面距 450±5 mm，实际 410 mm）",
+                "kind": "face_offset",
+                "parts": ["p1_housing"],
+                "part_ids": ["p1_housing"],
+                "of_face": "+x",
+                "to": ["p2_housing"],
+                "to_part_ids": ["p2_housing"],
+                "to_face": "-x",
+                "value": 450.0,
+                "tol": 5.0,
+                "source": "drawing",
+                "where": "负例注入：P2 端面距缩短 40 mm",
+                "review": dict(REVIEW_META, read_value=450.0),
+            }
+        ],
+        "合成端面距偏移负例（P1 +x=12 到 P2 -x=422，实测 410 mm vs 期望 450±5 mm）",
+    )
+
+    # 7. 孔径错误（法兰板 4 处安装孔期望 Ø6.0±0.1 mm，实际钻成 Ø7.5 mm）
+    wrong_dia_plate = (
+        cq.Workplane("XY")
+        .box(80.0, 50.0, 8.0)
+        .faces(">Z")
+        .workplane()
+        .hole(24.0)
+        .faces(">Z")
+        .workplane()
+        .rect(64.0, 34.0, forConstruction=True)
+        .vertices()
+        .hole(7.5)
+        .val()
+    )
+    dia_assy = _assembly_from_parts("NEG-HOLE-DIAMETER-WRONG", {"flange_plate": wrong_dia_plate})
+    _export_case(
+        out_dir,
+        "neg_hole_diameter_wrong",
+        dia_assy,
+        {"flange_plate": "安装法兰板"},
+        [
+            {
+                "id": "mount_hole_diameter",
+                "desc": "孔径错误负例（期望 4 处安装孔 Ø6.0±0.1 mm，实际 Ø7.5 mm）",
+                "kind": "hole_diameter",
+                "parts": ["flange_plate"],
+                "part_ids": ["flange_plate"],
+                "axis": "z",
+                "count": 4,
+                "value": 6.0,
+                "tol": 0.1,
+                "source": "drawing",
+                "where": "负例注入：4 个安装孔径扩大至 Ø7.5 mm",
+                "review": dict(REVIEW_META, read_value=6.0),
+            }
+        ],
+        "合成安装孔孔径错误负例（期望 Ø6.0±0.1 mm，实际 Ø7.5 mm）",
+    )
+
+    # 8. 孔距错误（5 孔单排板期望相邻孔距 3.96±0.1 mm，末孔偏移 1.0 mm 导致末段孔距 2.96 mm）
+    wrong_pitch_plate = (
+        cq.Workplane("XY")
+        .box(30.0, 10.0, 4.0)
+        .faces(">Z")
+        .workplane()
+        .pushPoints([(-7.92, 0.0), (-3.96, 0.0), (0.0, 0.0), (3.96, 0.0), (6.92, 0.0)])
+        .hole(1.65)
+        .val()
+    )
+    pitch_assy = _assembly_from_parts("NEG-HOLE-PITCH-WRONG", {"pcb_plate": wrong_pitch_plate})
+    _export_case(
+        out_dir,
+        "neg_hole_pitch_wrong",
+        pitch_assy,
+        {"pcb_plate": "单排孔板"},
+        [
+            {
+                "id": "pcb_hole_pitch",
+                "desc": "孔距错误负例（期望相邻孔距 3.96±0.1 mm，末孔左移 1.0 mm 致相邻距 2.96 mm）",
+                "kind": "hole_pitch",
+                "parts": ["pcb_plate"],
+                "part_ids": ["pcb_plate"],
+                "axis": "z",
+                "mode": "adjacent",
+                "value": 3.96,
+                "tol": 0.1,
+                "source": "drawing",
+                "where": "负例注入：末孔位置偏移 1.0 mm",
+                "review": dict(REVIEW_META, read_value=3.96),
+            }
+        ],
+        "合成孔距偏移负例（末孔偏移 1.0 mm -> 实测末段相邻孔距 2.96 mm vs 3.96±0.1 mm）",
+    )
+
 
 def build_negatives(
     out_dir: Path,

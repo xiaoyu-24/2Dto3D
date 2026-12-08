@@ -512,6 +512,7 @@ def build_pair(
     expected_manifest: dict | None = None,
     reading_spec: dict | None = None,
     verify_mode: str = "shadow",
+    new_measures_mode: str | None = None,
 ):
     if destination.exists():
         raise FileExistsError(f"Use a new output directory: {destination}")
@@ -562,6 +563,7 @@ def build_pair(
                 reading_spec,
                 part_manifest=part_manifest,
                 mode=verify_mode,
+                new_measures_mode=new_measures_mode,
             )
             if verify_mode == "gate" and independent_verification["blocking_failures"] > 0:
                 details = "；".join(independent_verification.get("blocking_details") or ["存在失败项"])
@@ -609,6 +611,7 @@ if __name__ == "__main__":
     parser.add_argument("--expected-manifest", type=Path, default=None, help="JSON path of external expected_part_manifest")
     parser.add_argument("--reading-spec", type=Path, default=None, help="JSON path of frozen ReadingSpec")
     parser.add_argument("--verify-mode", choices=("shadow", "gate"), default="shadow")
+    parser.add_argument("--new-measures-mode", choices=("shadow", "gate"), default=None)
     args = parser.parse_args()
     if args.refresh_html:
         print(refresh_html(args.job.resolve(), args.output.resolve()))
@@ -630,5 +633,6 @@ if __name__ == "__main__":
             expected_manifest=ext_manifest,
             reading_spec=r_spec,
             verify_mode=args.verify_mode,
+            new_measures_mode=args.new_measures_mode,
         )
         print(f"{args.output}: {result['solids']} solids, {len(result['checks'])} checks")

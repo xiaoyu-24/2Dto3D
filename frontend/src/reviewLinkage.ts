@@ -1,5 +1,7 @@
 export type ReviewSourceKind = 'drawing' | 'rule' | 'user_confirmed' | 'user_supplied' | 'inferred';
 
+export type ManualCategory = 'geometry' | 'wiring' | 'test' | 'compliance' | 'revision' | 'other';
+
 export type ReviewSourceBadgeMeta = {
   kind: ReviewSourceKind;
   label: string;
@@ -12,11 +14,19 @@ export type IndependentVerifyItem = {
   measure: string;
   rank?: string | null;
   of?: string | string[] | null;
+  of_face?: string | null;
   to?: string | string[] | null;
+  to_face?: string | null;
+  axis?: string | null;
+  mode?: string | null;
+  direction?: string | null;
+  count?: number | null;
   expected?: number | null;
   tol?: number[] | null;
   measured?: number | null;
   status: string;
+  shadow?: boolean;
+  manual_category?: ManualCategory | string | null;
   source: string;
   ref?: string | null;
   rule_version?: string | number | null;
@@ -30,6 +40,7 @@ export type IndependentVerifyItem = {
 export type IndependentVerification = {
   schema: string;
   mode: string;
+  new_measures_mode?: string;
   reading_version: number;
   disclaimer: string;
   part_manifest_diff?: {
@@ -190,4 +201,132 @@ export function formatExpectedWithTol(
   const hiStr = hi >= 0 ? `+${formatNum(hi)}` : `−${formatNum(Math.abs(hi))}`;
   const loStr = lo <= 0 ? `−${formatNum(Math.abs(lo))}` : `+${formatNum(lo)}`;
   return `${expStr} ${hiStr}/${loStr}`;
+}
+
+export const NON_GEOMETRY_MANUAL_CATEGORIES = new Set<ManualCategory>(['test', 'compliance', 'revision']);
+
+export const MANUAL_CATEGORY_META: Record<ManualCategory, { label: string; cls: string }> = {
+  geometry: { label: '几何疑点', cls: 'is-cat-geometry' },
+  wiring: { label: '接线与针位', cls: 'is-cat-wiring' },
+  test: { label: '试验与电性能', cls: 'is-cat-test' },
+  compliance: { label: '材料合规', cls: 'is-cat-compliance' },
+  revision: { label: '版本与标题栏', cls: 'is-cat-revision' },
+  other: { label: '其他人工项', cls: 'is-cat-other' },
+};
+
+const VALID_MANUAL_CATS = new Set<string>(['geometry', 'wiring', 'test', 'compliance', 'revision', 'other']);
+const TEST_KW = [
+  '测试', '试验', '实测', '电测', '电性能', '耐压', '绝缘电阻', '绝缘阻抗',
+  '接触电阻', '导通阻抗', '过渡电阻', '冲击电压', '拉力', '保持力', '插入力',
+  '拔出力', '插拔', '摇摆', '盐雾', '机械寿命', 'ip67', 'ip68', '工作温度',
+  '储存温度', '短路', '断路', '目检', '外观允收', '检验基准', '额定', 'kgf',
+  'mω',
+];
+const COMPLIANCE_KW = [
+  'rohs', 'reach', 'hsf', 'ul94', 'ccc', '环保', '合规', '材证', '材料',
+  '材质', '镀层', '镀金', '镀锡', '表面处理', '阻燃', '包装', '装箱', '纸箱',
+  'pe袋', '热封袋', '防水袋', '扎带', '扎丝', '盘尺寸', '标签', '标识', '线标',
+  '印字', 'gb/t', 'iec', 'ipc-whma', '来料', '黄铜', 'pa66',
+];
+const REVISION_KW = [
+  '版次', '版本', '发行版', '受控', '文控', '标题栏', '订货号', '订货码',
+  '选型', '变更', '母版', '图号', '料号', 'dwg.no', 'rev:', 'sheet:', '系列标题',
+];
+const WIRING_KW = [
+  '接线', '线序', '线色', '芯色', '并线', '极性', '针位', '端位', '测通',
+  '导通', '通路', '连通', '剥线', '汽剥', '上锡', '修剪', '剪净', '不接线',
+  '开关通断', 'pin1', '1→1', '火线', '零线', '地线', '屏蔽通路', 'nc只表示',
+  'nc', '线规', 'awg',
+];
+const GEOMETRY_KW = [
+  '孔径', '孔距', '间距', '跨距', '中心距', '中心线', '轴线', '端面', '基准',
+  '伸出', '外露', '偏移', '高度', '宽度', '厚度', '料厚', '长度', '总长',
+  '外径', '内径', '直径', '半径', '螺纹', '牙距', '螺距', '倒角', '圆角',
+  '台阶', '轮廓度', '焊脚', '焊尾', '针尖', '定位柱', '定位孔', '长圆孔',
+  '插口', '焊盘', 'pcb', '公差', 'it11', '朝向', '同向', '截面积', '槽轮廓',
+  '板边', '基座', '背壁', '吸取面', '插合', '尺寸', '外缘', '排距', '孔位',
+  '针距', '扁销', '方焊盘',
+];
+
+function hasAnyKeyword(text: string, keywords: string[]): boolean {
+  return keywords.some((k) => text.includes(k));
+}
+
+export function resolveManualCategory(
+  item: Pick<IndependentVerifyItem, 'manual_category' | 'desc' | 'reason' | 'detail' | 'expected' | 'of'>,
+): ManualCategory {
+  const raw = String(item.manual_category || '').trim().toLowerCase();
+  if (VALID_MANUAL_CATS.has(raw)) {
+    return raw as ManualCategory;
+  }
+  const text = `${item.desc || ''} ${item.reason || item.detail || ''}`.toLowerCase();
+  const isDimension = (item.expected !== null && item.expected !== undefined) || Boolean(item.of);
+  if (isDimension) {
+    if (hasAnyKeyword(text, GEOMETRY_KW)) return 'geometry';
+    if (hasAnyKeyword(text, WIRING_KW)) return 'wiring';
+    if (hasAnyKeyword(text, TEST_KW)) return 'test';
+    if (hasAnyKeyword(text, COMPLIANCE_KW)) return 'compliance';
+    if (hasAnyKeyword(text, REVISION_KW)) return 'revision';
+    if (item.expected !== null && item.expected !== undefined) return 'geometry';
+    return 'other';
+  }
+  if (hasAnyKeyword(text, TEST_KW)) return 'test';
+  if (hasAnyKeyword(text, COMPLIANCE_KW)) return 'compliance';
+  if (hasAnyKeyword(text, REVISION_KW)) return 'revision';
+  if (hasAnyKeyword(text, WIRING_KW)) return 'wiring';
+  if (hasAnyKeyword(text, GEOMETRY_KW)) return 'geometry';
+  return 'other';
+}
+
+export function isNonGeometryManualItem(item: IndependentVerifyItem): boolean {
+  if (item.status !== 'manual_required') return false;
+  return NON_GEOMETRY_MANUAL_CATEGORIES.has(resolveManualCategory(item));
+}
+
+export function needsHumanJudgment(item: IndependentVerifyItem): boolean {
+  if (item.status === 'verified_fail' || item.status === 'unmatched') return true;
+  if (item.status === 'manual_required') {
+    return !NON_GEOMETRY_MANUAL_CATEGORIES.has(resolveManualCategory(item));
+  }
+  return false;
+}
+
+export type PartitionedReviewItems = {
+  autoItems: IndependentVerifyItem[];
+  geometryManual: IndependentVerifyItem[];
+  wiringOtherManual: IndependentVerifyItem[];
+  nonGeometryManual: IndependentVerifyItem[];
+  judgmentCount: number;
+};
+
+export function partitionReviewItems(items: IndependentVerifyItem[]): PartitionedReviewItems {
+  const autoItems: IndependentVerifyItem[] = [];
+  const geometryManual: IndependentVerifyItem[] = [];
+  const wiringOtherManual: IndependentVerifyItem[] = [];
+  const nonGeometryManual: IndependentVerifyItem[] = [];
+  let judgmentCount = 0;
+
+  for (const it of items) {
+    if (needsHumanJudgment(it)) judgmentCount += 1;
+    if (it.status !== 'manual_required') {
+      autoItems.push(it);
+      continue;
+    }
+    const cat = resolveManualCategory(it);
+    if (cat === 'geometry') {
+      geometryManual.push(it);
+    } else if (NON_GEOMETRY_MANUAL_CATEGORIES.has(cat)) {
+      nonGeometryManual.push(it);
+    } else {
+      wiringOtherManual.push(it);
+    }
+  }
+
+  return {
+    autoItems,
+    geometryManual,
+    wiringOtherManual,
+    nonGeometryManual,
+    judgmentCount,
+  };
 }
