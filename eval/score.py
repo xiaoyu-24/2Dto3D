@@ -128,7 +128,17 @@ def _norm_token(text: str) -> str:
     return str(text).lower().replace("_", "").replace("-", "").replace(" ", "")
 
 
-def matching_with_mode(parts, keywords, part_ids=None, *, strict_part_ids: bool = False):
+ROLE_FALLBACK_PART_IDS = frozenset({"metal_shell"})
+
+
+def matching_with_mode(
+    parts,
+    keywords,
+    part_ids=None,
+    *,
+    strict_part_ids: bool = False,
+    part_manifest: dict | None = None,
+):
     """Return ``(matched_part_names, match_mode)`` where match_mode is part_id/keyword_fallback/wildcard."""
     keys = [str(key).lower() for key in (keywords or [])]
     if "*" in keys and not part_ids:
@@ -154,6 +164,15 @@ def matching_with_mode(parts, keywords, part_ids=None, *, strict_part_ids: bool 
             for key, nk in zip(keys, norm_keys, strict=False)
         )
     ]
+    if not hits and not strict_part_ids and part_ids and isinstance(part_manifest, dict):
+        wanted_roles = set(part_ids) & ROLE_FALLBACK_PART_IDS
+        if wanted_roles:
+            hits = [
+                name
+                for name in parts
+                if isinstance(part_manifest.get(name), dict)
+                and str(part_manifest[name].get("role") or "").strip() in wanted_roles
+            ]
     return hits, "keyword_fallback"
 
 
@@ -166,13 +185,14 @@ def solids(parts, names):
     return [solid for name in names for solid in parts[name][0].Solids()]
 
 
-def check(item, parts, *, strict_part_ids: bool = False):
+def check(item, parts, *, strict_part_ids: bool = False, part_manifest: dict | None = None):
     """Return (status, measured, note, match_mode); status is pass, fail or unmatched."""
     names, match_mode = matching_with_mode(
         parts,
         item.get("parts", []),
         part_ids=item.get("part_ids"),
         strict_part_ids=strict_part_ids,
+        part_manifest=part_manifest,
     )
     kind = item["kind"]
     if not names:
@@ -402,7 +422,12 @@ def score_case(case, folder, *, include_drafts=False, strict_part_ids: bool = Fa
         elif parts is None:
             status, measured, note = "no_model", None, missing
         else:
-            status, measured, note, match_mode = check(item, parts, strict_part_ids=strict_part_ids)
+            status, measured, note, match_mode = check(
+                item,
+                parts,
+                strict_part_ids=strict_part_ids,
+                part_manifest=pm if isinstance(pm, dict) else None,
+            )
         result["items"].append(
             dict(
                 id=item["id"],

@@ -232,6 +232,7 @@ SUBMIT_READING_SPEC_TOOL = {
                         "role": {"type": "string"},
                         "expected_solids": {"type": "integer", "minimum": 1},
                         "source": {"type": "string", "enum": ["drawing", "user_confirmed", "user_supplied", "inferred"]},
+                        "basis": {"type": ["string", "null"], "description": "仅当 source='inferred' 且采纳正式库 L3 参考时填 'library:<id>'"},
                         "ref": {"type": "string", "description": "当 source='user_supplied' 时填 'notes' 或 'attachment:<n>'"},
                         "page": {"type": "integer", "minimum": 1},
                         "bbox": {"type": "array", "items": {"type": "number"}},
@@ -251,6 +252,19 @@ SUBMIT_READING_SPEC_TOOL = {
                         "unit": {"type": "string"},
                         "measure": {
                             "type": "string",
+                            "description": (
+                                "优先使用自动测量类型（不要对可自动测量的几何保守选 manual）："
+                                "extent(整体/单件外包络长宽高，须填 rank)；"
+                                "single_solid_extent(阵列单个实体尺寸，须填 rank)；"
+                                "count(实体数)；pitch(多实体最小相邻中心距)；exists/touch；"
+                                "face_offset(两零件外包络指定面沿同轴坐标差，正例：壳体安装面到引脚末端伸出量；反例：孔心到端面或单零件内部台阶)；"
+                                "gap(两独立零件 BRep 间精确最小净间隙，正例：护罩与引脚或两独立支架间的空气净空；反例：贴合接触件应用 touch、单零件槽宽应用 manual)；"
+                                "hole_diameter(单件内圆柱孔径)；hole_pitch(单件内圆柱孔相邻/首末孔距)；"
+                                "hole_to_face(内圆柱孔心到基准零件外包络面的垂直距离，正例：壳体圆孔中心到底面高度；反例：两零件面到面应用 face_offset、推荐 PCB 孔位应用 manual)；"
+                                "solid_span(多实体阵列沿指定方向的首末质心跨距/排距，正例：双排引脚排距或整排首末针中心跨距；反例：相邻针距应用 pitch、含外缘总宽应用 extent、单件孔排应用 hole_pitch)；"
+                                "manual(用于推荐 PCB 开孔/焊盘等模型中无实体的参考尺寸配 manual_category='pcb_reference'，以及复杂倒角或单件内部局部特征配 manual_category='geometry' 等)；"
+                                "not_applicable(纯工艺/电性能文字)。"
+                            ),
                             "enum": [
                                 "extent",
                                 "single_solid_extent",
@@ -283,12 +297,21 @@ SUBMIT_READING_SPEC_TOOL = {
                         "page": {"type": "integer", "minimum": 1},
                         "bbox": {"type": ["array", "null"]},
                         "segment_ids": {"type": "array", "items": {"type": "string"}},
+                        "derived_from": {
+                            "type": ["object", "null"],
+                            "description": "当数值不在图纸上直接标出、而是按图面公式与选型参数推算得出时填写，格式 {formula: '2.00×N', inputs: {'N': 16}}",
+                            "properties": {
+                                "formula": {"type": "string"},
+                                "inputs": {"type": "object"},
+                            },
+                            "required": ["formula", "inputs"],
+                        },
                         "critical": {"type": "boolean"},
                         "reason": {"type": "string"},
                         "manual_category": {
                             "type": ["string", "null"],
-                            "enum": ["geometry", "wiring", "test", "compliance", "revision", "other", None],
-                            "description": "当 measure='manual' 时必填或由平台兜底：geometry(几何疑点)/wiring(接线与针位)/test(试验与电性能)/compliance(材料合规与包装)/revision(版本与标题栏)/other(其他)",
+                            "enum": ["geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other", None],
+                            "description": "当 measure='manual' 时必填或由平台兜底：geometry(几何疑点)/wiring(接线与针位)/pcb_reference(推荐PCB布局与焊盘等非模型实体参考)/test(试验与电性能)/compliance(材料合规与包装)/revision(版本与标题栏)/other(其他)",
                         },
                     },
                     "required": ["id", "desc", "measure"],
@@ -307,7 +330,7 @@ SUBMIT_READING_SPEC_TOOL = {
                         "reason": {"type": "string"},
                         "manual_category": {
                             "type": ["string", "null"],
-                            "enum": ["geometry", "wiring", "test", "compliance", "revision", "other", None],
+                            "enum": ["geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other", None],
                         },
                     },
                 },
@@ -338,24 +361,38 @@ READING_SYSTEM_PROMPT = (
      - 否则，若为系列/多规格图（料号含 `X`/`*` 通配或有规格表），**选主视图所绘规格；无法判断时选规格表首个完整具体型号**，`part_number.source="inferred"`，并提交 `variant_selection`（`mode="auto"`、`selected`、`candidates`、`basis`），不要因多规格挂起提问。
    - 每个 `part_id` 必须使用 `^[a-z][a-z0-9_]{1,47}$` 全小写蛇形标识（如 `plug_body`、`pins`、`conductors`）；
    - `role` 仅允许从 13 个规范角色选用：`outer_shell`、`metal_shell`、`insulator`、`pin`、`conductor`、`cable_jacket`、`cable_core`、`shield`、`seal`、`sleeve`、`fastener`、`plate`、`other`；
-   - 原图直接示出的部件填 `source="drawing"`，未在原图直接画出、依常识推导的内部件填 `source="inferred"`。
+   - 原图直接示出的部件填 `source="drawing"`；**凡建模必需但图纸未直接画出的关键内部件**（如包胶/连接器内部的铜导体 `conductors`、线缆外被样段 `cable_jacket`、芯线绝缘 `core_sleeves`、密封圈/塞 `o_ring`/`cable_seal`、压线螺钉/尾部压盖等），也应登记进 `parts`，并标 `source="inferred"`、`bbox=null`（若参考了正式库 L3 条目，附 `basis="library:<id>"`）。这类 `inferred` 部件不会进入盲读，也不会被独立校验当作强制必需件。
 """
     + STANDARD_PART_ID_VOCABULARY
     + """
 2. 提取关键几何与技术要求 `dimensions`（并尽量标出原图归一化 `[left, top, right, bottom]` 坐标框 `bbox`）：
-   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触或 6 类扩展几何（`face_offset`/`gap`/`hole_diameter`/`hole_pitch`/`hole_to_face`/`solid_span`）可靠测量的关键尺寸才设对应自动 `measure`：
-     - `face_offset`：两个具体零件外包围盒指定面沿同一轴向的坐标差（必填 `of`、`of_face`、`to`、`to_face`，面取 `±x/±y/±z` 且同轴，如两壳体相向出线端面间距或针尖至安装基面伸出量；**仅用于面到面，不用于孔心到面**）；
-     - `gap`：两个具体零件 BRep 间的精确最小净间隙（必填 `of`、`to`）；
-     - `hole_diameter`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔直径（可选 `count` 指定孔数，如安装通孔或中心孔直径；推荐 PCB 孔径若未建 PCB 实体仍用 `manual`）；
-     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）；
-     - `hole_to_face`：零件 `of` 上内圆柱孔心（轴向 `axis` 取 `±x/±y/±z`）到基准零件 `to`（可与 `of` 相同）指定包围面 `to_face`（`±x/±y/±z`，须与 `axis` 垂直）的距离，支持 `select`（`nearest` 默认 / `farthest` / `all`）与可选 `count`；例如测插口轴线到底面高度 `{"measure":"hole_to_face","of":"housing","axis":"+x","to":"housing","to_face":"-z","value":4.8}`（与 `face_offset` 区分：一端是孔心而非外包络面）；
-     - `solid_span`：多实体阵列零件 `of`（如 `pins`、`contacts`、`solder_tabs`，至少 2 个独立实体）各实质心投影到 `direction`（`±x/±y/±z`）的首末跨距 `max-min`，可选 `count` 核对实体数；例如 5 针排针首末针中心距 `{"measure":"solid_span","of":"pins","direction":"+x","count":5,"value":15.84}`（与 `pitch` 区分：`pitch` 只测相邻最小中心距，`solid_span` 测整排首末总跨距）。
+   - 只有可通过整体/部件包围盒、逐实体包围盒、实体数、最小中心距、存在性、接触或 6 类扩展几何（`face_offset`/`gap`/`hole_diameter`/`hole_pitch`/`hole_to_face`/`solid_span`）可靠测量的关键尺寸才设对应自动 `measure`（**凡符合下列 6 类扩展条件的可测几何尺寸，应积极选用对应自动测量，避免保守退回 `manual`**）：
+     - `face_offset`：两个具体零件外包围盒指定面沿同一轴向的坐标差（必填 `of`、`of_face`、`to`、`to_face`，面取 `±x/±y/±z` 且同轴）：
+       - **正例**：壳体安装面到端子/引脚末端的伸出长度，如 `{"measure":"face_offset","of":"housing","of_face":"-z","to":"pins","to_face":"-z","value":3.2}`；或两端壳体相向出线端面之间的净长（`of_face="+x"`、`to_face="-x"`）。
+       - **反例**：孔心到端面的距离（一端是孔中心而非外包络面，应改用 `hole_to_face`）；同一零件内部两个台阶面之间的距离（外包络面测不到内部台阶，应改用 `manual`）。
+       - **与 `extent` 区别**：`extent` 只测单个零件或整机的整体长宽高；`face_offset` 专测两个独立零件相对端面的轴向偏移或伸出量。
+     - `gap`：两个独立零件 BRep 实体间的精确最小净间隙（必填 `of`、`to`）：
+       - **正例**：保护罩/金属壳与内部引脚或两独立支架板之间的最小空气净空，如 `{"measure":"gap","of":"housing","to":"pins","value":1.2}`。
+       - **反例**：两个本应贴合接触的零件（如插针与导体应使用 `touch`，不得写 `gap=0`）；同一零件自身切出的槽宽或内腔宽（非两零件间净空，应用 `manual`）；两零件端面沿特定轴的坐标差（应用 `face_offset`）。
+       - **与 `extent`/`pitch` 区别**：`gap` 测两零件外表面间的最短净空距离，而非外包络尺寸（`extent`）或实体质心距（`pitch`）。
+     - `hole_diameter`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔直径（可选 `count` 指定孔数，如安装通孔或中心孔直径）。
+     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）。
+     - `hole_to_face`：零件 `of` 上内圆柱孔心（轴向 `axis` 取 `±x/±y/±z`）到基准零件 `to`（可与 `of` 相同）指定包围面 `to_face`（`±x/±y/±z`，须与 `axis` 垂直）的垂直距离，支持 `select`（`nearest` 默认 / `farthest` / `all`）与可选 `count`：
+       - **正例**：壳体侧壁插口圆孔中心到底面的安装高度，如 `{"measure":"hole_to_face","of":"housing","axis":"+x","to":"housing","to_face":"-z","value":5.5}`；或安装板上圆孔中心到板边端面的边距。
+       - **反例**：两零件外包络端面间距离（应用 `face_offset`）；非圆柱方孔/长圆槽到边距离（应用 `manual`）；推荐 PCB 开孔到板边距离（模型中无 PCB 实体，应用 `manual`）。
+       - **与 `pitch` 区别**：`hole_pitch` 测孔心与孔心之间的距离，`hole_to_face` 测圆孔轴心到实体外包络面的垂直距离。
+     - `solid_span`：多实体阵列零件 `of`（如 `pins`、`contacts`、`solder_tabs`，至少 2 个独立实体）各实质心投影到 `direction`（`±x/±y/±z`）的首末跨距 `max-min`，可选 `count` 核对实体数：
+       - **正例**：双排连接器的两排引脚中心排距（如 `direction="+y"`，`value=2.5`），或 6 针排针同排首末针中心总跨距，如 `{"measure":"solid_span","of":"pins","direction":"+x","count":6,"value":12.5}`。
+       - **反例**：单实体零件上的孔排跨距（应用 `hole_pitch` 的 `mode="span"`）；含引脚自身宽度的外缘总宽（应用 `extent`）；仅标相邻两针最小中心距（应用 `pitch`）。
+       - **与 `extent`/`pitch` 区别**：`pitch` 只测任意两实体间的最小相邻中心距；`extent` 测包含零件自身半径/宽度的整体外包络；`solid_span` 专测多实体阵列沿指定方向的**排距或首末质心总跨距**。
    - **区分 `extent` 与 `single_solid_extent` 及必选 `rank`**：`extent` 仅用于单实体零件或整组合成外部包络范围；当 `pins`/`terminals`/`contacts` 等**多实体阵列部件**标的是“单个实体长度/直径”而非整组排布总跨度时，必须设 `measure="single_solid_extent"`！`extent` 与 `single_solid_extent` 都**必须**显式指定 `rank`（`"min"` / `"mid"` / `"max"`），无法确定主次轴请改为 `measure="manual"`。
    - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸与 6 类扩展测量填对应具体 `part_id` 字符串；切勿把对象字典传入 `of`。
    - **严格限制 `pitch` 适用范围**：`pitch` 仅用于至少 2 个独立实体部件的最小中心距（`expected_solids >= 2`）；单实体内部圆孔距请使用 `hole_pitch`（仅槽距或非圆局部特征距设 `manual`）。
-   - 复杂倒角/圆角/配合/非实体参考尺寸请设为 `manual` 并标注 `manual_category`（`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
+   - **模型中无对应实体的参考尺寸**：推荐 PCB 开孔（PCB 孔径、PCB 孔距、PCB 孔到板边）、推荐焊盘尺寸、对插面板推荐开孔等**模型中不存在对应实体**的参考尺寸，**必须**设为 `measure="manual"` 并标注 `manual_category="pcb_reference"`，且**同一组 PCB 布局参考尽量合并成一条**（例如“推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图”），不要逐个尺寸穷举；严禁硬套 `hole_diameter`/`hole_pitch`/`hole_to_face`/`gap` 等自动测量类型。
+   - 复杂倒角/圆角/配合/非实体参考尺寸请设为 `manual` 并标注 `manual_category`（`geometry`/`wiring`/`pcb_reference`/`test`/`compliance`/`revision`/`other`）；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
-3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因，并标注 `manual_category`：`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）。
+   - **公式推算尺寸**：若某项尺寸数值不在图纸上直接出现、而是由图面标注公式结合选定规格参数计算得出（例如壳长标注为 `2.00×N` 而 `N=16`），必须填写 `derived_from: {"formula": "2.00×N", "inputs": {"N": 16}}`；图纸直接标出具体数值的尺寸**不要**填写 `derived_from`。
+3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因，并标注 `manual_category`：`geometry`/`wiring`/`pcb_reference`/`test`/`compliance`/`revision`/`other`）。
 4. **用户补充资料（描述与附件）出处与冲突优先级**：
    - 优先级固定为：**用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 常识推断**；
    - 凡采用用户描述或补充附件中的料号、部件或尺寸，该条目必须设 `source="user_supplied"` 并填写 `ref`（来自描述填 `"notes"`，来自第 n 个附件填 `"attachment:<n>"`，例如 `"attachment:1"`），**严禁**将用户资料项标成 `source="drawing"`；
@@ -376,10 +413,11 @@ def _clean_part_number(candidate: str | None, fallback: str) -> str:
     return (clean or "PART")[:140]
 
 
-_NON_GEOMETRY_MANUAL_CATEGORIES = frozenset({"test", "compliance", "revision"})
+_NON_GEOMETRY_MANUAL_CATEGORIES = frozenset({"pcb_reference", "test", "compliance", "revision"})
 _MANUAL_CATEGORY_LABELS = {
     "geometry": "几何疑点",
     "wiring": "接线与针位",
+    "pcb_reference": "推荐 PCB 布局 / 焊盘（非模型实体）",
     "test": "试验与电性能",
     "compliance": "材料合规与包装",
     "revision": "版本与标题栏",
@@ -396,6 +434,7 @@ def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
         "geometry": [],
         "wiring": [],
         "other": [],
+        "pcb_reference": [],
         "non_geometry": [],
     }
     for row in manual_rows:
@@ -405,9 +444,13 @@ def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
             str(row.get("reason") or row.get("detail") or ""),
             is_dimension=bool(row.get("expected") is not None or row.get("of")),
             value=row.get("expected"),
+            item_id=str(row.get("id") or ""),
+            of=row.get("of"),
         )
         item_copy = {**row, "_cat": cat}
-        if cat in _NON_GEOMETRY_MANUAL_CATEGORIES:
+        if cat == "pcb_reference":
+            buckets["pcb_reference"].append(item_copy)
+        elif cat in _NON_GEOMETRY_MANUAL_CATEGORIES:
             buckets["non_geometry"].append(item_copy)
         else:
             buckets[cat].append(item_copy)
@@ -420,6 +463,7 @@ def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
         ("geometry", "几何疑点"),
         ("wiring", "接线与针位"),
         ("other", "其他人工项"),
+        ("pcb_reference", "推荐 PCB 布局 / 焊盘（非模型实体）"),
         ("non_geometry", "非 3D 几何范畴（试验/合规/版本）"),
     ]
     for key, title in sections:
@@ -612,11 +656,17 @@ def render_acceptance_report(
             pn_diff = review_diff.get("part_number_diff")
             if pn_diff:
                 pn_status = pn_diff.get("status")
-                pn_status_txt = (
-                    "用户指定型号（未参与双读判定）"
-                    if pn_status == "user_specified"
-                    else f"`{pn_status}`"
-                )
+                if pn_status == "user_specified":
+                    pn_status_txt = "用户指定型号（未参与双读判定）"
+                elif pn_status == "consistent_normalized":
+                    norm_detail = (
+                        (pn_diff.get("normalization") or {}).get("detail")
+                        or pn_diff.get("note")
+                        or "已归一"
+                    )
+                    pn_status_txt = f"`consistent_normalized`（{norm_detail}）"
+                else:
+                    pn_status_txt = f"`{pn_status}`"
                 lines.append(
                     f"- 料号双读：建模 `{pn_diff.get('modeling_value')}` vs 评审 `{pn_diff.get('reviewer_value')}` → {pn_status_txt}"
                 )
@@ -624,13 +674,22 @@ def render_acceptance_report(
             if item_diffs:
                 lines += [
                     "",
-                    "| 检查项 | 建模读数 | 评审读数 | 结论 |",
-                    "|---|---:|---:|---|",
+                    "| 检查项 | 建模读数 | 评审读数 | 结论 | 说明 |",
+                    "|---|---:|---:|---|---|",
                 ]
                 for it in item_diffs:
+                    it_status = it.get("status")
+                    it_note = str(it.get("not_reviewable_reason") or it.get("note") or "—").replace("|", "\\|")
                     lines.append(
-                        f"| `{it['id']}` {it['desc']} | {it.get('modeling_value')} | {it.get('reviewer_value')} | `{it.get('status')}` |"
+                        f"| `{it['id']}` {it['desc']} | {it.get('modeling_value')} | {it.get('reviewer_value')} | `{it_status}` | {it_note} |"
                     )
+                nr_items = [it for it in item_diffs if it.get("status") == "not_reviewable"]
+                if nr_items:
+                    lines.append("")
+                    lines.append(f"- 以下 {len(nr_items)} 项为公式推算值，未经二次盲读（不计入一致项）：")
+                    for it in nr_items:
+                        nr_txt = it.get("not_reviewable_reason") or it.get("note") or "未经二次盲读（公式推算值）"
+                        lines.append(f"  - `{it['id']}` {it.get('desc') or ''}（建模 `{it.get('modeling_value')}`）：{nr_txt}")
             raw_conflicts = [c for c in (review_diff.get("conflicts") or []) if isinstance(c, dict)]
             if raw_conflicts:
                 dims_by_id = {

@@ -1132,6 +1132,7 @@ def test_reading_prompt_and_schema_support_four_new_measures_and_manual_category
     assert {v for v in dim_props["manual_category"]["enum"] if v is not None} == {
         "geometry",
         "wiring",
+        "pcb_reference",
         "test",
         "compliance",
         "revision",
@@ -1202,6 +1203,62 @@ def test_acceptance_report_groups_manual_items_without_changing_counts_or_denomi
     assert "N2" in rep and "N3" in rep and "D4" in rep and "N1" in rep
 
 
+def test_acceptance_report_pcb_reference_group_keeps_counts_and_denominator_unchanged():
+    from app.agent_runner import render_acceptance_report
+
+    iv = {
+        "schema": "independent-verify-v1",
+        "mode": "gate",
+        "new_measures_mode": "shadow",
+        "reading_version": 1,
+        "disclaimer": "覆盖率基于已识别标注清单。",
+        "counts": {
+            "total": 5,
+            "verified_pass": 1,
+            "verified_fail": 0,
+            "manual_required": 4,
+            "unmatched": 0,
+            "not_applicable": 0,
+        },
+        "auto_checked_rate": 0.2,
+        "auto_pass_rate": 1.0,
+        "blocking_failures": 0,
+        "items": [
+            {"id": "D1", "desc": "总长", "measure": "extent", "source": "drawing", "page": 1, "bbox_confidence": "vector_calibrated", "of": "*", "expected": 20.0, "measured": 20.0, "status": "verified_pass"},
+            {"id": "D2", "desc": "针尖至安装面", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": "pins", "expected": 3.5, "measured": None, "status": "manual_required", "manual_category": "geometry", "reason": "局部几何细节"},
+            {"id": "P1", "desc": "推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": None, "expected": None, "measured": None, "status": "manual_required", "manual_category": "pcb_reference", "reason": "非模型实体参考"},
+            {"id": "N1", "desc": "1→1 线序", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": None, "expected": None, "measured": None, "status": "manual_required", "manual_category": "wiring", "reason": "核对线序"},
+            {"id": "N2", "desc": "符合RoHS2.0", "measure": "manual", "source": "drawing", "page": 1, "bbox_confidence": "low_confidence_vision", "of": None, "expected": None, "measured": None, "status": "manual_required", "manual_category": "compliance", "reason": "环保文件"},
+        ],
+    }
+
+    rep = render_acceptance_report(
+        part_number="PCB-01",
+        title="PCB分组测试",
+        filename="pcb.pdf",
+        source_sha256="0" * 64,
+        model_name="gpt-6.2-astra",
+        validation={
+            "solids": 2,
+            "part_labels": {"pins": "引脚"},
+            "triangles_by_part": {"pins": 10},
+            "checks": [],
+            "independent_verification": iv,
+        },
+        step_sha256="1" * 64,
+        html_sha256="2" * 64,
+        job_sha256="3" * 64,
+        usage={},
+    ).decode("utf-8")
+
+    # Counts and denominator remain strictly unchanged
+    assert "自动可测覆盖率：20.0% | 自动项通过率：100.0%" in rep
+    assert "通过 1 / 未通过 0 / 人工确认 4 / 未匹配零件 0 / 不适用 0" in rep
+    assert "### 人工核对项分组（共 4 项，均保持 `manual_required`，不计入自动通过率分母）" in rep
+    assert "推荐 PCB 布局 / 焊盘（非模型实体）（1 项）" in rep
+    assert "P1" in rep and "D2" in rep and "N1" in rep and "N2" in rep
+
+
 def test_reading_prompt_and_schema_support_hole_to_face_and_solid_span():
     from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
 
@@ -1214,6 +1271,49 @@ def test_reading_prompt_and_schema_support_hole_to_face_and_solid_span():
     assert "+x" in dim_props["axis"]["enum"] and "+x" in dim_props["direction"]["enum"]
     assert "hole_to_face" in READING_SYSTEM_PROMPT
     assert "solid_span" in READING_SYSTEM_PROMPT
+
+
+def test_new_measures_prompt_and_schema_positive_negative_examples_and_pcb_guidance():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+
+    # 1. Prompt includes positive + negative examples for gap, solid_span, face_offset, hole_to_face
+    for term in ("gap", "solid_span", "face_offset", "hole_to_face"):
+        assert term in READING_SYSTEM_PROMPT
+    assert READING_SYSTEM_PROMPT.count("正例") >= 4
+    assert READING_SYSTEM_PROMPT.count("反例") >= 4
+    # Distinctions vs extent and pitch
+    assert "与 `extent`" in READING_SYSTEM_PROMPT or "与 extent" in READING_SYSTEM_PROMPT
+    assert "与 `pitch`" in READING_SYSTEM_PROMPT or "与 pitch" in READING_SYSTEM_PROMPT
+    # Non-modeled PCB / pad reference dimensions -> manual + manual_category=pcb_reference + merge guidance
+    assert "焊盘" in READING_SYSTEM_PROMPT
+    assert "PCB" in READING_SYSTEM_PROMPT
+    assert 'manual_category="pcb_reference"' in READING_SYSTEM_PROMPT or "manual_category=pcb_reference" in READING_SYSTEM_PROMPT
+    assert "合并成一条" in READING_SYSTEM_PROMPT
+    # Generic examples only: must NOT leak concrete eval drawing numbers or part numbers
+    for leaked in ("15.84", "4.8", "WL-B21", "0119-0595", "B200528F0", "FLG-8050", "PSB-10"):
+        assert leaked not in READING_SYSTEM_PROMPT, f"Found eval-specific token {leaked!r} in READING_SYSTEM_PROMPT"
+
+    # 2. Schema carries descriptive guidance on measure and preserves all original fields
+    dim_props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["dimensions"]["items"]["properties"]
+    measure_desc = dim_props["measure"].get("description") or ""
+    for term in ("gap", "solid_span", "face_offset", "hole_to_face", "manual"):
+        assert term in measure_desc
+    assert "正例" in measure_desc and "反例" in measure_desc
+    assert "PCB" in measure_desc or "焊盘" in measure_desc
+
+    expected_measures = {
+        "extent", "single_solid_extent", "count", "pitch", "exists", "touch",
+        "face_offset", "gap", "hole_diameter", "hole_pitch", "hole_to_face", "solid_span",
+        "manual", "not_applicable",
+    }
+    assert set(dim_props["measure"]["enum"]) == expected_measures
+    for orig_field in (
+        "id", "desc", "value", "tol", "unit", "measure", "rank", "of", "of_face",
+        "to", "to_face", "axis", "mode", "direction", "select", "count",
+        "source", "ref", "page", "bbox", "segment_ids", "derived_from", "critical", "reason", "manual_category",
+    ):
+        assert orig_field in dim_props
+
 
 
 

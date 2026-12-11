@@ -499,3 +499,147 @@ def test_correction_logs_on_confirmation_and_notes_rerun(account, client):
         paths = [r["field_path"] for r in note_logs]
         assert "user_notes" in paths
         assert any("D1" in p for p in paths)
+
+
+def test_l3_manifest_extraction_l2_naming_hint_and_upload_bypass_library(account, client):
+    admin_c, _, _ = _setup_admin_and_profiles(account["project"])
+    # Series rule ^M08-TEST -> M08-TEST-SERIES
+    assert (
+        admin_c.post(
+            "/api/admin/library/series-rules",
+            json={"pattern": r"^M08-TEST", "series_key": "M08-TEST-SERIES", "note": "test rule"},
+        ).status_code
+        == 200
+    )
+
+    # 1. Seed task where reading_spec.parts has ONLY drawing parts, while validation.part_manifest adds 4 internal parts
+    img_seed = _make_png((201, 202, 203))
+    spec_seed = {
+        "part_number": {"value": "M08-TEST-010", "source": "drawing", "page": 1},
+        "title": "M8 连接器",
+        "unit": "mm",
+        "parts": [
+            {"part_id": "metal_shell", "label": "金属壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "sockets", "label": "插孔", "role": "pin", "expected_solids": 3, "source": "drawing", "page": 1},
+        ],
+        "dimensions": [
+            {"id": "shell_len", "desc": "总长", "value": 42.0, "tol": 0.5, "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1, "bbox": [0.1, 0.1, 0.5, 0.2]},
+            {"id": "mount_bores", "desc": "安装孔直径", "value": 6.0, "tol": 0.0, "measure": "hole_diameter", "of": "metal_shell", "axis": "z", "count": 4, "source": "drawing", "page": 1, "bbox": [0.2, 0.6, 0.6, 0.7]},
+        ],
+        "technical_notes": [],
+    }
+
+    def _cad_with_extra_manifest(code: str, *, reading_spec=None, independent_verify_mode="shadow"):
+        res = _fake_cad_executor_factory(step_tag="seed-m08")(
+            code, reading_spec=reading_spec, independent_verify_mode=independent_verify_mode
+        )
+        res["validation"]["part_manifest"] = {
+            "metal_shell": {"label": "金属壳", "role": "metal_shell", "expected_solids": 1},
+            "sockets": {"label": "插孔", "role": "pin", "expected_solids": 3},
+            "conductors": {"label": "内部铜芯", "role": "conductor", "expected_solids": 3},
+            "cable_jacket": {"label": "电缆外被 Ø5.6", "role": "cable_jacket", "expected_solids": 1},
+            "core_sleeves": {"label": "芯线绝缘", "role": "cable_core", "expected_solids": 3},
+            "screws": {"label": "压线螺钉", "role": "fastener", "expected_solids": 3},
+        }
+        res["validation"]["notes"] = [
+            "图纸未示，按常识补全：压线螺钉、内部0.20 mm²铜芯及Ø5.6电缆样段为装配示意。",
+        ]
+        return res
+
+    t_seed, st_seed = _upload_and_claim(client, img_seed, user_hint="M08-TEST-010")
+    assert run_dynamic_stage(
+        st_seed,
+        client_factory=_make_stub_client_factory(reading_spec_arg=spec_seed),
+        cad_executor=_cad_with_extra_manifest,
+    )
+    ap = client.post(f"/api/tasks/{t_seed}/library", json={"series_key": "M08-TEST-SERIES"})
+    assert ap.status_code == 200, ap.text
+    entry_id = ap.json()["id"]
+
+    # 2. Same-series new drawing hits L3 and extracts all 4 extra PART_MANIFEST internal parts (zero dims!)
+    img_sib = _make_png((204, 205, 206))
+    spec_sib = {
+        "part_number": {"value": "M08-TEST-020", "source": "drawing", "page": 1},
+        "title": "M8 同系列连接器",
+        "unit": "mm",
+        "parts": [
+            {"part_id": "metal_shell", "label": "金属壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "pins", "label": "公针", "role": "pin", "expected_solids": 3, "source": "drawing", "page": 1},
+        ],
+        "dimensions": [
+            {"id": "shell_len", "desc": "总长", "value": 45.0, "tol": 0.5, "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1},
+        ],
+        "technical_notes": [],
+    }
+    calls_sib: list = []
+    t_sib, st_sib = _upload_and_claim(client, img_sib)
+    assert run_dynamic_stage(
+        st_sib,
+        client_factory=_make_stub_client_factory(reading_spec_arg=spec_sib, recorded_calls=calls_sib),
+        cad_executor=_fake_cad_executor_factory(step_tag="sib-m08"),
+    )
+    d_sib = client.get(f"/api/tasks/{t_sib}/dynamic").json()
+    assert d_sib["library_mode"] == "l3"
+    assert {p["part_id"] for p in d_sib["library_refs"]["injected_parts"]} == {
+        "conductors", "cable_jacket", "core_sleeves", "screws",
+    }
+    assert all(p["basis"] == f"library:{entry_id}" for p in d_sib["library_refs"]["injected_parts"])
+    mod_call = next(c for c in calls_sib if "build_and_verify_cad" in c["tools"])
+    assert "conductors" in mod_call["messages_text"]
+    assert "压线螺钉" in mod_call["messages_text"]
+    assert "42.0" not in mod_call["messages_text"]
+    assert "5.6" not in mod_call["messages_text"]
+
+    # 3. L2 new revision receives naming hint ONLY in reading phase (NOT blind review) and detects rename
+    img_l2 = _make_png((207, 208, 209))
+    spec_l2 = {
+        "part_number": {"value": "M08-TEST-010", "source": "drawing", "page": 1},
+        "title": "M8 连接器新版",
+        "unit": "mm",
+        "parts": [
+            {"part_id": "metal_shell", "label": "金属壳", "role": "metal_shell", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "sockets", "label": "插孔", "role": "pin", "expected_solids": 3, "source": "drawing", "page": 1},
+        ],
+        "dimensions": [
+            {"id": "shell_len", "desc": "总长", "value": 48.0, "tol": 0.5, "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1, "bbox": [0.1, 0.1, 0.5, 0.2]},
+            {"id": "mounting_bores", "desc": "安装孔直径", "value": 6.0, "tol": 0.0, "measure": "hole_diameter", "of": "metal_shell", "axis": "z", "count": 4, "source": "drawing", "page": 1, "bbox": [0.2, 0.6, 0.6, 0.7]},
+        ],
+        "technical_notes": [],
+    }
+    calls_l2: list = []
+    t_l2, st_l2 = _upload_and_claim(client, img_l2, user_hint="M08-TEST-010")
+    assert run_dynamic_stage(
+        st_l2,
+        client_factory=_make_stub_client_factory(reading_spec_arg=spec_l2, recorded_calls=calls_l2),
+        cad_executor=_fake_cad_executor_factory(step_tag="l2-m08"),
+    )
+    read_call = next(c for c in calls_l2 if "submit_reading_spec" in c["tools"])
+    rev_call = next(c for c in calls_l2 if not c["tools"])
+    assert "mount_bores" in read_call["messages_text"]
+    assert "正式库 L2 尺寸命名提示" in read_call["messages_text"]
+    assert "正式库 L2 尺寸命名提示" not in rev_call["messages_text"]
+    d_l2 = client.get(f"/api/tasks/{t_l2}/dynamic").json()
+    assert d_l2["library_mode"] == "l2"
+    assert d_l2["library_refs"]["diff"]["renamed"][0]["label"] == "改名：mount_bores → mounting_bores"
+    assert d_l2["library_refs"]["changed_item_ids"] == ["shell_len"]
+
+    # 4. Upload with bypass_library=true bypasses L1/L2/L3 completely
+    b_resp = client.post("/api/batches", json={"request_key": f"bypass-{uuid.uuid4().hex[:8]}"})
+    assert b_resp.status_code == 200
+    u_resp = client.post(
+        f"/api/batches/{b_resp.json()['id']}/files",
+        data={"client_file_key": "bp1", "workflow": "dynamic", "user_hint": "M08-TEST-010", "bypass_library": "true"},
+        files={"file": ("M08-TEST-010.png", img_seed, "image/png")},
+    )
+    assert u_resp.status_code == 202, u_resp.text
+    t_bp = u_resp.json()["task_id"]
+    st_bp = claim("test-worker")
+    calls_bp: list = []
+    assert run_dynamic_stage(
+        st_bp,
+        client_factory=_make_stub_client_factory(reading_spec_arg=spec_seed, recorded_calls=calls_bp),
+        cad_executor=_fake_cad_executor_factory(step_tag="bp-m08"),
+    )
+    assert len(calls_bp) >= 2
+    assert client.get(f"/api/tasks/{t_bp}/dynamic").json()["library_mode"] is None
+

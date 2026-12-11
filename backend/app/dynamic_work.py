@@ -24,10 +24,12 @@ from app.library import (
     extract_drawing_version,
     extract_l3_inferred_reference,
     format_l2_modeling_context,
+    format_l2_reading_naming_hint,
     format_l3_context,
     list_series_rules,
     match_l1_entry,
     match_l2_entry,
+    match_l2_entry_for_reading,
     match_l3_entries,
     record_correction_logs,
 )
@@ -642,17 +644,25 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 }
             ])
         else:
-            pre_reading_l3_ctx: str | None = None
-            if row["user_hint"] and not bool(row.get("bypass_library")):
+            pre_reading_lib_ctx: str | None = None
+            if not bool(row.get("bypass_library")):
                 with engine.connect() as conn:
-                    if match_l2_entry(conn, row["user_hint"], bytes(row["sha"])) is None:
+                    pre_l2 = match_l2_entry_for_reading(
+                        conn,
+                        user_hint=row["user_hint"],
+                        filename=row["filename"],
+                        drawing_sha=bytes(row["sha"]),
+                    )
+                    if pre_l2 is not None:
+                        pre_reading_lib_ctx = format_l2_reading_naming_hint(pre_l2) or None
+                    elif row["user_hint"]:
                         pre_rules = list_series_rules(conn)
                         pre_skey = derive_series_key(row["user_hint"], rules=pre_rules)
                         if pre_skey:
                             pre_entries = match_l3_entries(conn, pre_skey, exclude_drawing_sha=bytes(row["sha"]), limit=3)
                             if pre_entries:
                                 pre_ref = extract_l3_inferred_reference(pre_entries)
-                                pre_reading_l3_ctx = format_l3_context(pre_ref, phase="reading") or None
+                                pre_reading_lib_ctx = format_l3_context(pre_ref, phase="reading") or None
 
             read_res = run_reading_phase(
                 drawing=drawing,
@@ -662,7 +672,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                 attachments=prepared_attachments,
                 confirmation_answer=answer_text_clean or None,
                 allow_confirmation=not confirmation_used,
-                library_context=pre_reading_l3_ctx,
+                library_context=pre_reading_lib_ctx,
                 max_steps=min(config.max_steps, 6),
                 on_step=on_step_for("reading"),
             )
@@ -785,75 +795,77 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             # Position 2 (after blind review, before modeling): L2 same-part-number or L3 same-series match
             modeling_library_ctx: str | None = None
             spec_pn = str((reading_spec.get("part_number") or {}).get("value") or "").strip()
-            with engine.connect() as conn:
-                l2_entry = match_l2_entry(conn, spec_pn, bytes(row["sha"]))
-                if l2_entry is not None:
-                    spec_diff = compute_reading_spec_diff(l2_entry.get("reading_spec"), reading_spec)
-                    modeling_library_ctx = format_l2_modeling_context(
-                        l2_entry,
-                        l2_entry.get("job_code") or "",
-                        spec_diff,
-                    )
-                    library_mode = "l2"
-                    library_refs = {
-                        "mode": "l2",
-                        "entries": [
-                            {
-                                "id": int(l2_entry["id"]),
-                                "part_number": l2_entry["part_number"],
-                                "drawing_version": l2_entry.get("drawing_version"),
-                                "approved_by_login": l2_entry.get("approved_by_login") or "",
-                            }
-                        ],
-                        "diff": spec_diff,
-                        "changed_item_ids": spec_diff["changed_item_ids"],
-                    }
-                    phase_steps.append([
-                        {
-                            "index": 1,
-                            "kind": "library_l2",
-                            "summary": f"命中正式库 L2 条目 #{l2_entry['id']}（变化 {len(spec_diff['changed_item_ids'])} 项），已注入旧脚本与差异清单",
-                            "elapsed_ms": 0,
-                        }
-                    ])
-                else:
-                    rules = list_series_rules(conn)
-                    series_key = derive_series_key(
-                        spec_pn,
-                        reading_spec=reading_spec,
-                        review_diff=review_diff,
-                        rules=rules,
-                    )
-                    if series_key:
-                        l3_entries = match_l3_entries(
-                            conn,
-                            series_key,
-                            exclude_drawing_sha=bytes(row["sha"]),
-                            limit=3,
+            if not bool(row.get("bypass_library")):
+                with engine.connect() as conn:
+                    l2_entry = match_l2_entry(conn, spec_pn, bytes(row["sha"]))
+                    if l2_entry is not None:
+                        spec_diff = compute_reading_spec_diff(l2_entry.get("reading_spec"), reading_spec)
+                        modeling_library_ctx = format_l2_modeling_context(
+                            l2_entry,
+                            l2_entry.get("job_code") or "",
+                            spec_diff,
                         )
-                        if l3_entries:
-                            l3_ref = extract_l3_inferred_reference(l3_entries, current_spec=reading_spec)
-                            if l3_ref["injected_parts"] or l3_ref["conflicts"]:
-                                modeling_library_ctx = format_l3_context(l3_ref, phase="modeling") or None
-                                library_mode = "l3"
-                                library_refs = {
-                                    "mode": "l3",
-                                    "series_key": series_key,
-                                    "entries": l3_ref["entries"],
-                                    "injected_parts": l3_ref["injected_parts"],
-                                    "conflicts": l3_ref["conflicts"],
+                        library_mode = "l2"
+                        library_refs = {
+                            "mode": "l2",
+                            "entries": [
+                                {
+                                    "id": int(l2_entry["id"]),
+                                    "part_number": l2_entry["part_number"],
+                                    "drawing_version": l2_entry.get("drawing_version"),
+                                    "approved_by_login": l2_entry.get("approved_by_login") or "",
                                 }
-                                phase_steps.append([
-                                    {
-                                        "index": 1,
-                                        "kind": "library_l3",
-                                        "summary": (
-                                            f"命中正式库 L3 同系列（{series_key}）：注入 {len(l3_ref['injected_parts'])} 项推断参考"
-                                            + (f"，忽略 {len(l3_ref['conflicts'])} 项与图纸冲突参考" if l3_ref["conflicts"] else "")
-                                        ),
-                                        "elapsed_ms": 0,
+                            ],
+                            "diff": spec_diff,
+                            "changed_item_ids": spec_diff["changed_item_ids"],
+                        }
+                        phase_steps.append([
+                            {
+                                "index": 1,
+                                "kind": "library_l2",
+                                "summary": f"命中正式库 L2 条目 #{l2_entry['id']}（变化 {len(spec_diff['changed_item_ids'])} 项），已注入旧脚本与差异清单",
+                                "elapsed_ms": 0,
+                            }
+                        ])
+                    else:
+                        rules = list_series_rules(conn)
+                        series_key = derive_series_key(
+                            spec_pn,
+                            reading_spec=reading_spec,
+                            review_diff=review_diff,
+                            rules=rules,
+                        )
+                        if series_key:
+                            l3_entries = match_l3_entries(
+                                conn,
+                                series_key,
+                                exclude_drawing_sha=bytes(row["sha"]),
+                                limit=3,
+                            )
+                            if l3_entries:
+                                l3_ref = extract_l3_inferred_reference(l3_entries, current_spec=reading_spec)
+                                if l3_ref["injected_parts"] or l3_ref["conflicts"]:
+                                    modeling_library_ctx = format_l3_context(l3_ref, phase="modeling") or None
+                                    library_mode = "l3"
+                                    library_refs = {
+                                        "mode": "l3",
+                                        "series_key": series_key,
+                                        "entries": l3_ref["entries"],
+                                        "injected_parts": l3_ref["injected_parts"],
+                                        "inferred_notes": l3_ref.get("inferred_notes") or [],
+                                        "conflicts": l3_ref["conflicts"],
                                     }
-                                ])
+                                    phase_steps.append([
+                                        {
+                                            "index": 1,
+                                            "kind": "library_l3",
+                                            "summary": (
+                                                f"命中正式库 L3 同系列（{series_key}）：注入 {len(l3_ref['injected_parts'])} 项推断参考"
+                                                + (f"，忽略 {len(l3_ref['conflicts'])} 项与图纸冲突参考" if l3_ref["conflicts"] else "")
+                                            ),
+                                            "elapsed_ms": 0,
+                                        }
+                                    ])
 
             mod_res = run_modeling_phase(
                 drawing=drawing,

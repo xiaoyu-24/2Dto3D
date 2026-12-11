@@ -71,6 +71,7 @@ def accept_file(
     profile_id: int | None = None,
     reviewer_profile_id: int | None = None,
     disable_reviewer: bool = False,
+    bypass_library: bool = False,
 ):
     if len(body) > MAX_PDF_BYTES:
         raise HTTPException(413, "上传文件不能超过 32 MiB")
@@ -172,10 +173,10 @@ def accept_file(
                         """INSERT INTO dynamic_run
                            (task_id,project_id,profile_id,provider_name,
                             reviewer_profile_id,reviewer_provider_name,reviewer_model_protocol,reviewer_model_name,
-                            source_kind,user_hint,user_notes,steps_json)
+                            source_kind,user_hint,user_notes,bypass_library,steps_json)
                            VALUES (:task,:project,:profile_id,:provider_name,
                                    :r_profile_id,:r_provider_name,:r_protocol,:r_model_name,
-                                   :kind,:hint,:notes,'[]')"""
+                                   :kind,:hint,:notes,:bypass_library,'[]')"""
                     ),
                     {
                         "task": task_id,
@@ -189,6 +190,7 @@ def accept_file(
                         "kind": source_kind,
                         "hint": hint,
                         "notes": notes,
+                        "bypass_library": 1 if bypass_library else 0,
                     },
                 )
                 if att_list:

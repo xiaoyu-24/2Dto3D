@@ -862,5 +862,82 @@ assy.export(sys.argv[1])
     assert st_map == {"h2f_ok": "pass", "h2f_bad": "fail", "span_ok": "pass", "span_bad": "fail"}
 
 
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_score_matches_wl_b21_coupling_ring_via_metal_shell_role_without_false_positives(tmp_path, demo_step_file):
+    run, cases = tmp_path / "run_cr", tmp_path / "cases_cr"
+    (run / "wl_demo").mkdir(parents=True)
+    # Build a small STEP with plug_body (role=metal_shell) and o_ring (role=seal)
+    build_script = tmp_path / "build_cr.py"
+    build_script.write_text(
+        """import sys, cadquery as cq
+assy = cq.Assembly(name="CRDemo")
+assy.add(cq.Workplane("XY").box(10, 10, 10), name="plug_body")
+assy.add(cq.Workplane("XY").box(2, 2, 2).translate((0, 0, 10)), name="o_ring")
+assy.export(sys.argv[1])
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([str(CAD_PYTHON), str(build_script), str(run / "wl_demo" / "model.step")], check=True)
+    write_json(run / "wl_demo" / "detail.json", {
+        "task_id": 239,
+        "state": "published",
+        "part_number": "WL-B21-417-12100",
+        "model_name": "gpt-6.2-astra",
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+        "validation": {
+            "part_labels": {
+                "plug_body": "② M12X08-01-026 屏蔽公头主体",
+                "o_ring": "O型密封圈",
+            },
+            "part_manifest": {
+                "plug_body": {"label": "② M12X08-01-026 屏蔽公头主体", "role": "metal_shell", "expected_solids": 1},
+                "o_ring": {"label": "O型密封圈", "role": "seal", "expected_solids": 1},
+            },
+        },
+        "steps": [{"kind": "cad_succeeded", "elapsed_ms": 100}],
+    })
+    write_json(cases / "wl_demo.json", case("wl_demo", [
+        # Exact structure of wl-b21-417-12100.coupling_ring_exists:
+        item(
+            "coupling_ring_exists",
+            "exists",
+            parts=["Nut", "螺母", "Knurl", "滚花", "Coupling", "锁紧", "螺套"],
+            part_ids=["coupling_nut", "metal_shell"],
+        ),
+        # Negative 1: coupling_nut_exists does NOT include metal_shell -> must stay fail!
+        item(
+            "coupling_nut_exists",
+            "exists",
+            parts=["Coupling", "锁紧", "滚花"],
+            part_ids=["coupling_nut"],
+        ),
+        # Negative 2: cable_seal_exists must NOT falsely match o_ring just because both have role=seal!
+        item(
+            "cable_seal_exists",
+            "exists",
+            parts=["线缆密封", "防水塞", "cable_seal"],
+            part_ids=["cable_seal", "seal"],
+        ),
+    ], part_numbers=["WL-B21-417-12100"]))
+
+    res = score(run, cases, "--include-drafts")
+    assert res.returncode == 0, res.stderr
+    rep = json.loads((run / "results.json").read_text(encoding="utf-8"))
+    st_map = {it["id"]: it["status"] for it in rep["cases"][0]["items"]}
+    assert st_map == {
+        "coupling_ring_exists": "pass",
+        "coupling_nut_exists": "fail",
+        "cable_seal_exists": "fail",
+    }
+
+    # Strict part_ids mode MUST NOT fall back to role
+    res_strict = score(run, cases, "--include-drafts", "--strict-part-ids")
+    assert res_strict.returncode == 0, res_strict.stderr
+    rep_strict = json.loads((run / "results.json").read_text(encoding="utf-8"))
+    st_strict = {it["id"]: it["status"] for it in rep_strict["cases"][0]["items"]}
+    assert st_strict["coupling_ring_exists"] == "fail"
+
+
+
 
 

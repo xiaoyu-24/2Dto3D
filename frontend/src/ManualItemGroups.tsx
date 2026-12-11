@@ -159,6 +159,7 @@ export function DetailVerifyItemsView({
   const [filter, setFilter] = useState<ReviewFilterMode>('all');
   const [geometryOpen, setGeometryOpen] = useState(true);
   const [wiringOtherOpen, setWiringOtherOpen] = useState(true);
+  const [pcbRefOpen, setPcbRefOpen] = useState(false);
   const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
   const changedItemIdSet = useMemo(() => new Set(changedItemIds || []), [changedItemIds]);
 
@@ -188,6 +189,7 @@ export function DetailVerifyItemsView({
   const hasManualGroups =
     groups.geometryManual.length > 0 ||
     groups.wiringOtherManual.length > 0 ||
+    groups.pcbReferenceManual.length > 0 ||
     groups.nonGeometryManual.length > 0;
 
   return (
@@ -315,6 +317,36 @@ export function DetailVerifyItemsView({
             </div>
           )}
 
+          {groups.pcbReferenceManual.length > 0 && (
+            <div className="manual-group-block is-non-geometry" data-testid="manual-group-pcb-reference">
+              <button
+                type="button"
+                className="manual-group-toggle"
+                aria-expanded={pcbRefOpen}
+                data-testid="manual-group-pcb-reference-toggle"
+                onClick={() => setPcbRefOpen((v) => !v)}
+              >
+                <span className="manual-group-caret">{pcbRefOpen ? '▾' : '▸'}</span>
+                <strong>推荐 PCB 布局 / 焊盘（非模型实体）（{groups.pcbReferenceManual.length} 项）</strong>
+                <span className="manual-group-hint">
+                  非模型实体参考尺寸（仍保持 manual_required，不计入自动通过率分母）
+                </span>
+              </button>
+              {pcbRefOpen && (
+                <div data-testid="manual-group-pcb-reference-body">
+                  <DetailTable
+                    rows={groups.pcbReferenceManual}
+                    hasImages={hasImages}
+                    hasHtml={hasHtml}
+                    changedItemIdSet={changedItemIdSet}
+                    onLocate={onLocate}
+                    onLink3D={onLink3D}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {groups.nonGeometryManual.length > 0 && (
             <div className="manual-group-block is-non-geometry" data-testid="manual-group-non-geometry">
               <button
@@ -366,6 +398,7 @@ export function PreviewGroupedRows({
 }: PreviewGroupedRowsProps) {
   const [geometryOpen, setGeometryOpen] = useState(true);
   const [wiringOtherOpen, setWiringOtherOpen] = useState(true);
+  const [pcbRefOpen, setPcbRefOpen] = useState(false);
   const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
 
   const groups = useMemo(() => partitionReviewItems(items), [items]);
@@ -496,6 +529,27 @@ export function PreviewGroupedRows({
             </td>
           </tr>
           {wiringOtherOpen && groups.wiringOtherManual.map((it) => renderRow(it, true))}
+        </>
+      )}
+
+      {groups.pcbReferenceManual.length > 0 && (
+        <>
+          <tr className="preview-group-row is-non-geometry">
+            <td colSpan={6}>
+              <button
+                type="button"
+                className="preview-group-toggle"
+                aria-expanded={pcbRefOpen}
+                data-testid="preview-group-pcb-reference-toggle"
+                onClick={() => setPcbRefOpen((v) => !v)}
+              >
+                <span>{pcbRefOpen ? '▾' : '▸'}</span>
+                <strong>推荐 PCB 布局 / 焊盘（非模型实体）（{groups.pcbReferenceManual.length} 项）</strong>
+                <span className="preview-group-hint">非模型实体参考</span>
+              </button>
+            </td>
+          </tr>
+          {pcbRefOpen && groups.pcbReferenceManual.map((it) => renderRow(it, false))}
         </>
       )}
 

@@ -1351,7 +1351,7 @@ def test_new_measures_validation_and_missing_part_or_param_errors():
 def test_manual_category_normalization_and_keyword_fallback():
     from app.reading_spec import VALID_MANUAL_CATEGORIES, normalize_and_validate_reading_spec
 
-    assert VALID_MANUAL_CATEGORIES == frozenset({"geometry", "wiring", "test", "compliance", "revision", "other"})
+    assert VALID_MANUAL_CATEGORIES == frozenset({"geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other"})
     drawing = _make_drawing(with_vector_boxes=True)
     raw = _valid_raw_spec()
     raw["dimensions"].extend(
@@ -1376,7 +1376,7 @@ def test_manual_category_normalization_and_keyword_fallback():
     dims = {d["id"]: d for d in spec["dimensions"]}
     assert dims["DM_MODEL"]["manual_category"] == "wiring"
     assert dims["DM_GEO"]["manual_category"] == "geometry"
-    assert dims["DM_BAD_CAT"]["manual_category"] == "geometry"
+    assert dims["DM_BAD_CAT"]["manual_category"] == "pcb_reference"
 
     notes = {n["id"]: n for n in spec["technical_notes"]}
     assert notes["N_REV"]["manual_category"] == "revision"
@@ -1389,6 +1389,77 @@ def test_manual_category_normalization_and_keyword_fallback():
     # Status hints must NEVER be mutated to not_applicable for manual items
     assert all(notes[k]["status_hint"] == "manual_required" for k in ("N_REV", "N_WIR", "N_COM", "N_TST", "N_GEO", "N_OTH", "N_MODEL"))
     assert notes["N_NA"]["status_hint"] == "not_applicable"
+
+
+def test_pcb_reference_classification_positive_and_negative_guards():
+    from app.reading_spec import classify_manual_category, normalize_and_validate_reading_spec
+
+    # Positive fallback cases (pure non-entity PCB layout / pad references)
+    assert classify_manual_category(None, "推荐PCB孔径，单排5孔", is_dimension=True, value=1.65) == "pcb_reference"
+    assert classify_manual_category(None, "信号焊盘宽", is_dimension=True, value=0.23) == "pcb_reference"
+    assert classify_manual_category(None, "Recommended layout land pattern pitch", is_dimension=True, value=0.5) == "pcb_reference"
+    assert classify_manual_category(None, "印制板布局推荐开孔尺寸", is_dimension=True, value=1.2) == "pcb_reference"
+    assert classify_manual_category(None, "固定槽孔宽", is_dimension=True, value=0.5, item_id="pcb_slot_w", of="*") == "pcb_reference"
+    assert classify_manual_category(None, "推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图", is_dimension=False) == "pcb_reference"
+
+    # Negative guards: items involving concrete model entity parts MUST NOT be classified as pcb_reference
+    assert classify_manual_category(None, "推荐PCB焊盘适配焊脚宽", is_dimension=True, value=0.3, of="pins") == "geometry"
+    assert classify_manual_category("pcb_reference", "引脚焊尾插入PCB长度", is_dimension=True, value=2.5, of="pins") == "geometry"
+    assert (
+        classify_manual_category(
+            None,
+            "PCB 推荐布局为元件侧俯视，公差 ±0.03 mm。固定焊片按每端一件登记，同端两个焊脚的内部连体情况需核对。",
+            "图中提供外视及焊盘布局，端部金属件内部形状需实物核对。",
+            is_dimension=False,
+            item_id="pcb",
+        )
+        == "geometry"
+    )
+    assert (
+        classify_manual_category(
+            None,
+            "线性通差0.0 ±0.35，0.00 ±0.25，0.000 ±0.10 mm。推荐PCB布局未注公差±0.05 mm。",
+            is_dimension=False,
+            item_id="tol",
+        )
+        == "geometry"
+    )
+    assert (
+        classify_manual_category(
+            None,
+            "推荐PCB布局未注公差±0.05 mm。标题栏一般线性公差按一、二、三位小数分别为±0.35、±0.25、±0.10 mm。",
+            is_dimension=False,
+            item_id="tolerances",
+        )
+        != "pcb_reference"
+    )
+    assert (
+        classify_manual_category(
+            None,
+            "Circuit 1 引线指向主视图最右针。PCB 布局从元件侧观察。",
+            "检查针序与视向。",
+            is_dimension=False,
+            item_id="N3",
+        )
+        == "wiring"
+    )
+    assert classify_manual_category(None, "壳体定位柱外径与PCB定位孔配合", is_dimension=True, value=0.75) == "geometry"
+
+    # End-to-end normalization preserves explicit pcb_reference and keeps measure='manual'
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"].extend(
+        [
+            {"id": "pcb_layout", "desc": "推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图", "measure": "manual", "manual_category": "pcb_reference", "page": 1},
+            {"id": "pin_pcb_tail", "desc": "引脚焊尾长（适配PCB）", "value": 2.0, "measure": "manual", "of": "pins", "manual_category": "pcb_reference", "page": 1},
+        ]
+    )
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    dims = {d["id"]: d for d in spec["dimensions"]}
+    assert dims["pcb_layout"]["measure"] == "manual"
+    assert dims["pcb_layout"]["manual_category"] == "pcb_reference"
+    assert dims["pin_pcb_tail"]["measure"] == "manual"
+    assert dims["pin_pcb_tail"]["manual_category"] == "geometry"
 
 
 def test_hole_to_face_and_solid_span_spec_validation():
@@ -1472,6 +1543,271 @@ def test_hole_to_face_and_solid_span_spec_validation():
     _expect_err({"id": "SS3", "desc": "非法count", "value": 10.0, "measure": "solid_span", "of": "pins", "direction": "+x", "count": 1}, "count")
     _expect_err({"id": "SS4", "desc": "未知of", "value": 10.0, "measure": "solid_span", "of": "ghost_pins", "direction": "+x"}, "ghost_pins")
     _expect_err({"id": "SS5", "desc": "非正值", "value": 0.0, "measure": "solid_span", "of": "pins", "direction": "+x"}, "value")
+
+
+def test_part_number_prefix_normalization_positive_and_negative_cases():
+    from app.agent_runner import render_acceptance_report
+    from app.reading_review import compare_reading_and_review, select_key_review_items
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    def _run_pn_compare(mod_pn: str, rev_pn: str, *, user_hint: str | None = None):
+        raw = _valid_raw_spec()
+        raw["part_number"] = {"value": mod_pn, "source": "drawing", "page": 1, "bbox": [0.87, 0.87, 0.98, 0.91]}
+        raw["dimensions"] = []
+        spec = normalize_and_validate_reading_spec(raw, None)
+        key_items = select_key_review_items(spec)
+        return compare_reading_and_review(
+            spec,
+            key_items,
+            {"part_number": {"status": "ok", "value": rev_pn, "page": 1, "note": "标题栏读数"}, "items": []},
+            reviewer_model="deepseek-flash",
+            reviewer_family="deepseek",
+            user_hint=user_hint,
+        )
+
+    # 1. Real case: gb-power-cord (PSB-10/QT3 vs 国标线PSB-10/QT3) -> consistent_normalized, NO conflict!
+    res_gb = _run_pn_compare("PSB-10/QT3", "国标线PSB-10/QT3")
+    assert res_gb["status"] == "consistent"
+    assert res_gb["conflicts"] == []
+    assert res_gb["part_number_diff"]["status"] == "consistent_normalized"
+    assert "已归一：去除前缀『国标线』" in res_gb["part_number_diff"]["note"]
+    assert res_gb["part_number_diff"]["normalization"]["removed_prefix"] == "国标线"
+
+    # Fullwidth / punctuation / spaces around CJK prefix also normalized
+    res_fw = _run_pn_compare("PSB-10/QT3", "国标线：ＰＳＢ－１０／ＱＴ３")
+    assert res_fw["part_number_diff"]["status"] == "consistent_normalized"
+    assert res_fw["conflicts"] == []
+
+    # CJK suffix with parentheses
+    res_suf = _run_pn_compare("PSB-10/QT3", "PSB-10/QT3（国标线）")
+    assert res_suf["part_number_diff"]["status"] == "consistent_normalized"
+    assert res_suf["conflicts"] == []
+
+    # Report explicitly writes out normalization note
+    rep = render_acceptance_report(
+        part_number="PSB-10/QT3",
+        title="国标电源线",
+        filename="gb.pdf",
+        source_sha256="a" * 64,
+        model_name="gpt-6.2-astra",
+        validation={"solids": 1, "checks": []},
+        step_sha256="b" * 64,
+        html_sha256="c" * 64,
+        job_sha256="d" * 64,
+        usage={"input_tokens": 10, "output_tokens": 5},
+        review_diff=res_gb,
+        reviewer_model_name="deepseek-flash",
+    ).decode("utf-8")
+    assert "consistent_normalized" in rep
+    assert "已归一：去除前缀『国标线』" in rep
+
+    # 2. Required negative cases: ANY alphanumeric/separator mismatch MUST remain disputed!
+    for rev_bad in (
+        "PSB-10/QT2",            # digit diff
+        "国标线PSB-10/QT",        # missing trailing digit
+        "PSB10/QT3",             # missing hyphen
+        "A国标线PSB-10/QT3",      # extra ASCII letter in prefix
+        "2号国标线PSB-10/QT3",    # extra digit in prefix
+        "国标线PSB-10/QT3-A",    # extra suffix code
+    ):
+        res_bad = _run_pn_compare("PSB-10/QT3", rev_bad)
+        assert res_bad["part_number_diff"]["status"] == "disputed", f"Expected disputed for {rev_bad!r}"
+        assert res_bad["status"] == "disputed"
+        assert len(res_bad["conflicts"]) == 1
+
+    # 3. Existing wildcard template matching and user_specified remain unchanged
+    res_tpl = _run_pn_compare("M08A03-01-010", "M08AXX-01-010")
+    assert res_tpl["part_number_diff"]["status"] == "consistent"
+    assert res_tpl["conflicts"] == []
+
+    res_hint = _run_pn_compare("B200528F0-23211A101", "B200528F0-2XX1XXX01", user_hint="B200528F0-23211A101")
+    assert res_hint["part_number_diff"]["status"] == "user_specified"
+    assert res_hint["conflicts"] == []
+
+
+def test_derived_from_not_reviewable_conditions_and_real_b200528f0_fixture():
+    from app.agent_runner import render_acceptance_report
+    from app.reading_review import (
+        build_blind_review_payload,
+        compare_reading_and_review,
+        select_key_review_items,
+    )
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    # Real case fixture: b200528f0 where body_length = 2.00 * N (N=16)
+    raw = {
+        "part_number": {"value": "B200528F0-23211A101", "source": "user_supplied", "ref": "notes", "page": 1},
+        "title": "2.00MM FEMALE HEADER DUAL ROW DIP",
+        "unit": "mm",
+        "variant_selection": {
+            "mode": "auto",
+            "selected": "B200528F0-23211A101",
+            "candidates": ["B200528F0-23211A101", "B200528F0-22011A101"],
+            "basis": "主视图绘双排16位共32针",
+        },
+        "parts": [
+            {"part_id": "housing", "label": "黑色PPS绝缘座", "role": "insulator", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "pins", "label": "车制黄铜外套", "role": "pin", "expected_solids": 32, "source": "drawing", "page": 1},
+        ],
+        "dimensions": [
+            {
+                "id": "body_length",
+                "desc": "壳长＝2.00×每排位数16",
+                "value": 32.0,
+                "tol": [-0.5, 0.5],
+                "unit": "mm",
+                "measure": "extent",
+                "rank": "max",
+                "of": "housing",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.077, 0.152, 0.491, 0.18],
+                "derived_from": {"formula": "2.00×N", "inputs": {"N": 16}},
+            },
+            {
+                "id": "body_width",
+                "desc": "绝缘座宽度",
+                "value": 4.2,
+                "tol": [-0.25, 0.25],
+                "unit": "mm",
+                "measure": "extent",
+                "rank": "mid",
+                "of": "housing",
+                "source": "drawing",
+                "page": 1,
+                "bbox": [0.525, 0.226, 0.549, 0.307],
+            },
+        ],
+        "technical_notes": [],
+    }
+    spec = normalize_and_validate_reading_spec(raw, None)
+    body_len_dim = next(d for d in spec["dimensions"] if d["id"] == "body_length")
+    assert body_len_dim["derived_from"] == {"formula": "2.00×N", "inputs": {"N": 16}}
+
+    # Zero-leak blind payload still runs and does not leak 32.0 or 16
+    drawing = _make_drawing(with_vector_boxes=False)
+    key_items = select_key_review_items(spec)
+    payload = build_blind_review_payload(drawing, spec, key_items)
+    assert "32" not in payload["user_text"]
+
+    # Case A (all 3 conditions met): derived_from present + reviewer null + no different concrete value -> not_reviewable, NO conflict!
+    review_b200 = {
+        "items": [
+            {"id": "body_length", "status": "uncertain", "value": None, "present": None, "page": 1, "note": "红框标注为 2.00×No. of Positions±0.50，未给定每排位数"},
+            {"id": "body_width", "status": "ok", "value": 4.2, "present": None, "page": 1, "note": "4.20"},
+        ]
+    }
+    diff_nr = compare_reading_and_review(
+        spec,
+        key_items,
+        review_b200,
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_nr["status"] == "consistent"
+    assert diff_nr["conflicts"] == []
+    bl_row = next(r for r in diff_nr["item_diffs"] if r["id"] == "body_length")
+    assert bl_row["status"] == "not_reviewable"
+    assert bl_row["status"] != "consistent"
+    assert "未经二次盲读（公式推算值：2.00×N，N=16）" in bl_row["note"]
+    assert "自动选型" in bl_row["note"]
+    assert "B200528F0-23211A101" in bl_row["note"]
+    # Honest summary count: not_reviewable MUST NOT be counted as consistent
+    assert diff_nr["summary"]["consistent"] == 1
+    assert diff_nr["summary"]["not_reviewable"] == 1
+    assert diff_nr["summary"]["disputed"] == 0
+
+    # Report renders not_reviewable clearly and includes auto variant info
+    rep = render_acceptance_report(
+        part_number="B200528F0-23211A101",
+        title="FEMALE HEADER",
+        filename="b200.pdf",
+        source_sha256="a" * 64,
+        model_name="gpt-6.2-astra",
+        validation={"solids": 33, "checks": []},
+        step_sha256="b" * 64,
+        html_sha256="c" * 64,
+        job_sha256="d" * 64,
+        usage={"input_tokens": 10, "output_tokens": 5},
+        reading_spec=spec,
+        review_diff=diff_nr,
+        reviewer_model_name="deepseek-flash",
+    ).decode("utf-8")
+    assert "not_reviewable" in rep
+    assert "未经二次盲读（公式推算值：2.00×N，N=16）" in rep
+    assert "自动选型" in rep
+
+    # Case B (negative): derived_from present, but reviewer gives a DIFFERENT concrete value -> MUST be disputed!
+    review_diff_val = {
+        "items": [
+            {"id": "body_length", "status": "ok", "value": 28.0, "present": None, "page": 1, "note": "读为 28.0"},
+            {"id": "body_width", "status": "ok", "value": 4.2, "present": None, "page": 1, "note": "4.20"},
+        ]
+    }
+    diff_real_conflict = compare_reading_and_review(
+        spec,
+        key_items,
+        review_diff_val,
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_real_conflict["status"] == "disputed"
+    assert len(diff_real_conflict["conflicts"]) == 1
+    assert diff_real_conflict["conflicts"][0]["id"] == "body_length"
+    assert next(r for r in diff_real_conflict["item_diffs"] if r["id"] == "body_length")["status"] == "disputed"
+
+    # Case C (negative): derived_from present, reviewer status=uncertain BUT still gave a differing number -> MUST be disputed!
+    review_uncertain_val = {
+        "items": [
+            {"id": "body_length", "status": "uncertain", "value": 24.0, "present": None, "page": 1, "note": "疑似 24"},
+            {"id": "body_width", "status": "ok", "value": 4.2, "present": None, "page": 1, "note": "4.20"},
+        ]
+    }
+    diff_uv = compare_reading_and_review(
+        spec,
+        key_items,
+        review_uncertain_val,
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_uv["status"] == "disputed"
+    assert next(r for r in diff_uv["item_diffs"] if r["id"] == "body_length")["status"] == "disputed"
+
+    # Case D (negative): NO derived_from + reviewer null -> MUST be disputed (real hanging confirmation)!
+    review_width_null = {
+        "items": [
+            {"id": "body_length", "status": "uncertain", "value": None, "present": None, "page": 1, "note": "公式"},
+            {"id": "body_width", "status": "uncertain", "value": None, "present": None, "page": 1, "note": "模糊"},
+        ]
+    }
+    diff_wn = compare_reading_and_review(
+        spec,
+        key_items,
+        review_width_null,
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+    )
+    assert diff_wn["status"] == "disputed"
+    assert [c["id"] for c in diff_wn["conflicts"]] == ["body_width"]
+
+    # Case E (negative): reviewer_error -> MUST remain reviewer_error + disputed even with derived_from
+    diff_err = compare_reading_and_review(
+        spec,
+        key_items,
+        None,
+        reviewer_model="deepseek-flash",
+        reviewer_family="deepseek",
+        reviewer_error="评审响应解析失败",
+    )
+    assert diff_err["status"] == "reviewer_error"
+    assert all(r["status"] == "disputed" for r in diff_err["item_diffs"])
+
+    # Case F (validation): malformed derived_from raises ValueError
+    bad_derived = _valid_raw_spec()
+    bad_derived["dimensions"][0]["derived_from"] = {"formula": "", "inputs": {}}
+    with pytest.raises(ValueError, match="derived_from"):
+        normalize_and_validate_reading_spec(bad_derived, None)
+
 
 
 

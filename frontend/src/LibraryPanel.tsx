@@ -19,7 +19,13 @@ export type LibraryRefsSnapshot = {
   series_key?: string;
   entries?: { id: number; part_number?: string; drawing_version?: string | null; approved_by_login?: string; approved_at?: string }[];
   changed_item_ids?: string[];
-  injected_parts?: { part_id: string; label?: string; basis?: string; entry_id?: number }[];
+  diff?: {
+    items?: { field_path?: string; kind?: string; item_id?: string; desc?: string }[];
+    renamed?: { old_id: string; new_id: string; desc?: string; label?: string }[];
+    summary_lines?: string[];
+  };
+  injected_parts?: { part_id: string; label?: string; role?: string; expected_solids?: number; basis?: string; entry_id?: number }[];
+  inferred_notes?: { entry_id: number; entry_part_number?: string; text: string }[];
   conflicts?: { part_id: string; detail?: string; entry_id?: number }[];
 };
 
