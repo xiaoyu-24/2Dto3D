@@ -47,7 +47,9 @@ function renderDetailRows(
           : it.ref?.startsWith('attachment:')
             ? `附件 ${it.ref.slice('attachment:'.length)}`
             : '用户资料'
-        : `P${it.page || 1} · ${it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测'}`;
+        : srcMeta.kind === 'external'
+          ? `外部引用 · ${it.ext_ref || 'ext'}`
+          : `P${it.page || 1} · ${it.bbox_confidence === 'vector_calibrated' ? '矢量精准' : '视觉估测'}`;
     const catMeta = it.status === 'manual_required' ? MANUAL_CATEGORY_META[resolveManualCategory(it)] : null;
     return (
       <tr
@@ -86,10 +88,10 @@ function renderDetailRows(
               type="button"
               className="secondary btn-sm"
               data-testid={`detail-locate-${it.id}`}
-              disabled={!opts.hasImages && srcMeta.kind !== 'user_supplied'}
+              disabled={!opts.hasImages && srcMeta.kind !== 'user_supplied' && srcMeta.kind !== 'external'}
               onClick={() => opts.onLocate(it)}
             >
-              定位原图
+              {srcMeta.kind === 'external' ? '查看引用' : '定位原图'}
             </button>
             {opts.hasHtml && (
               <button
@@ -452,7 +454,9 @@ export function PreviewGroupedRows({
                   : it.ref?.startsWith('attachment:')
                     ? `附件${it.ref.slice('attachment:'.length)}`
                     : '用户资料'
-                : `P${it.page || 1}`}
+                : srcMeta.kind === 'external'
+                  ? (it.ext_ref || '外部资料')
+                  : `P${it.page || 1}`}
             </span>
           </div>
         </td>

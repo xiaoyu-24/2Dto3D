@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from app.auth import current_user, require_member_access, require_owner_if_own, require_workspace_access
 from app.db import engine, one, rows
+from app.external_research import summarize_external_research_for_api
 from app.file_stream import archive_chunks, blob_chunks
 from app.m1_delivery import ARTIFACTS
 from app.m1_sample import checked_blob, encode_json
@@ -312,10 +313,12 @@ def version_drawing(version_id: int, user: User):
         reading_version = 0
         reading_spec = None
         review_diff = None
+        external_research = None
 
         dyn = one(
             conn,
-            """SELECT r.validation_sha, r.reading_sha, r.reading_version, r.review_diff_sha, q.output_sha
+            """SELECT r.validation_sha, r.reading_sha, r.reading_version, r.review_diff_sha,
+                      r.external_research_sha, q.output_sha
                FROM dynamic_run r
                LEFT JOIN task_stage q ON q.task_id=r.task_id AND q.stage_name='dynamic_convert'
                WHERE r.task_id=:task""",
@@ -327,6 +330,9 @@ def version_drawing(version_id: int, user: User):
             reading_version = int(dyn["reading_version"] or 0)
             reading_spec = _read_checked_json(conn, dyn["reading_sha"])
             review_diff = _read_checked_json(conn, dyn["review_diff_sha"])
+            external_research = summarize_external_research_for_api(
+                _read_checked_json(conn, dyn.get("external_research_sha"))
+            )
             val_raw = _read_checked_json(conn, dyn["validation_sha"])
             if isinstance(val_raw, dict):
                 validation = {
@@ -378,6 +384,7 @@ def version_drawing(version_id: int, user: User):
         "reading_version": reading_version,
         "reading_spec": reading_spec,
         "review_diff": review_diff,
+        "external_research": external_research,
     }
 
 

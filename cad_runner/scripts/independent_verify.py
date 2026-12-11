@@ -970,7 +970,9 @@ def verify_against_reading_spec(
             f"部件 `{mm['part_id']}` 实体数不一致：图纸期望 {mm['expected_solids']}，模型实际 {mm['actual_solids']}"
         )
 
-    def _maybe_block(measure_name: str, msg: str) -> None:
+    def _maybe_block(measure_name: str, msg: str, *, item_source: str = "drawing") -> None:
+        if item_source == "external":
+            return
         if measure_name in NEW_MEASURES and eff_new_mode != "gate":
             return
         blocking_details.append(msg)
@@ -1006,6 +1008,10 @@ def verify_against_reading_spec(
         }
         if d.get("ref"):
             base_entry["ref"] = str(d["ref"])
+        if d.get("ext_ref"):
+            base_entry["ext_ref"] = str(d["ext_ref"])
+        if source == "external":
+            base_entry["non_blocking_external"] = True
         for extra_k in ("of_face", "to_face", "axis", "mode", "direction", "count", "select"):
             if d.get(extra_k) is not None:
                 base_entry[extra_k] = d[extra_k]
@@ -1045,13 +1051,13 @@ def verify_against_reading_spec(
             else:
                 base_entry["status"] = "verified_fail"
                 base_entry["detail"] = f"图纸要求部件 `{of_ref}` 不存在或无实体"
-                blocking_details.append(f"{did} (`{of_ref}` exists): {base_entry['detail']}")
+                _maybe_block(measure, f"{did} (`{of_ref}` exists): {base_entry['detail']}", item_source=source)
         elif measure == "count":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
                 if source in _REQUIRED_SOURCES:
-                    blocking_details.append(f"{did} (`{of_ref}` count): 未匹配到零件 `{of_ref}`")
+                    _maybe_block(measure, f"{did} (`{of_ref}` count): 未匹配到零件 `{of_ref}`", item_source=source)
             else:
                 actual = sum(len(_get_solids(sh)) for sh in of_shapes)
                 exp_int = int(round(float(expected)))
@@ -1062,13 +1068,13 @@ def verify_against_reading_spec(
                 else:
                     base_entry["status"] = "verified_fail"
                     base_entry["detail"] = f"期望实体数 {exp_int}，实测 {actual}"
-                    blocking_details.append(f"{did} (`{of_ref}` count): 期望 {exp_int}，实测 {actual}")
+                    _maybe_block(measure, f"{did} (`{of_ref}` count): 期望 {exp_int}，实测 {actual}", item_source=source)
         elif measure == "extent":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
                 if source in _REQUIRED_SOURCES:
-                    blocking_details.append(f"{did} (`{of_ref}` extent): 未匹配到零件 `{of_ref}`")
+                    _maybe_block(measure, f"{did} (`{of_ref}` extent): 未匹配到零件 `{of_ref}`", item_source=source)
             else:
                 s_min, s_mid, s_max = _combined_sorted_extents(of_shapes)
                 picked = s_min if rank == "min" else (s_mid if rank == "mid" else s_max)
@@ -1083,8 +1089,10 @@ def verify_against_reading_spec(
                 else:
                     base_entry["status"] = "verified_fail"
                     base_entry["detail"] = f"期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm"
-                    blocking_details.append(
-                        f"{did} (`{of_ref}` {rank or 'max'}): 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]，实测 {measured}"
+                    _maybe_block(
+                        measure,
+                        f"{did} (`{of_ref}` {rank or 'max'}): 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]，实测 {measured}",
+                        item_source=source,
                     )
         elif measure == "single_solid_extent":
             solids = [s for sh in of_shapes for s in _get_solids(sh)] if of_ok else []
@@ -1092,7 +1100,7 @@ def verify_against_reading_spec(
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}` 或实体为空"
                 if source in _REQUIRED_SOURCES:
-                    blocking_details.append(f"{did} (`{of_ref}` single_solid_extent): 未匹配到零件 `{of_ref}`")
+                    _maybe_block(measure, f"{did} (`{of_ref}` single_solid_extent): 未匹配到零件 `{of_ref}`", item_source=source)
             else:
                 idx = 0 if rank == "min" else (1 if rank == "mid" else 2)
                 vals = [_combined_sorted_extents([s])[idx] for s in solids]
@@ -1115,20 +1123,20 @@ def verify_against_reading_spec(
                         f"逐实体单件包围盒 {len(vals)} 个实体越界：范围 {min(vals):.3f}~{max(vals):.3f}mm，"
                         f"最偏 {measured}mm 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]"
                     )
-                    blocking_details.append(f"{did} (`{of_ref}` {rank or 'max'}): {base_entry['detail']}")
+                    _maybe_block(measure, f"{did} (`{of_ref}` {rank or 'max'}): {base_entry['detail']}", item_source=source)
         elif measure == "pitch":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"模型中未找到对应 part_id `{of_ref}`"
                 if source in _REQUIRED_SOURCES:
-                    blocking_details.append(f"{did} (`{of_ref}` pitch): 未匹配到零件 `{of_ref}`")
+                    _maybe_block(measure, f"{did} (`{of_ref}` pitch): 未匹配到零件 `{of_ref}`", item_source=source)
             else:
                 pitch = _min_centroid_pitch(of_shapes)
                 if pitch is None:
                     base_entry["measured"] = None
                     base_entry["status"] = "verified_fail"
                     base_entry["detail"] = "目标实体数不足 2 个，无法测量中心距"
-                    blocking_details.append(f"{did} (`{of_ref}` pitch): 实体不足 2 个")
+                    _maybe_block(measure, f"{did} (`{of_ref}` pitch): 实体不足 2 个", item_source=source)
                 else:
                     measured = round(pitch, 3)
                     base_entry["measured"] = measured
@@ -1139,8 +1147,10 @@ def verify_against_reading_spec(
                     else:
                         base_entry["status"] = "verified_fail"
                         base_entry["detail"] = f"期望中心距 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm"
-                        blocking_details.append(
-                            f"{did} (`{of_ref}` pitch): 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]，实测 {measured}"
+                        _maybe_block(
+                            measure,
+                            f"{did} (`{of_ref}` pitch): 期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]，实测 {measured}",
+                            item_source=source,
                         )
         elif measure == "touch":
             to_ok, to_shapes = _resolve_target(restored, to_ref)
@@ -1153,14 +1163,14 @@ def verify_against_reading_spec(
                 base_entry["status"] = "unmatched"
                 base_entry["detail"] = f"未匹配到接触部件：{', '.join(missing_pair)}"
                 if source in _REQUIRED_SOURCES:
-                    blocking_details.append(f"{did} (`{of_ref}`->{to_ref} touch): {base_entry['detail']}")
+                    _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} touch): {base_entry['detail']}", item_source=source)
             else:
                 ok_touch, gap_mm, detail = _solids_touch_check(of_shapes, to_shapes, max_gap=0.05)
                 base_entry["measured"] = gap_mm
                 base_entry["status"] = "verified_pass" if ok_touch else "verified_fail"
                 base_entry["detail"] = detail
                 if not ok_touch:
-                    blocking_details.append(f"{did} (`{of_ref}`->{to_ref} touch): {detail}")
+                    _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} touch): {detail}", item_source=source)
         elif measure == "face_offset":
             to_ok, to_shapes = _resolve_target(restored, to_ref)
             if not of_ok or not to_ok or expected is None:
@@ -1194,7 +1204,7 @@ def verify_against_reading_spec(
                     else:
                         base_entry["status"] = "verified_fail"
                         base_entry["detail"] = f"期望端面距 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm（{detail}）"
-                        _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} face_offset): {base_entry['detail']}")
+                        _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} face_offset): {base_entry['detail']}", item_source=source)
         elif measure == "gap":
             to_ok, to_shapes = _resolve_target(restored, to_ref)
             if not of_ok or not to_ok or expected is None:
@@ -1226,7 +1236,7 @@ def verify_against_reading_spec(
                     else:
                         base_entry["status"] = "verified_fail"
                         base_entry["detail"] = f"期望最小间隙 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm"
-                        _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} gap): {base_entry['detail']}")
+                        _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} gap): {base_entry['detail']}", item_source=source)
         elif measure == "hole_diameter":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
@@ -1247,7 +1257,7 @@ def verify_against_reading_spec(
                 if st == "manual_required":
                     base_entry["manual_category"] = "geometry"
                 elif st == "verified_fail":
-                    _maybe_block(measure, f"{did} (`{of_ref}` hole_diameter): {detail}")
+                    _maybe_block(measure, f"{did} (`{of_ref}` hole_diameter): {detail}", item_source=source)
         elif measure == "hole_pitch":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
@@ -1270,7 +1280,7 @@ def verify_against_reading_spec(
                 if st == "manual_required":
                     base_entry["manual_category"] = "geometry"
                 elif st == "verified_fail":
-                    _maybe_block(measure, f"{did} (`{of_ref}` hole_pitch): {detail}")
+                    _maybe_block(measure, f"{did} (`{of_ref}` hole_pitch): {detail}", item_source=source)
         elif measure == "hole_to_face":
             to_ok, to_shapes = _resolve_target(restored, to_ref)
             if not of_ok or not to_ok or expected is None:
@@ -1304,7 +1314,7 @@ def verify_against_reading_spec(
                 if st == "manual_required":
                     base_entry["manual_category"] = "geometry"
                 elif st == "verified_fail":
-                    _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} hole_to_face): {detail}")
+                    _maybe_block(measure, f"{did} (`{of_ref}`->{to_ref} hole_to_face): {detail}", item_source=source)
         elif measure == "solid_span":
             if not of_ok or expected is None:
                 base_entry["status"] = "unmatched"
@@ -1325,7 +1335,7 @@ def verify_against_reading_spec(
                 if st == "manual_required":
                     base_entry["manual_category"] = "geometry"
                 elif st == "verified_fail":
-                    _maybe_block(measure, f"{did} (`{of_ref}` solid_span): {detail}")
+                    _maybe_block(measure, f"{did} (`{of_ref}` solid_span): {detail}", item_source=source)
         else:
             base_entry["status"] = "manual_required"
             base_entry["detail"] = f"未识别测量类型 {measure!r}，降级人工核对"

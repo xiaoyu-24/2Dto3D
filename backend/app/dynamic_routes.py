@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from app.auth import current_user, require_owner_if_own, require_workspace_access
 from app.db import engine, one, rows
+from app.external_research import summarize_external_research_for_api
 from app.library import (
     compute_reading_spec_diff,
     extract_drawing_version,
@@ -41,6 +42,7 @@ class RerunRequest(BaseModel):
     clear_reviewer: bool = False
     user_hint: str | None = Field(default=None, max_length=1000)
     user_notes: str | None = Field(default=None, max_length=4000)
+    refresh_external: bool = False
 
 
 class UpdateNotesRequest(BaseModel):
@@ -91,6 +93,8 @@ def dynamic_detail(task_id: int, user: User):
         reading_spec = json.loads(reading_raw) if reading_raw else None
         review_diff_raw = _read_blob(conn, row.get("review_diff_sha"))
         review_diff = json.loads(review_diff_raw) if review_diff_raw else None
+        ext_raw = _read_blob(conn, row.get("external_research_sha"))
+        ext_snapshot = json.loads(ext_raw) if ext_raw else None
         attachments = [serialize_attachment(a) for a in load_task_attachments(conn, task_id)]
         ver = one(conn, VERSION_SELECT + " WHERE v.task_id=:task", task=task_id)
         lib_entry = get_active_library_entry_for_task(conn, task_id)
@@ -105,6 +109,11 @@ def dynamic_detail(task_id: int, user: User):
         if (rev_name or row["reviewer_profile_id"] is not None)
         else None
     )
+
+    steps_list = json.loads(row["steps_json"]) if row["steps_json"] else []
+    ext_summary = summarize_external_research_for_api(ext_snapshot)
+    if ext_summary is not None and any(isinstance(s, dict) and s.get("kind") == "external_research_cached" for s in steps_list):
+        ext_summary["cached"] = True
 
     return {
         "task_id": row["task_id"],
@@ -132,7 +141,7 @@ def dynamic_detail(task_id: int, user: User):
         "error_text": row["error_text"] or row["stage_error"],
         "pages": manifest.get("pages", []) if manifest else [],
         "image_keys": list((manifest.get("images") or {}).keys()) if manifest else [],
-        "steps": json.loads(row["steps_json"]) if row["steps_json"] else [],
+        "steps": steps_list,
         "pending_question": json.loads(row["pending_question"]) if row["pending_question"] else None,
         "answer_text": row["answer_text"],
         "answered_by": row["answered_by_login"],
@@ -146,6 +155,8 @@ def dynamic_detail(task_id: int, user: User):
         "library_refs": json.loads(row["library_refs_json"]) if isinstance(row.get("library_refs_json"), (str, bytes)) else row.get("library_refs_json"),
         "bypass_library": bool(row.get("bypass_library")),
         "library_entry": lib_entry,
+        "external_research": ext_summary,
+        "refresh_external": bool(row.get("refresh_external")),
         "job_code": job_code,
         "version": metadata(ver) if ver else None,
     }
@@ -215,7 +226,14 @@ def confirm_dynamic(task_id: int, data: ConfirmAnswer, user: User):
 
 
 @router.post("/tasks/{task_id}/dynamic/rerun")
-def rerun_dynamic(task_id: int, data: RerunRequest, user: User, bypass_library: bool = False):
+def rerun_dynamic(
+    task_id: int,
+    data: RerunRequest,
+    user: User,
+    bypass_library: bool = False,
+    refresh_external: bool = False,
+):
+    eff_refresh_external = bool(refresh_external or data.refresh_external)
     with engine.begin() as conn:
         row = _load_dynamic_task(conn, task_id, user["id"], write=True)
         stage = one(conn, "SELECT * FROM task_stage WHERE id=:id FOR UPDATE", id=row["stage_id"])
@@ -295,6 +313,7 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User, bypass_library: 
             reviewer_profile_id=:rpid, reviewer_provider_name=:rpname,
             reviewer_model_protocol=:rproto, reviewer_model_name=:rmodel,
             reading_sha=NULL, reading_version=0, review_diff_sha=NULL,
+            external_research_sha=NULL, refresh_external=:refresh_ext,
             library_mode=NULL, library_refs_json=NULL, bypass_library=:bypass,
             answer_text=NULL, answered_by=NULL, answered_at=NULL,
             user_hint=:hint, user_notes=:notes, pending_question=NULL, error_text=NULL
@@ -306,6 +325,7 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User, bypass_library: 
                 "rpname": (reviewer_cfg.provider_name or reviewer_cfg.model_name) if reviewer_cfg else None,
                 "rproto": reviewer_cfg.protocol if reviewer_cfg else None,
                 "rmodel": reviewer_cfg.model_name if reviewer_cfg else None,
+                "refresh_ext": 1 if eff_refresh_external else 0,
                 "bypass": 1 if bypass_library else 0,
                 "hint": next_hint,
                 "notes": next_notes,
@@ -325,6 +345,7 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User, bypass_library: 
                 "reviewer_profile_id": reviewer_cfg.profile_id if reviewer_cfg else None,
                 "reviewer_provider_name": (reviewer_cfg.provider_name or reviewer_cfg.model_name) if reviewer_cfg else None,
                 "bypass_library": bool(bypass_library),
+                "refresh_external": eff_refresh_external,
                 "notes_changed": bool(notes_changed),
                 "prev_reading_sha": prev_reading_sha_hex if notes_changed else None,
             },
@@ -342,6 +363,7 @@ def rerun_dynamic(task_id: int, data: RerunRequest, user: User, bypass_library: 
             else None
         ),
         "bypass_library": bool(bypass_library),
+        "refresh_external": eff_refresh_external,
         "queued": True,
     }
 

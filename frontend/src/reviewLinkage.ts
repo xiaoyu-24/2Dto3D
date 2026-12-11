@@ -1,4 +1,4 @@
-export type ReviewSourceKind = 'drawing' | 'rule' | 'user_confirmed' | 'user_supplied' | 'inferred';
+export type ReviewSourceKind = 'drawing' | 'rule' | 'user_confirmed' | 'user_supplied' | 'external' | 'inferred';
 
 export type ManualCategory = 'geometry' | 'wiring' | 'pcb_reference' | 'test' | 'compliance' | 'revision' | 'other';
 
@@ -29,6 +29,8 @@ export type IndependentVerifyItem = {
   manual_category?: ManualCategory | string | null;
   source: string;
   ref?: string | null;
+  ext_ref?: string | null;
+  non_blocking_external?: boolean;
   rule_version?: string | number | null;
   page: number;
   bbox?: number[] | null;
@@ -105,6 +107,9 @@ export function getSourceBadgeMeta(
   if (norm === 'user_supplied') {
     return { kind: 'user_supplied', label: '用户资料', cls: 'is-user_supplied' };
   }
+  if (norm === 'external') {
+    return { kind: 'external', label: '外部资料', cls: 'is-external' };
+  }
   return { kind: 'inferred', label: '模型推断', cls: 'is-inferred' };
 }
 
@@ -137,9 +142,12 @@ function collectRefIds(ref: string | string[] | null | undefined): string[] {
  * Never fuzzy-matches or guesses part IDs.
  */
 export function resolveItemPartIds(
-  item: Pick<IndependentVerifyItem, 'status' | 'of' | 'to' | 'measure'>,
+  item: Pick<IndependentVerifyItem, 'status' | 'of' | 'to' | 'measure'> & { source?: string },
   availablePartIds: Iterable<string>,
 ): PartResolveResult {
+  if (String(item.source || '').trim().toLowerCase() === 'external') {
+    return { kind: 'none', partIds: [] };
+  }
   if (item.status === 'unmatched' || item.status === 'not_applicable') {
     return { kind: 'none', partIds: [] };
   }

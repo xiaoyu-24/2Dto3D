@@ -39,6 +39,8 @@ def account():
         ws_id = default_workspace_id(conn)
         # Single-workspace tests share project_id=1, so reset per-workspace state between fixtures.
         for table in (
+            "external_archive_blob",
+            "external_evidence_cache",
             "reading_correction_log",
             "library_series_rule",
             "library_entry",
@@ -68,9 +70,18 @@ def account():
         )
         conn.execute(
             text(
-                """INSERT INTO platform_setting (id, max_concurrent_tasks, updated_by)
-                   VALUES (1, 2, NULL)
-                   ON DUPLICATE KEY UPDATE max_concurrent_tasks=2, updated_by=NULL"""
+                """INSERT INTO platform_setting (
+                       id, max_concurrent_tasks, updated_by,
+                       external_research_enabled, research_profile_id,
+                       research_max_searches, research_max_fetches,
+                       research_archive_fetch, research_cache_ttl_days
+                   )
+                   VALUES (1, 2, NULL, 0, NULL, 3, 5, 1, 180)
+                   ON DUPLICATE KEY UPDATE
+                     max_concurrent_tasks=2, updated_by=NULL,
+                     external_research_enabled=0, research_profile_id=NULL,
+                     research_max_searches=3, research_max_fetches=5,
+                     research_archive_fetch=1, research_cache_ttl_days=180"""
             )
         )
         user_id = conn.execute(

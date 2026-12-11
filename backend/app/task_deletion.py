@@ -96,12 +96,39 @@ def cleanup_orphan_blobs(conn, candidate_shas: Iterable[bytes | None]) -> int:
                 OR geometry_sha=:s OR snapshot_sha=:s OR html_sha=:s OR step_sha=:s OR report_sha=:s
              UNION ALL SELECT 1 FROM dynamic_run
                WHERE job_code_sha=:s OR validation_sha=:s OR reading_sha=:s OR review_diff_sha=:s
+                  OR external_research_sha=:s
              UNION ALL SELECT 1 FROM dynamic_attachment WHERE sha=:s
+             UNION ALL SELECT 1 FROM external_evidence_cache WHERE snapshot_sha=:s
+             UNION ALL SELECT 1 FROM external_archive_blob WHERE snapshot_sha=:s OR blob_sha=:s
              UNION ALL SELECT 1 FROM library_entry
                WHERE drawing_sha=:s OR reading_sha=:s OR job_code_sha=:s
                   OR html_sha=:s OR step_sha=:s OR report_sha=:s OR geometry_sha=:s OR validation_sha=:s
            ) refs LIMIT 1"""
     )
+    # Release archive blob links for snapshots no longer referenced by dynamic_run or external_evidence_cache
+    extra_blob_shas: set[bytes] = set()
+    snap_ref_sql = text(
+        """SELECT 1 FROM (
+             SELECT 1 FROM dynamic_run WHERE external_research_sha=:s
+             UNION ALL SELECT 1 FROM external_evidence_cache WHERE snapshot_sha=:s
+           ) refs LIMIT 1"""
+    )
+    for sha in list(candidates):
+        if sha in live_manifest_shas:
+            continue
+        arch_rows = list(
+            conn.execute(
+                text("SELECT blob_sha FROM external_archive_blob WHERE snapshot_sha=:s"),
+                {"s": sha},
+            ).mappings()
+        )
+        if arch_rows and conn.execute(snap_ref_sql, {"s": sha}).first() is None:
+            for ar in arch_rows:
+                if ar["blob_sha"]:
+                    extra_blob_shas.add(bytes(ar["blob_sha"]))
+            conn.execute(text("DELETE FROM external_archive_blob WHERE snapshot_sha=:s"), {"s": sha})
+    candidates.update(extra_blob_shas)
+
     for sha in candidates:
         if sha in live_manifest_shas:
             continue
@@ -148,11 +175,11 @@ def _collect_task_shas(conn, task_ids: list[int], stage_ids: list[int]) -> set[b
 
     for r in _in_rows(
         conn,
-        "SELECT job_code_sha, validation_sha, reading_sha, review_diff_sha FROM dynamic_run WHERE task_id IN :tids",
+        "SELECT job_code_sha, validation_sha, reading_sha, review_diff_sha, external_research_sha FROM dynamic_run WHERE task_id IN :tids",
         "tids",
         task_ids,
     ):
-        for col in ("job_code_sha", "validation_sha", "reading_sha", "review_diff_sha"):
+        for col in ("job_code_sha", "validation_sha", "reading_sha", "review_diff_sha", "external_research_sha"):
             if r[col]:
                 shas.add(bytes(r[col]))
 

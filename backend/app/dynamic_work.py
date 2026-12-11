@@ -15,8 +15,24 @@ from app.agent_runner import (
     run_reading_phase,
 )
 from app.db import engine, one
-from app.deepseek_client import DeepSeekClient
+from app.deepseek_client import DeepSeekAPIError, DeepSeekClient, normalize_web_search_mode
 from app.drawing_input import prepare_attachments, prepare_drawing
+from app.external_research import (
+    _utc_now_iso,
+    apply_external_research_to_reading_spec,
+    archive_fetch_url,
+    build_research_prompt_payload,
+    compute_cache_key,
+    format_external_research_for_modeling,
+    has_unresolved_l2_gaps,
+    lookup_external_cache,
+    read_external_research_settings,
+    resolve_research_model_config,
+    save_external_archive_blob,
+    save_external_cache,
+    should_run_external_research,
+    verify_external_items,
+)
 from app.ingest import put_bytes
 from app.library import (
     compute_reading_spec_diff,
@@ -160,12 +176,19 @@ def _reindex_steps(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     return merged
 
 
-def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executor=None) -> bool:
+def run_dynamic_stage(
+    stage: dict[str, Any],
+    *,
+    client_factory=None,
+    cad_executor=None,
+    archive_fetcher=None,
+) -> bool:
     with engine.connect() as conn:
         row = one(conn, """SELECT t.id AS task_id, s.filename, s.sha, b.project_id,
             r.profile_id, r.reviewer_profile_id, r.source_kind, r.user_hint, r.user_notes,
             r.answer_text, r.answered_by, r.answered_at,
-            r.reading_sha, r.reading_version, r.review_diff_sha, r.bypass_library, f.body
+            r.reading_sha, r.reading_version, r.review_diff_sha, r.bypass_library,
+            r.external_research_sha, r.refresh_external, f.body
             FROM product_task t
             JOIN source_file s ON s.id=t.source_id
             JOIN upload_batch b ON b.id=s.batch_id
@@ -182,6 +205,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         )
         prev_reading_spec = _read_optional_json_blob(conn, row["reading_sha"])
         prev_review_diff = _read_optional_json_blob(conn, row["review_diff_sha"])
+        prev_external_snapshot = _read_optional_json_blob(conn, row.get("external_research_sha"))
         prev_confirm_event = one(
             conn,
             """SELECT detail FROM stage_event
@@ -315,6 +339,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
             "phases": {
                 "reading": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
                 "review": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+                "research": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
                 "modeling": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
             },
         }
@@ -553,15 +578,21 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
     phase_usage: dict[str, dict[str, int]] = {
         "reading": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
         "review": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+        "research": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
         "modeling": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
     }
 
     def combined_usage() -> dict[str, Any]:
+        phases_out = {
+            k: dict(v)
+            for k, v in phase_usage.items()
+            if k != "research" or any(v.values())
+        }
         return {
             "input_tokens": sum(p["input_tokens"] for p in phase_usage.values()),
             "output_tokens": sum(p["output_tokens"] for p in phase_usage.values()),
             "cache_read_input_tokens": sum(p["cache_read_input_tokens"] for p in phase_usage.values()),
-            "phases": {k: dict(v) for k, v in phase_usage.items()},
+            "phases": phases_out,
         }
 
     def on_step_for(phase_name: str):
@@ -596,6 +627,9 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
     fallback_to_legacy = pipeline_mode == "legacy"
     library_mode: str | None = None
     library_refs: dict[str, Any] | None = None
+    external_snapshot: dict[str, Any] | None = prev_external_snapshot
+    external_research_sha_bytes: bytes | None = row.get("external_research_sha")
+    external_modeling_ctx: str | None = format_external_research_for_modeling(prev_external_snapshot) or None
 
     if not fallback_to_legacy:
         if prev_reading_spec is not None and confirmation_used:
@@ -794,10 +828,12 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         if outcome is None and not fallback_to_legacy and reading_spec is not None:
             # Position 2 (after blind review, before modeling): L2 same-part-number or L3 same-series match
             modeling_library_ctx: str | None = None
+            l2_entry_matched: dict[str, Any] | None = None
             spec_pn = str((reading_spec.get("part_number") or {}).get("value") or "").strip()
             if not bool(row.get("bypass_library")):
                 with engine.connect() as conn:
                     l2_entry = match_l2_entry(conn, spec_pn, bytes(row["sha"]))
+                    l2_entry_matched = l2_entry
                     if l2_entry is not None:
                         spec_diff = compute_reading_spec_diff(l2_entry.get("reading_spec"), reading_spec)
                         modeling_library_ctx = format_l2_modeling_context(
@@ -867,30 +903,339 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
                                         }
                                     ])
 
-            mod_res = run_modeling_phase(
-                drawing=drawing,
-                reading_spec=reading_spec,
-                client=client,
-                cad_executor=executor,
-                user_hint=row["user_hint"],
-                user_notes=row.get("user_notes"),
-                attachments=prepared_attachments,
-                confirmation_answer=answer_text_clean or None,
-                allow_confirmation=not confirmation_used,
-                library_context=modeling_library_ctx,
-                existing_zooms={k: v for k, v in phase_zooms.items() if k.startswith("zoom-")},
-                independent_verify_mode=pipeline_mode,
-                max_steps=config.max_steps,
-                on_step=on_step_for("modeling"),
-            )
-            phase_usage["modeling"] = {k: int((mod_res.get("usage") or {}).get(k) or 0) for k in phase_usage["modeling"]}
-            combined_zooms = {**phase_zooms, **(mod_res.get("zooms") or {})}
-            outcome = {
-                **mod_res,
-                "steps": _reindex_steps(phase_steps + [mod_res.get("steps") or []]),
-                "zooms": combined_zooms,
-                "usage": combined_usage(),
-            }
+            # Phase 2.5: Controlled external research (after blind review & L2/L3 match, before modeling)
+            if not (confirmation_used and prev_external_snapshot is not None):
+                with engine.connect() as conn:
+                    ext_settings = read_external_research_settings(conn)
+                    research_cfg = resolve_research_model_config(conn, row["project_id"], config, ext_settings)
+                    ext_gaps = [g for g in (reading_spec.get("knowledge_gaps") or []) if isinstance(g, dict)]
+                    ext_allowed = ext_settings.get("research_allowed_domains") or []
+                    ext_mfr = str(reading_spec.get("manufacturer") or "").strip()
+                    cache_key = (
+                        compute_cache_key(spec_pn, ext_mfr, ext_gaps, ext_allowed)
+                        if (spec_pn and ext_gaps and ext_allowed)
+                        else None
+                    )
+                    cached_hit = (
+                        lookup_external_cache(conn, cache_key)
+                        if (cache_key is not None and bool(ext_settings.get("external_research_enabled")))
+                        else None
+                    )
+
+                l2_unresolved = has_unresolved_l2_gaps(reading_spec, l2_entry_matched) if library_mode == "l2" else False
+                refresh_ext = bool(row.get("refresh_external"))
+                should_run, gate_reason = should_run_external_research(
+                    settings=ext_settings,
+                    reading_spec=reading_spec,
+                    research_config=research_cfg,
+                    library_mode=library_mode,
+                    has_valid_cache=cached_hit is not None,
+                    refresh_external=refresh_ext,
+                    l2_has_unresolved_gaps=l2_unresolved,
+                )
+
+                can_search_provider = (
+                    research_cfg is not None and normalize_web_search_mode(research_cfg.web_search_mode) != "none"
+                )
+                if (
+                    cached_hit is not None
+                    and not refresh_ext
+                    and bool(ext_settings.get("external_research_enabled"))
+                    and can_search_provider
+                    and ext_gaps
+                ):
+                    cached_sha, cached_snap = cached_hit
+                    external_snapshot = {**cached_snap, "cached": True}
+                    external_research_sha_bytes = cached_sha
+                    accepted_cached = external_snapshot.get("accepted_items") or []
+                    if accepted_cached:
+                        reading_spec = apply_external_research_to_reading_spec(reading_spec, accepted_cached, drawing=drawing)
+                        reading_version = int(reading_spec["version"])
+                        res_pair = persist_reading_and_review()
+                        if res_pair is False:
+                            return False
+                        reading_sha_bytes, review_diff_sha_bytes = res_pair
+                    with engine.begin() as conn:
+                        if not live_stage(conn, stage):
+                            return False
+                        conn.execute(
+                            text("UPDATE dynamic_run SET external_research_sha=:esha WHERE task_id=:task"),
+                            {"esha": external_research_sha_bytes, "task": stage["task_id"]},
+                        )
+                    external_modeling_ctx = format_external_research_for_modeling(external_snapshot) or None
+                    phase_steps.append([
+                        {
+                            "index": 1,
+                            "kind": "external_research_cached",
+                            "summary": f"命中外部资料缓存（采纳 {len(accepted_cached)} 项，丢弃 {len(external_snapshot.get('discarded_items') or [])} 项，跳过重复联网）",
+                            "elapsed_ms": 0,
+                        }
+                    ])
+                elif should_run and research_cfg is not None:
+                    outbound_payload = build_research_prompt_payload(reading_spec, ext_allowed)
+                    research_client = make_client(research_cfg)
+                    try:
+                        raw_res = research_client.research(
+                            outbound_payload,
+                            allowed_domains=ext_allowed,
+                            max_searches=int(ext_settings.get("research_max_searches") or 3),
+                            max_fetches=int(ext_settings.get("research_max_fetches") or 5),
+                            timeout_seconds=min(int(research_cfg.timeout_seconds or 120), 120),
+                        )
+                    except (DeepSeekAPIError, ValueError) as exc:
+                        raw_res = {
+                            "supported": False,
+                            "reason": f"外部检索调用异常：{exc}",
+                            "raw_text": "",
+                            "parsed_json": None,
+                            "sources": [],
+                            "citations": [],
+                            "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0},
+                            "elapsed_ms": 0,
+                            "mode": normalize_web_search_mode(research_cfg.web_search_mode),
+                            "model_name": research_cfg.model_name,
+                        }
+
+                    r_usage = raw_res.get("usage") or {}
+                    for uk in phase_usage["research"]:
+                        phase_usage["research"][uk] += int(r_usage.get(uk) or 0)
+
+                    if not raw_res.get("supported"):
+                        external_snapshot = {
+                            "schema": "external-research-v1",
+                            "status": "unsupported",
+                            "reason": f"未执行外部检索：{raw_res.get('reason') or '所选供应商不支持联网搜索'}",
+                            "cached": False,
+                            "model_name": raw_res.get("model_name") or research_cfg.model_name,
+                            "web_search_mode": raw_res.get("mode") or "none",
+                            "retrieved_at": _utc_now_iso(),
+                            "input": outbound_payload,
+                            "sources": [],
+                            "citations": [],
+                            "accepted_items": [],
+                            "discarded_items": [],
+                            "conflicts": [],
+                            "critical_conflicts": [],
+                            "archive_warnings": [],
+                            "archived_count": 0,
+                        }
+                        with engine.begin() as conn:
+                            if not live_stage(conn, stage):
+                                return False
+                            external_research_sha_bytes = put_bytes(conn, encode_json(external_snapshot))
+                            conn.execute(
+                                text("UPDATE dynamic_run SET external_research_sha=:esha WHERE task_id=:task"),
+                                {"esha": external_research_sha_bytes, "task": stage["task_id"]},
+                            )
+                        phase_steps.append([
+                            {
+                                "index": 1,
+                                "kind": "external_research_skipped",
+                                "summary": external_snapshot["reason"],
+                                "elapsed_ms": int(raw_res.get("elapsed_ms") or 0),
+                            }
+                        ])
+                    else:
+                        parsed_obj = raw_res.get("parsed_json")
+                        candidate_items = (
+                            parsed_obj.get("items")
+                            if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("items"), list)
+                            else []
+                        )
+                        verified = verify_external_items(
+                            candidate_items,
+                            reading_spec=reading_spec,
+                            sources=raw_res.get("sources") or [],
+                            citations=raw_res.get("citations") or [],
+                            allowed_domains=ext_allowed,
+                        )
+                        accepted_items = verified["accepted_items"]
+                        discarded_items = verified["discarded_items"]
+                        ext_conflicts = verified["conflicts"]
+                        ext_critical_conflicts = verified["critical_conflicts"]
+
+                        archive_records: list[dict[str, Any]] = []
+                        archive_warnings: list[str] = []
+                        if bool(ext_settings.get("research_archive_fetch")) and accepted_items:
+                            fetcher = archive_fetcher or archive_fetch_url
+                            seen_urls: set[str] = set()
+                            for it in accepted_items:
+                                u = str(it.get("url") or "").strip()
+                                if not u or u in seen_urls:
+                                    continue
+                                seen_urls.add(u)
+                                fetched = fetcher(u, allowed_domains=ext_allowed)
+                                if fetched.get("ok") and fetched.get("body"):
+                                    archive_records.append(fetched)
+                                elif fetched.get("warning"):
+                                    archive_warnings.append(str(fetched["warning"]))
+
+                        external_snapshot = {
+                            "schema": "external-research-v1",
+                            "status": "completed",
+                            "reason": "已完成外部资料联网检索与三道平台核验",
+                            "cached": False,
+                            "model_name": raw_res.get("model_name") or research_cfg.model_name,
+                            "web_search_mode": raw_res.get("mode") or research_cfg.web_search_mode,
+                            "retrieved_at": _utc_now_iso(),
+                            "input": outbound_payload,
+                            "raw_text": str(raw_res.get("raw_text") or "")[:8000],
+                            "sources": raw_res.get("sources") or [],
+                            "citations": raw_res.get("citations") or [],
+                            "accepted_items": accepted_items,
+                            "discarded_items": discarded_items,
+                            "conflicts": ext_conflicts,
+                            "critical_conflicts": ext_critical_conflicts,
+                            "archive_warnings": archive_warnings,
+                            "archived_count": len(archive_records),
+                        }
+                        with engine.begin() as conn:
+                            if not live_stage(conn, stage):
+                                return False
+                            external_research_sha_bytes = put_bytes(conn, encode_json(external_snapshot))
+                            for rec in archive_records:
+                                bsha = put_bytes(conn, rec["body"])
+                                save_external_archive_blob(
+                                    conn,
+                                    snapshot_sha=external_research_sha_bytes,
+                                    url=rec["url"],
+                                    blob_sha=bsha,
+                                    content_type=rec["content_type"],
+                                    byte_count=rec["byte_count"],
+                                )
+                            if cache_key is not None:
+                                save_external_cache(
+                                    conn,
+                                    cache_key=cache_key,
+                                    part_number=spec_pn,
+                                    manufacturer=ext_mfr,
+                                    snapshot_sha=external_research_sha_bytes,
+                                    ttl_days=int(ext_settings.get("research_cache_ttl_days") or 180),
+                                )
+                            conn.execute(
+                                text("UPDATE dynamic_run SET external_research_sha=:esha WHERE task_id=:task"),
+                                {"esha": external_research_sha_bytes, "task": stage["task_id"]},
+                            )
+
+                        if accepted_items:
+                            reading_spec = apply_external_research_to_reading_spec(reading_spec, accepted_items, drawing=drawing)
+                            reading_version = int(reading_spec["version"])
+                            res_pair = persist_reading_and_review()
+                            if res_pair is False:
+                                return False
+                            reading_sha_bytes, review_diff_sha_bytes = res_pair
+                            external_modeling_ctx = format_external_research_for_modeling(external_snapshot) or None
+
+                        phase_steps.append([
+                            {
+                                "index": 1,
+                                "kind": "external_research",
+                                "summary": (
+                                    f"外部资料检索完成（{external_snapshot['model_name']} · {external_snapshot['web_search_mode']}）："
+                                    f"采纳 {len(accepted_items)} 项，丢弃 {len(discarded_items)} 项，冲突 {len(ext_conflicts)} 项"
+                                ),
+                                "elapsed_ms": int(raw_res.get("elapsed_ms") or 0),
+                            }
+                        ])
+
+                        if ext_critical_conflicts and pipeline_mode == "gate":
+                            if confirmation_used:
+                                phase_steps.append([
+                                    {
+                                        "index": 1,
+                                        "kind": "external_conflicts_unconfirmed",
+                                        "summary": f"本任务已用完人工确认次数：{len(ext_critical_conflicts)} 项外部资料关键冲突已以图纸为准丢弃并继续建模",
+                                        "elapsed_ms": 0,
+                                    }
+                                ])
+                            else:
+                                first_img = next(iter(manifest["images"].keys()), "page-1")
+                                formatted_conflicts = [
+                                    {
+                                        "id": str(c.get("dimension_id") or c.get("field") or "external"),
+                                        "desc": str(c.get("desc") or c.get("field") or "外部资料冲突"),
+                                        "modeling_value": c.get("drawing_value"),
+                                        "reviewer_value": c.get("external_value"),
+                                        "note": str(c.get("detail") or ""),
+                                    }
+                                    for c in ext_critical_conflicts
+                                ]
+                                outcome = {
+                                    "status": "needs_confirmation",
+                                    "pending_question": {
+                                        "kind": "external_research_conflict",
+                                        "question": f"外部资料检索发现 {len(ext_critical_conflicts)} 项与图纸关键尺寸/型号/接线冲突（默认以图纸为准），请确认是否按原图执行或指定数值：",
+                                        "page": 1,
+                                        "image_key": first_img,
+                                        "choices": ["确认按原图执行"],
+                                        "conflicts": formatted_conflicts,
+                                    },
+                                    "steps": _reindex_steps(phase_steps),
+                                    "zooms": phase_zooms,
+                                    "usage": combined_usage(),
+                                    "actual_model": config.model_name,
+                                    "job_code": None,
+                                }
+                elif bool(ext_settings.get("external_research_enabled")) and ext_gaps:
+                    # Enabled with gaps, but skipped (e.g., provider does not support web search) -> record transparently
+                    external_snapshot = {
+                        "schema": "external-research-v1",
+                        "status": "unsupported" if "不支持联网搜索" in gate_reason else "skipped",
+                        "reason": gate_reason,
+                        "cached": False,
+                        "model_name": research_cfg.model_name if research_cfg else config.model_name,
+                        "web_search_mode": normalize_web_search_mode(research_cfg.web_search_mode) if research_cfg else "none",
+                        "retrieved_at": _utc_now_iso(),
+                        "accepted_items": [],
+                        "discarded_items": [],
+                        "conflicts": [],
+                        "critical_conflicts": [],
+                        "archive_warnings": [],
+                        "archived_count": 0,
+                    }
+                    with engine.begin() as conn:
+                        if not live_stage(conn, stage):
+                            return False
+                        external_research_sha_bytes = put_bytes(conn, encode_json(external_snapshot))
+                        conn.execute(
+                            text("UPDATE dynamic_run SET external_research_sha=:esha WHERE task_id=:task"),
+                            {"esha": external_research_sha_bytes, "task": stage["task_id"]},
+                        )
+                    phase_steps.append([
+                        {
+                            "index": 1,
+                            "kind": "external_research_skipped",
+                            "summary": gate_reason,
+                            "elapsed_ms": 0,
+                        }
+                    ])
+
+            if outcome is None:
+                mod_res = run_modeling_phase(
+                    drawing=drawing,
+                    reading_spec=reading_spec,
+                    client=client,
+                    cad_executor=executor,
+                    user_hint=row["user_hint"],
+                    user_notes=row.get("user_notes"),
+                    attachments=prepared_attachments,
+                    confirmation_answer=answer_text_clean or None,
+                    allow_confirmation=not confirmation_used,
+                    library_context=modeling_library_ctx,
+                    external_context=external_modeling_ctx,
+                    existing_zooms={k: v for k, v in phase_zooms.items() if k.startswith("zoom-")},
+                    independent_verify_mode=pipeline_mode,
+                    max_steps=config.max_steps,
+                    on_step=on_step_for("modeling"),
+                )
+                phase_usage["modeling"] = {k: int((mod_res.get("usage") or {}).get(k) or 0) for k in phase_usage["modeling"]}
+                combined_zooms = {**phase_zooms, **(mod_res.get("zooms") or {})}
+                outcome = {
+                    **mod_res,
+                    "steps": _reindex_steps(phase_steps + [mod_res.get("steps") or []]),
+                    "zooms": combined_zooms,
+                    "usage": combined_usage(),
+                }
 
     if outcome is None:
         outcome = run_drawing_agent(
@@ -976,6 +1321,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         attachments=prepared_attachments,
         library_mode=library_mode,
         library_refs=library_refs,
+        external_research=external_snapshot,
     )
     report_sha_hex = hashlib.sha256(report_bytes).hexdigest()
 
@@ -1055,6 +1401,7 @@ def run_dynamic_stage(stage: dict[str, Any], *, client_factory=None, cad_executo
         conn.execute(text("""UPDATE dynamic_run SET
             part_number=:part, title=:title, model_name=:model, job_code_sha=:job_sha,
             validation_sha=:val_sha, library_mode=:lmode, library_refs_json=:lrefs, bypass_library=0,
+            refresh_external=0,
             steps_json=:steps, pending_question=NULL,
             usage_json=:usage, error_text=NULL
             WHERE task_id=:task"""),

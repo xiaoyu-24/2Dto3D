@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from './api';
+import { api, type ExternalResearchEvidenceItem, type ExternalResearchSummary } from './api';
 import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
 import { ApproveLibraryModal } from './LibraryPanel';
 import {
@@ -46,6 +46,7 @@ type VersionDrawingResponse = {
   reading_version?: number;
   reading_spec?: Record<string, unknown> | null;
   review_diff?: ReviewDiffSummary | null;
+  external_research?: ExternalResearchSummary | null;
   validation: {
     solids?: number | null;
     checks: DrawingCheck[];
@@ -135,6 +136,7 @@ export function PreviewModal({
   const [activeHighlight, setActiveHighlight] = useState<DrawingHighlight | null>(null);
   const [linkageResolution, setLinkageResolution] = useState<PartResolveResult | null>(null);
   const [linkageNotice, setLinkageNotice] = useState('');
+  const [activeExternalEvidence, setActiveExternalEvidence] = useState<ExternalResearchEvidenceItem | null>(null);
 
   const [viewerReady, setViewerReady] = useState(false);
   const [legacyViewer, setLegacyViewer] = useState(false);
@@ -208,6 +210,7 @@ export function PreviewModal({
     setActiveHighlight(null);
     setLinkageResolution(null);
     setLinkageNotice('');
+    setActiveExternalEvidence(null);
     setViewerReady(false);
     setLegacyViewer(false);
     setViewerPartIds([]);
@@ -388,7 +391,26 @@ export function PreviewModal({
     (item: IndependentVerifyItem) => {
       setSelectedItemId(item.id);
       setCompareOpen(true);
-      if (String(item.source || '').trim().toLowerCase() === 'user_supplied') {
+      const normSrc = String(item.source || '').trim().toLowerCase();
+      if (normSrc === 'external') {
+        setActiveHighlight(null);
+        const acceptedList = drawingData?.external_research?.accepted_items || [];
+        const matchedEv =
+          (item.ext_ref ? acceptedList.find((ev) => ev.ext_ref === item.ext_ref) : null) ||
+          acceptedList.find((ev) => ev.description && ev.description === item.desc) ||
+          acceptedList[0] ||
+          null;
+        setActiveExternalEvidence(matchedEv);
+        setLinkageNotice('该项来自外部资料，无原图坐标框，已展示外部引用证据');
+        const resolved: PartResolveResult = { kind: 'none', partIds: [] };
+        setLinkageResolution(resolved);
+        if (viewerReady) {
+          postToViewer({ type: 'cad3d:highlight', partIds: [], focus: false });
+        }
+        return;
+      }
+      setActiveExternalEvidence(null);
+      if (normSrc === 'user_supplied') {
         setActiveHighlight(null);
         const attNo = parseAttachmentRef(item.ref);
         if (attNo !== null) {
@@ -436,7 +458,7 @@ export function PreviewModal({
         }
       }
     },
-    [allItems, availablePartIds, viewerReady, postToViewer],
+    [allItems, availablePartIds, viewerReady, postToViewer, drawingData],
   );
 
   // Sync 3D highlight once iframe handshake finishes if user already selected an item
@@ -473,6 +495,7 @@ export function PreviewModal({
     setActiveHighlight(null);
     setLinkageResolution(null);
     setLinkageNotice('');
+    setActiveExternalEvidence(null);
     setLastHighlightResult(null);
     if (viewerReady) {
       postToViewer({ type: 'cad3d:reset' });
@@ -633,6 +656,47 @@ export function PreviewModal({
               </div>
             )}
           </div>
+
+          {selectedItem && String(selectedItem.source || '').trim().toLowerCase() === 'external' && (
+            <div className="preview-external-evidence-panel" data-testid="preview-external-evidence-panel">
+              <div className="preview-external-evidence-head">
+                <span className="detail-source-badge is-external" data-source-kind="external">
+                  外部资料
+                </span>
+                <strong>
+                  {activeExternalEvidence?.doc_title || selectedItem.desc || '外部参考规格书'}
+                </strong>
+                {activeExternalEvidence?.doc_version && (
+                  <span className="mono">{activeExternalEvidence.doc_version}</span>
+                )}
+                {drawingData?.external_research?.retrieved_at && (
+                  <span className="mono preview-ext-time">
+                    检索时间 {drawingData.external_research.retrieved_at.replace('T', ' ').replace('Z', ' UTC')}
+                  </span>
+                )}
+              </div>
+              {activeExternalEvidence?.url && (
+                <div className="preview-external-evidence-url">
+                  来源链接：
+                  <a
+                    href={activeExternalEvidence.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="preview-ext-evidence-link"
+                  >
+                    {activeExternalEvidence.url}
+                  </a>
+                </div>
+              )}
+              {activeExternalEvidence?.cited_text ? (
+                <blockquote className="preview-external-evidence-quote" data-testid="preview-ext-evidence-quote">
+                  {activeExternalEvidence.cited_text}
+                </blockquote>
+              ) : (
+                <p className="preview-external-evidence-empty">暂无摘录文本（该项未参与盲读、无原图坐标框）。</p>
+              )}
+            </div>
+          )}
 
           <div className="preview-checks-scroll">
             <table className="preview-checks-table" data-testid="review-checks-table">

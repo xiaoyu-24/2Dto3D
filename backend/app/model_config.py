@@ -8,7 +8,13 @@ from sqlalchemy.exc import IntegrityError
 
 from app.auth import current_user, default_workspace_id, require_member_access, require_workspace_access
 from app.db import engine, one, rows
-from app.deepseek_client import DeepSeekAPIError, DeepSeekClient, RuntimeModelConfig
+from app.deepseek_client import (
+    VALID_WEB_SEARCH_MODES,
+    DeepSeekAPIError,
+    DeepSeekClient,
+    RuntimeModelConfig,
+    normalize_web_search_mode,
+)
 from app.model_family import assert_cross_family, check_cross_family, detect_model_family
 from app.model_secrets import decrypt_secret, encrypt_secret, mask_api_key, validate_base_url
 
@@ -44,6 +50,7 @@ class ModelProfileInput(BaseModel):
     is_default: bool = False
     is_default_reviewer: bool = False
     enabled: bool = True
+    web_search_mode: str | None = Field(default=None, max_length=32)
 
 
 class ModelConfigTestRequest(BaseModel):
@@ -55,6 +62,17 @@ class ModelConfigTestRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=512)
     enable_thinking: bool | None = None
     timeout_seconds: int | None = Field(default=None, ge=15, le=600)
+    probe_web_search: bool = False
+    web_search_mode: str | None = Field(default=None, max_length=32)
+
+
+def _validate_web_search_mode_input(raw: str | None) -> str:
+    if raw is None or not str(raw).strip():
+        return "none"
+    val = str(raw).strip().lower()
+    if val not in VALID_WEB_SEARCH_MODES:
+        raise HTTPException(422, f"不支持的联网搜索模式：{val}，允许值为 {', '.join(sorted(VALID_WEB_SEARCH_MODES))}")
+    return val
 
 
 def _normalize_provider_type(raw: str | None) -> str:
@@ -102,6 +120,7 @@ def _profile_to_runtime(row, env: RuntimeModelConfig | None) -> RuntimeModelConf
         profile_id=int(row["id"]),
         provider_type=row["provider_type"],
         provider_name=row["name"],
+        web_search_mode=normalize_web_search_mode(row.get("web_search_mode")),
     )
 
 
@@ -280,11 +299,14 @@ def _serialize_profile(row, role: str) -> dict:
         "last_tested_at": row["last_tested_at"].isoformat(timespec="seconds") + "Z" if row["last_tested_at"] else None,
     }
     if is_admin:
+        probed_at = row.get("web_search_probed_at")
         item.update(
             base_url=row["base_url"],
             has_api_key=bool(row["api_key_ciphertext"]),
             api_key_hint=row["api_key_hint"] or (mask_api_key(env.api_key) if env else None),
             using_env_key=not bool(row["api_key_ciphertext"]) and bool(env),
+            web_search_mode=normalize_web_search_mode(row.get("web_search_mode")),
+            web_search_probed_at=probed_at.isoformat(timespec="seconds") + "Z" if probed_at else None,
         )
     return item
 
@@ -529,6 +551,7 @@ def _create_profile(data: ModelProfileInput, user_id: int, project_id: int | Non
         raise HTTPException(422, "请填写该供应商的 API Key")
 
     provider_type = _normalize_provider_type(data.provider_type)
+    web_search_mode = _validate_web_search_mode_input(data.web_search_mode)
     with engine.begin() as conn:
         ws_id, role = _resolve_access(conn, user_id, project_id, admin=True)
         existing_count = one(
@@ -549,9 +572,11 @@ def _create_profile(data: ModelProfileInput, user_id: int, project_id: int | Non
                 text(
                     """INSERT INTO project_model_profile
                        (project_id,name,provider_type,protocol,base_url,model_name,api_key_ciphertext,api_key_hint,
-                        enable_thinking,max_steps,timeout_seconds,is_default,is_default_reviewer,enabled,updated_by)
+                        enable_thinking,max_steps,timeout_seconds,is_default,is_default_reviewer,enabled,
+                        web_search_mode,updated_by)
                        VALUES (:project,:name,:ptype,:protocol,:base_url,:model,:cipher,:hint,
-                               :thinking,:steps,:timeout,:is_default,:is_default_reviewer,:enabled,:user)"""
+                               :thinking,:steps,:timeout,:is_default,:is_default_reviewer,:enabled,
+                               :wsmode,:user)"""
                 ),
                 {
                     "project": ws_id,
@@ -568,6 +593,7 @@ def _create_profile(data: ModelProfileInput, user_id: int, project_id: int | Non
                     "is_default": make_default,
                     "is_default_reviewer": make_reviewer,
                     "enabled": data.enabled,
+                    "wsmode": web_search_mode,
                     "user": user_id,
                 },
             ).lastrowid
@@ -627,6 +653,10 @@ def _update_profile(profile_id: int, data: ModelProfileInput, user_id: int, proj
                 text("UPDATE project_model_profile SET is_default_reviewer=FALSE WHERE project_id=:p AND id<>:id"),
                 {"p": ws_id, "id": profile_id},
             )
+        if "web_search_mode" in data.model_fields_set and data.web_search_mode is not None:
+            next_ws_mode = _validate_web_search_mode_input(data.web_search_mode)
+        else:
+            next_ws_mode = normalize_web_search_mode(existing.get("web_search_mode"))
         try:
             conn.execute(
                 text(
@@ -634,7 +664,8 @@ def _update_profile(profile_id: int, data: ModelProfileInput, user_id: int, proj
                        name=:name,provider_type=:ptype,protocol=:protocol,base_url=:base_url,model_name=:model,
                        api_key_ciphertext=:cipher,api_key_hint=:hint,enable_thinking=:thinking,
                        max_steps=:steps,timeout_seconds=:timeout,is_default=:is_default,
-                       is_default_reviewer=:is_default_reviewer,enabled=:enabled,updated_by=:user
+                       is_default_reviewer=:is_default_reviewer,enabled=:enabled,
+                       web_search_mode=:wsmode,updated_by=:user
                        WHERE id=:id AND project_id=:project"""
                 ),
                 {
@@ -653,6 +684,7 @@ def _update_profile(profile_id: int, data: ModelProfileInput, user_id: int, proj
                     "is_default": make_default,
                     "is_default_reviewer": make_reviewer,
                     "enabled": data.enabled,
+                    "wsmode": next_ws_mode,
                     "user": user_id,
                 },
             )
@@ -726,6 +758,10 @@ def _delete_profile(profile_id: int, user_id: int, project_id: int | None = None
         if not target:
             raise HTTPException(404, "模型供应商配置不存在")
         was_default = bool(target["is_default"])
+        conn.execute(
+            text("UPDATE platform_setting SET research_profile_id=NULL WHERE id=1 AND research_profile_id=:id"),
+            {"id": profile_id},
+        )
         conn.execute(text("DELETE FROM project_model_profile WHERE id=:id"), {"id": profile_id})
         if was_default:
             replacement = one(
@@ -763,26 +799,53 @@ def _run_probe(ws_id: int, data: ModelConfigTestRequest) -> dict:
         timeout_seconds=min(int(data.timeout_seconds or 45), 60),
         profile_id=data.profile_id or (saved.profile_id if saved else None),
         provider_type=_normalize_provider_type(data.provider_type or (saved.provider_type if saved else "custom")),
+        web_search_mode=normalize_web_search_mode(
+            data.web_search_mode if data.web_search_mode is not None else (saved.web_search_mode if saved else "none")
+        ),
     )
 
+    client = DeepSeekClient(runtime)
     try:
-        result = DeepSeekClient(runtime).test_connection()
+        result = client.test_connection()
         status_text, message = "passed", result["message"]
     except (DeepSeekAPIError, ValueError) as error:
         result = {"ok": False, "protocol": protocol, "actual_model": model_name, "message": str(error)}
         status_text, message = "failed", str(error)
 
+    ws_probe: dict | None = None
+    if data.probe_web_search and result.get("ok"):
+        ws_probe = client.probe_web_search(timeout_seconds=min(int(data.timeout_seconds or 30), 45))
+        result["web_search_probe"] = ws_probe
+        result["web_search_mode"] = ws_probe["web_search_mode"]
+
     target_profile_id = data.profile_id or (saved.profile_id if saved else None)
     with engine.begin() as conn:
         if target_profile_id:
-            conn.execute(
-                text(
-                    """UPDATE project_model_profile
-                       SET last_test_status=:status,last_test_message=:message,last_tested_at=UTC_TIMESTAMP(6)
-                       WHERE id=:id AND project_id=:project"""
-                ),
-                {"status": status_text, "message": message[:1000], "id": target_profile_id, "project": ws_id},
-            )
+            if ws_probe is not None:
+                conn.execute(
+                    text(
+                        """UPDATE project_model_profile
+                           SET last_test_status=:status,last_test_message=:message,last_tested_at=UTC_TIMESTAMP(6),
+                               web_search_mode=:wsmode,web_search_probed_at=UTC_TIMESTAMP(6)
+                           WHERE id=:id AND project_id=:project"""
+                    ),
+                    {
+                        "status": status_text,
+                        "message": message[:1000],
+                        "wsmode": ws_probe["web_search_mode"],
+                        "id": target_profile_id,
+                        "project": ws_id,
+                    },
+                )
+            else:
+                conn.execute(
+                    text(
+                        """UPDATE project_model_profile
+                           SET last_test_status=:status,last_test_message=:message,last_tested_at=UTC_TIMESTAMP(6)
+                           WHERE id=:id AND project_id=:project"""
+                    ),
+                    {"status": status_text, "message": message[:1000], "id": target_profile_id, "project": ws_id},
+                )
         if has_legacy and (not data.profile_id or (saved and saved.profile_id == data.profile_id)):
             conn.execute(
                 text(
@@ -793,6 +856,51 @@ def _run_probe(ws_id: int, data: ModelConfigTestRequest) -> dict:
                 {"status": status_text, "message": message[:1000], "project": ws_id},
             )
     return result
+
+
+def _probe_profile_web_search(profile_id: int, user_id: int, project_id: int | None = None) -> dict:
+    with engine.connect() as conn:
+        ws_id, role = _resolve_access(conn, user_id, project_id, admin=True)
+        row = one(
+            conn,
+            "SELECT * FROM project_model_profile WHERE id=:id AND project_id=:project",
+            id=profile_id,
+            project=ws_id,
+        )
+        if not row:
+            raise HTTPException(404, "模型供应商配置不存在")
+        runtime = _profile_to_runtime(row, _env_fallback())
+        if not runtime:
+            raise HTTPException(422, "该模型供应商尚未配置 API Key，无法探测联网能力")
+        setting = one(conn, "SELECT research_allowed_domains_json FROM platform_setting WHERE id=1")
+    allowed_domains = None
+    if setting and setting.get("research_allowed_domains_json"):
+        raw_d = setting["research_allowed_domains_json"]
+        try:
+            parsed_d = raw_d if isinstance(raw_d, list) else __import__("json").loads(raw_d)
+            if isinstance(parsed_d, list) and parsed_d:
+                allowed_domains = [str(d) for d in parsed_d[:5]]
+        except Exception:
+            pass
+    probe = DeepSeekClient(runtime).probe_web_search(allowed_domains=allowed_domains, timeout_seconds=35)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """UPDATE project_model_profile
+                   SET web_search_mode=:wsmode, web_search_probed_at=UTC_TIMESTAMP(6), updated_by=:u
+                   WHERE id=:id AND project_id=:project"""
+            ),
+            {"wsmode": probe["web_search_mode"], "u": user_id, "id": profile_id, "project": ws_id},
+        )
+        updated = one(conn, "SELECT * FROM project_model_profile WHERE id=:id", id=profile_id)
+    return {
+        "ok": bool(probe.get("supported")),
+        "supported": bool(probe.get("supported")),
+        "web_search_mode": probe["web_search_mode"],
+        "sources_count": int(probe.get("sources_count") or 0),
+        "message": probe["message"],
+        "profile": _serialize_profile(updated, role),
+    }
 
 
 def _test_profile(data: ModelConfigTestRequest, user_id: int, project_id: int | None = None) -> dict:
@@ -933,6 +1041,11 @@ def delete_global_model_profile(profile_id: int, user: User):
 @router.post("/model-profiles/test")
 def test_global_model_profile(data: ModelConfigTestRequest, user: User):
     return _test_profile(data, user["id"])
+
+
+@router.post("/model-profiles/{profile_id}/probe-web-search")
+def probe_global_model_profile_web_search(profile_id: int, user: User):
+    return _probe_profile_web_search(profile_id, user["id"])
 
 
 @router.get("/model-config")

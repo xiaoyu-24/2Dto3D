@@ -30,8 +30,9 @@ VALID_PART_ROLES = frozenset(
     }
 )
 
-VALID_SOURCES = frozenset({"drawing", "user_confirmed", "user_supplied", "inferred", "rule"})
+VALID_SOURCES = frozenset({"drawing", "user_confirmed", "user_supplied", "external", "inferred", "rule"})
 _USER_REF_RE = re.compile(r"^(?:notes|attachment:[1-9]\d*)$")
+_EXT_REF_RE = re.compile(r"^ext:[1-9]\d*$")
 _PART_BASIS_RE = re.compile(r"^library:[1-9]\d*$")
 VALID_MEASURES = frozenset(
     {
@@ -241,6 +242,49 @@ def _normalize_user_ref(raw: Any, source: str) -> str | None:
     return val
 
 
+def _normalize_ext_ref(raw: Any, source: str) -> str | None:
+    if source != "external" or raw is None:
+        return None
+    val = str(raw).strip()
+    if not val or not _EXT_REF_RE.fullmatch(val):
+        return None
+    return val
+
+
+def _normalize_knowledge_gaps(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("reading_spec.knowledge_gaps 必须为数组")
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"knowledge_gaps[{idx}] 必须为对象")
+        gid = str(item.get("gap_id") or "").strip()
+        topic = str(item.get("topic") or "").strip()
+        why = str(item.get("why_needed") or "").strip()
+        if not gid:
+            raise ValueError(f"knowledge_gaps[{idx}].gap_id 不能为空")
+        if gid in seen_ids:
+            raise ValueError(f"knowledge_gaps 中存在重复 gap_id：{gid!r}")
+        if not topic:
+            raise ValueError(f"knowledge_gaps[{gid}].topic 不能为空")
+        if not why:
+            raise ValueError(f"knowledge_gaps[{gid}].why_needed 不能为空")
+        seen_ids.add(gid)
+        entry: dict[str, Any] = {
+            "gap_id": gid[:64],
+            "topic": topic[:160],
+            "why_needed": why[:400],
+        }
+        pid = str(item.get("part_id") or "").strip()
+        if pid:
+            entry["part_id"] = pid[:64]
+        out.append(entry)
+    return out[:20]
+
+
 def _normalize_part_basis(raw: Any, source: str, ctx: str) -> str | None:
     if raw is None:
         return None
@@ -297,7 +341,7 @@ def _calibrate_entry(
     source: str,
     drawing: PreparedDrawing | None,
 ) -> tuple[list[float] | None, str, str | None]:
-    if source == "user_supplied":
+    if source in ("user_supplied", "external"):
         return None, "not_applicable", None
     norm_approx = _normalize_bbox(approx_bbox)
     if source == "inferred" and norm_approx is None:
@@ -579,7 +623,7 @@ def normalize_and_validate_reading_spec(
     pn_page = max(1, min(max_page, int(pn_obj.get("page") or 1)))
     pn_box, pn_conf, pn_matched = _calibrate_entry(pn_val or None, pn_obj.get("bbox"), pn_page, pn_src, drawing)
     if not pn_val:
-        pn_conf = "not_applicable" if pn_src in ("inferred", "user_supplied") else "low_confidence_vision"
+        pn_conf = "not_applicable" if pn_src in ("inferred", "user_supplied", "external") else "low_confidence_vision"
     part_number = {
         "value": pn_val,
         "source": pn_src,
@@ -591,9 +635,14 @@ def normalize_and_validate_reading_spec(
     pn_ref = _normalize_user_ref(pn_obj.get("ref"), pn_src)
     if pn_ref is not None:
         part_number["ref"] = pn_ref
+    pn_ext_ref = _normalize_ext_ref(pn_obj.get("ext_ref"), pn_src)
+    if pn_ext_ref is not None:
+        part_number["ext_ref"] = pn_ext_ref
 
+    manufacturer = str(raw_spec.get("manufacturer") or "").strip()[:160]
     title = str(raw_spec.get("title") or "").strip()
     unit = str(raw_spec.get("unit") or "mm").strip() or "mm"
+    knowledge_gaps = _normalize_knowledge_gaps(raw_spec.get("knowledge_gaps"))
 
     # views
     views: list[dict[str, Any]] = []
@@ -651,6 +700,9 @@ def normalize_and_validate_reading_spec(
         p_ref = _normalize_user_ref(rp.get("ref"), src)
         if p_ref is not None:
             entry["ref"] = p_ref
+        p_ext_ref = _normalize_ext_ref(rp.get("ext_ref"), src)
+        if p_ext_ref is not None:
+            entry["ext_ref"] = p_ext_ref
         p_basis = _normalize_part_basis(rp.get("basis"), src, f"parts[{pid}]")
         if p_basis is not None:
             entry["basis"] = p_basis
@@ -901,6 +953,9 @@ def normalize_and_validate_reading_spec(
         d_ref = _normalize_user_ref(rd.get("ref"), src)
         if d_ref is not None:
             entry["ref"] = d_ref
+        d_ext_ref = _normalize_ext_ref(rd.get("ext_ref"), src)
+        if d_ext_ref is not None:
+            entry["ext_ref"] = d_ext_ref
         d_derived = _normalize_derived_from(rd.get("derived_from"), f"dimensions[{did}]")
         if d_derived is not None:
             entry["derived_from"] = d_derived
@@ -965,6 +1020,13 @@ def normalize_and_validate_reading_spec(
         "consistency_checks": checks,
         "conflicts": conflicts,
     }
+    if manufacturer:
+        out["manufacturer"] = manufacturer
+    if knowledge_gaps:
+        out["knowledge_gaps"] = knowledge_gaps
+    vtag = str(raw_spec.get("version_tag") or "").strip()
+    if vtag:
+        out["version_tag"] = vtag[:40]
     if confirmation_answer:
         out["confirmation_answer"] = confirmation_answer
     raw_history = confirmation_history if confirmation_history is not None else raw_spec.get("confirmation_history")
@@ -1142,9 +1204,10 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
     ]
     for p in spec.get("parts") or []:
         ref_txt = f" | ref={p['ref']}" if p.get("ref") else ""
+        ext_txt = f" | ext_ref={p['ext_ref']}" if p.get("ext_ref") else ""
         lines.append(
             f"  - `{p['part_id']}`: label={p['label']} | role={p['role']} | "
-            f"expected_solids={p['expected_solids']} | source={p['source']}{ref_txt}"
+            f"expected_solids={p['expected_solids']} | source={p['source']}{ref_txt}{ext_txt}"
         )
     lines.append("- 尺寸与几何约束清单：")
     for d in spec.get("dimensions") or []:
@@ -1158,9 +1221,10 @@ def format_reading_spec_for_modeling(spec: dict[str, Any]) -> str:
                 extra_parts.append(f"{ek}={d[ek]}")
         extra_txt = f" | {' '.join(extra_parts)}" if extra_parts else ""
         ref_txt = f" | ref={d['ref']}" if d.get("ref") else ""
+        ext_txt = f" | ext_ref={d['ext_ref']}" if d.get("ext_ref") else ""
         lines.append(
             f"  - {d['id']}: {d['desc']} | measure={d['measure']}{rank_txt}{extra_txt} | of={d.get('of')}{to_txt} | "
-            f"value={val_txt} | source={d['source']}{ref_txt} | bbox_conf={d.get('bbox_confidence')}"
+            f"value={val_txt} | source={d['source']}{ref_txt}{ext_txt} | bbox_conf={d.get('bbox_confidence')}"
         )
     if spec.get("technical_notes"):
         lines.append("- 技术要求（需并在代码中核实工艺合理性，不计入自动包围盒通过数）：")

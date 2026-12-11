@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { api } from './api';
+import { api, probeModelProfileWebSearch } from './api';
+import { WEB_SEARCH_MODE_LABELS } from './ExternalResearchSettings';
 
 export type DefaultReviewerInfo = {
   profile_id: number;
@@ -34,6 +35,8 @@ export type ModelProfile = {
   last_test_status: string | null;
   last_test_message: string | null;
   last_tested_at: string | null;
+  web_search_mode?: string;
+  web_search_probed_at?: string | null;
 };
 
 export type ModelConfigState = {
@@ -57,6 +60,8 @@ export type ModelConfigState = {
   last_test_status: string | null;
   last_test_message: string | null;
   last_tested_at: string | null;
+  web_search_mode?: string;
+  web_search_probed_at?: string | null;
 };
 
 export function evaluateReviewerOption(
@@ -203,8 +208,10 @@ export function ModelConfigPanel({
   const [timeoutSeconds, setTimeoutSeconds] = useState(180);
   const [isDefault, setIsDefault] = useState(true);
   const [isDefaultReviewer, setIsDefaultReviewer] = useState(false);
+  const [webSearchMode, setWebSearchMode] = useState('none');
   const [busy, setBusy] = useState(false);
   const [testingId, setTestingId] = useState<number | 'form' | null>(null);
+  const [probingWebId, setProbingWebId] = useState<number | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -222,6 +229,7 @@ export function ModelConfigPanel({
     setTimeoutSeconds(item.timeout_seconds);
     setIsDefault(item.is_default);
     setIsDefaultReviewer(item.is_default_reviewer);
+    setWebSearchMode(item.web_search_mode || 'none');
   }
 
   async function loadAll() {
@@ -289,6 +297,7 @@ export function ModelConfigPanel({
     setTimeoutSeconds(180);
     setIsDefault(defaultChecked ?? profiles.length === 0);
     setIsDefaultReviewer(false);
+    setWebSearchMode('none');
   }
 
   function applyPreset(preset: Preset) {
@@ -305,6 +314,7 @@ export function ModelConfigPanel({
     setTimeoutSeconds(180);
     setIsDefault(profiles.length === 0);
     setIsDefaultReviewer(false);
+    setWebSearchMode('none');
     setNotice(`已填入「${preset.label}」预设，请补充 API Key 后保存。`);
     setError('');
   }
@@ -335,6 +345,7 @@ export function ModelConfigPanel({
         is_default: isDefault,
         is_default_reviewer: isDefaultReviewer,
         enabled: true,
+        web_search_mode: webSearchMode,
       };
       if (editingId) {
         await api<ModelProfile>(`/model-profiles/${editingId}`, {
@@ -451,6 +462,22 @@ export function ModelConfigPanel({
       setError((err as Error).message);
     } finally {
       setTestingId(null);
+    }
+  }
+
+  async function probeWebSearch(item: ModelProfile) {
+    setProbingWebId(item.id);
+    setNotice('');
+    setError('');
+    try {
+      const res = await probeModelProfileWebSearch(item.id);
+      if (res.supported) setNotice(res.message);
+      else setError(res.message);
+      await loadAll();
+    } catch (err) {
+      setError((err as Error).message || '探测联网能力失败');
+    } finally {
+      setProbingWebId(null);
     }
   }
 
@@ -581,6 +608,23 @@ export function ModelConfigPanel({
                     </div>
 
                     {!readOnly && (
+                      <div className="provider-web-search-line" data-testid={`profile-web-search-${item.id}`}>
+                        <span
+                          className={`web-search-pill ${
+                            item.web_search_mode && item.web_search_mode !== 'none' ? 'is-capable' : 'is-none'
+                          }`}
+                        >
+                          联网：{WEB_SEARCH_MODE_LABELS[item.web_search_mode || 'none'] || item.web_search_mode}
+                        </span>
+                        {item.web_search_probed_at && (
+                          <span className="muted num" style={{ fontSize: '0.76rem' }}>
+                            已探测
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {!readOnly && (
                       <div className="provider-item-actions" onClick={(e) => e.stopPropagation()}>
                         {!item.is_default && (
                           <button type="button" className="secondary btn-sm" disabled={busy} onClick={() => void activateProfile(item)}>
@@ -609,10 +653,19 @@ export function ModelConfigPanel({
                         <button
                           type="button"
                           className="secondary btn-sm"
-                          disabled={busy || testingId !== null}
+                          disabled={busy || testingId !== null || probingWebId !== null}
                           onClick={() => void testProfile(item)}
                         >
                           {testingId === item.id ? '测试中…' : '测试'}
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary btn-sm"
+                          data-testid={`probe-web-search-btn-${item.id}`}
+                          disabled={busy || testingId !== null || probingWebId !== null}
+                          onClick={() => void probeWebSearch(item)}
+                        >
+                          {probingWebId === item.id ? '探测中…' : '探测联网能力'}
                         </button>
                         <button
                           type="button"
@@ -773,6 +826,23 @@ export function ModelConfigPanel({
                 onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
               />
             </label>
+
+            {!readOnly && (
+              <label className="span-2">
+                联网搜索能力模式（可手动覆盖或点击列表「探测联网能力」自动识别）
+                <select
+                  data-testid="model-web-search-mode-select"
+                  value={webSearchMode}
+                  onChange={(e) => setWebSearchMode(e.target.value)}
+                >
+                  <option value="none">无联网 (none)</option>
+                  <option value="anthropic_server_tool">Anthropic 服务端工具 (anthropic_server_tool)</option>
+                  <option value="openai_responses">OpenAI Responses API (openai_responses)</option>
+                  <option value="qwen_enable_search">通义千问 enable_search (qwen_enable_search)</option>
+                  <option value="openrouter_web">OpenRouter Web 插件 (openrouter_web)</option>
+                </select>
+              </label>
+            )}
 
             <div className="m2-actions span-2">
               <label className="m2-check">
