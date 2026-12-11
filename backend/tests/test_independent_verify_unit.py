@@ -1345,6 +1345,67 @@ def test_inferred_parts_not_required_and_new_measures_default_shadow():
     assert iv["blocking_failures"] == 0
 
 
+def test_independent_verify_pcb_reference_keeps_manual_required_and_denominator():
+    from cad_runner.scripts.independent_verify import (
+        VALID_MANUAL_CATEGORIES,
+        verify_against_reading_spec,
+    )
+
+    assert "pcb_reference" in VALID_MANUAL_CATEGORIES
+
+    class _DummySolid:
+        pass
+
+    class _DummyShape:
+        def Solids(self):
+            return [_DummySolid()]
+
+        def BoundingBox(self):
+            class _BB:
+                xmin = ymin = zmin = 0.0
+                xmax = 20.0
+                ymax = 10.0
+                zmax = 5.0
+                xlen = 20.0
+                ylen = 10.0
+                zlen = 5.0
+
+            return _BB()
+
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "parts": [
+            {"part_id": "housing", "label": "壳体", "role": "outer_shell", "expected_solids": 1, "source": "drawing"},
+        ],
+        "dimensions": [
+            {"id": "D_LEN", "desc": "壳长", "value": 20.0, "tol": [-0.2, 0.2], "measure": "extent", "rank": "max", "of": "housing", "source": "drawing", "page": 1},
+            {"id": "pcb_layout", "desc": "推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图", "value": None, "tol": [0.0, 0.0], "measure": "manual", "manual_category": "pcb_reference", "of": None, "source": "drawing", "page": 1},
+            {"id": "pcb_pad_fb", "desc": "推荐信号焊盘宽", "value": 0.4, "tol": [0.0, 0.0], "measure": "manual", "of": None, "source": "drawing", "page": 1},
+            {"id": "housing_rib", "desc": "壳体与PCB贴合凸台宽", "value": 1.2, "tol": [0.0, 0.0], "measure": "manual", "of": "housing", "source": "drawing", "page": 1},
+        ],
+        "technical_notes": [],
+    }
+
+    iv = verify_against_reading_spec({"housing": (_DummyShape(), "壳体")}, spec, mode="gate")
+    by_id = {it["id"]: it for it in iv["items"]}
+    # Status MUST remain manual_required (never not_applicable) and never dropped from items/counts
+    assert by_id["pcb_layout"]["status"] == "manual_required"
+    assert by_id["pcb_layout"]["manual_category"] == "pcb_reference"
+    assert by_id["pcb_pad_fb"]["status"] == "manual_required"
+    assert by_id["pcb_pad_fb"]["manual_category"] == "pcb_reference"
+    assert by_id["housing_rib"]["status"] == "manual_required"
+    assert by_id["housing_rib"]["manual_category"] == "geometry"
+
+    assert iv["counts"]["total"] == 4
+    assert iv["counts"]["verified_pass"] == 1
+    assert iv["counts"]["verified_fail"] == 0
+    assert iv["counts"]["manual_required"] == 3
+    assert iv["counts"]["not_applicable"] == 0
+    assert iv["auto_checked_rate"] == 0.25
+    assert iv["auto_pass_rate"] == 1.0
+
+
 
 
 

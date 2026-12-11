@@ -59,8 +59,28 @@ VALID_AXES = frozenset({"x", "y", "z"})
 VALID_SIGNED_AXES = frozenset({"x", "y", "z", "+x", "-x", "+y", "-y", "+z", "-z"})
 VALID_HOLE_PITCH_MODES = frozenset({"adjacent", "span"})
 VALID_HOLE_TO_FACE_SELECTS = frozenset({"nearest", "farthest", "all"})
-VALID_MANUAL_CATEGORIES = frozenset({"geometry", "wiring", "test", "compliance", "revision", "other"})
+VALID_MANUAL_CATEGORIES = frozenset(
+    {"geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other"}
+)
 _OF_WHOLE_ALIASES = frozenset({"assembly", "all", "overall", "whole", "entire_assembly", "product"})
+_PCB_ID_RE = re.compile(r"(?:^|_)pcb(?:_|$)|(?:^|_)land_pattern(?:_|$)|(?:^|_)footprint(?:_|$)", re.IGNORECASE)
+_PCB_REFERENCE_KEYWORDS = (
+    "pcb", "land pattern", "recommended layout", "pcb layout", "pcb footprint",
+    "推荐开孔", "印制板布局", "印制板", "线路板布局", "线路板开孔",
+    "焊盘", "方焊盘", "信号焊盘", "固定焊盘", "触点焊盘", "槽焊盘",
+)
+# Conservative entity-part conflict guard: items mentioning concrete model parts or
+# drawing-wide tolerances/wiring must NOT be folded into pcb_reference.
+_PCB_ENTITY_CONFLICT_KEYWORDS = (
+    "壳体", "外壳", "本体", "基座", "绝缘座", "绝缘体", "塑胶",
+    "焊脚", "焊尾", "引脚", "插针", "针尖", "中心针", "接触体", "端子",
+    "固定脚", "固定焊片", "定位柱", "金属壳", "金属件", "屏蔽壳", "挡壁", "插口",
+    "弹片", "平片", "弯片", "线材", "线束", "导体", "线缆", "螺母", "螺钉", "压盖", "密封圈",
+    "导通", "通断", "针序", "针位", "接线", "线序", "原理图", "电路图",
+    "标题栏", "一般线性公差", "线性通差", "一般角度公差", "角度栏",
+    "内部形状", "内部走向", "实物核对", "配合高度", "轮廓度",
+    "housing", "connector body", "pin length", "solder tail", "terminal", "metal shell", "contact pin",
+)
 
 _TEST_KEYWORDS = (
     "测试", "试验", "实测", "电测", "电性能", "耐压", "绝缘电阻", "绝缘阻抗",
@@ -80,7 +100,7 @@ _REVISION_KEYWORDS = (
     "选型", "变更", "母版", "图号", "料号", "dwg.no", "rev:", "sheet:", "系列标题",
 )
 _WIRING_KEYWORDS = (
-    "接线", "线序", "线色", "芯色", "并线", "极性", "针位", "端位", "测通",
+    "接线", "线序", "针序", "线色", "芯色", "并线", "极性", "针位", "端位", "测通",
     "导通", "通路", "连通", "剥线", "汽剥", "上锡", "修剪", "剪净", "不接线",
     "开关通断", "pin1", "1→1", "火线", "零线", "地线", "屏蔽通路", "nc只表示",
     "nc", "线规", "awg",
@@ -96,6 +116,34 @@ _GEOMETRY_KEYWORDS = (
 )
 
 
+def _has_concrete_part_of(of: Any) -> bool:
+    if of is None:
+        return False
+    if isinstance(of, list):
+        refs = [str(x or "").strip() for x in of if str(x or "").strip()]
+        return any(r != "*" and r.lower() not in _OF_WHOLE_ALIASES for r in refs)
+    s = str(of).strip()
+    return bool(s) and s != "*" and s.lower() not in _OF_WHOLE_ALIASES
+
+
+def _is_pcb_reference_fallback(
+    text: str,
+    item_id: str,
+    *,
+    is_dimension: bool,
+    of: Any,
+) -> bool:
+    if _has_concrete_part_of(of):
+        return False
+    if any(k in text for k in _PCB_ENTITY_CONFLICT_KEYWORDS):
+        return False
+    if any(k in text for k in _PCB_REFERENCE_KEYWORDS):
+        return True
+    if is_dimension and item_id and _PCB_ID_RE.search(item_id):
+        return True
+    return False
+
+
 def classify_manual_category(
     raw_category: Any,
     desc: str,
@@ -103,14 +151,20 @@ def classify_manual_category(
     *,
     is_dimension: bool = False,
     value: Any = None,
+    item_id: str = "",
+    of: Any = None,
 ) -> str:
     """Normalize model-provided manual_category or fall back to deterministic keyword rules."""
     cand = str(raw_category or "").strip().lower()
     if cand in VALID_MANUAL_CATEGORIES:
+        if cand == "pcb_reference" and _has_concrete_part_of(of):
+            return "geometry"
         return cand
 
     text = f"{desc or ''} {reason or ''}".lower()
     if is_dimension:
+        if _is_pcb_reference_fallback(text, str(item_id or ""), is_dimension=True, of=of):
+            return "pcb_reference"
         if any(k in text for k in _GEOMETRY_KEYWORDS):
             return "geometry"
         if any(k in text for k in _WIRING_KEYWORDS):
@@ -133,6 +187,8 @@ def classify_manual_category(
         return "revision"
     if any(k in text for k in _WIRING_KEYWORDS):
         return "wiring"
+    if _is_pcb_reference_fallback(text, str(item_id or ""), is_dimension=False, of=of):
+        return "pcb_reference"
     if any(k in text for k in _GEOMETRY_KEYWORDS):
         return "geometry"
     return "other"
@@ -839,6 +895,8 @@ def normalize_and_validate_reading_spec(
                 entry.get("reason") or "",
                 is_dimension=True,
                 value=val_num,
+                item_id=did,
+                of=of_val,
             )
         d_ref = _normalize_user_ref(rd.get("ref"), src)
         if d_ref is not None:
@@ -879,6 +937,7 @@ def normalize_and_validate_reading_spec(
                 note_text,
                 note_reason,
                 is_dimension=False,
+                item_id=note_obj["id"],
             )
         technical_notes.append(note_obj)
 

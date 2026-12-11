@@ -1,6 +1,6 @@
 export type ReviewSourceKind = 'drawing' | 'rule' | 'user_confirmed' | 'user_supplied' | 'inferred';
 
-export type ManualCategory = 'geometry' | 'wiring' | 'test' | 'compliance' | 'revision' | 'other';
+export type ManualCategory = 'geometry' | 'wiring' | 'pcb_reference' | 'test' | 'compliance' | 'revision' | 'other';
 
 export type ReviewSourceBadgeMeta = {
   kind: ReviewSourceKind;
@@ -203,18 +203,36 @@ export function formatExpectedWithTol(
   return `${expStr} ${hiStr}/${loStr}`;
 }
 
-export const NON_GEOMETRY_MANUAL_CATEGORIES = new Set<ManualCategory>(['test', 'compliance', 'revision']);
+export const NON_GEOMETRY_MANUAL_CATEGORIES = new Set<ManualCategory>(['pcb_reference', 'test', 'compliance', 'revision']);
 
 export const MANUAL_CATEGORY_META: Record<ManualCategory, { label: string; cls: string }> = {
   geometry: { label: '几何疑点', cls: 'is-cat-geometry' },
   wiring: { label: '接线与针位', cls: 'is-cat-wiring' },
+  pcb_reference: { label: '推荐 PCB 布局 / 焊盘（非模型实体）', cls: 'is-cat-pcb-reference' },
   test: { label: '试验与电性能', cls: 'is-cat-test' },
   compliance: { label: '材料合规', cls: 'is-cat-compliance' },
   revision: { label: '版本与标题栏', cls: 'is-cat-revision' },
   other: { label: '其他人工项', cls: 'is-cat-other' },
 };
 
-const VALID_MANUAL_CATS = new Set<string>(['geometry', 'wiring', 'test', 'compliance', 'revision', 'other']);
+const VALID_MANUAL_CATS = new Set<string>(['geometry', 'wiring', 'pcb_reference', 'test', 'compliance', 'revision', 'other']);
+const WHOLE_ALIASES = new Set<string>(['assembly', 'all', 'overall', 'whole', 'entire_assembly', 'product']);
+const PCB_ID_RE = /(?:^|_)pcb(?:_|$)|(?:^|_)land_pattern(?:_|$)|(?:^|_)footprint(?:_|$)/i;
+const PCB_REFERENCE_KW = [
+  'pcb', 'land pattern', 'recommended layout', 'pcb layout', 'pcb footprint',
+  '推荐开孔', '印制板布局', '印制板', '线路板布局', '线路板开孔',
+  '焊盘', '方焊盘', '信号焊盘', '固定焊盘', '触点焊盘', '槽焊盘',
+];
+const PCB_ENTITY_CONFLICT_KW = [
+  '壳体', '外壳', '本体', '基座', '绝缘座', '绝缘体', '塑胶',
+  '焊脚', '焊尾', '引脚', '插针', '针尖', '中心针', '接触体', '端子',
+  '固定脚', '固定焊片', '定位柱', '金属壳', '金属件', '屏蔽壳', '挡壁', '插口',
+  '弹片', '平片', '弯片', '线材', '线束', '导体', '线缆', '螺母', '螺钉', '压盖', '密封圈',
+  '导通', '通断', '针序', '针位', '接线', '线序', '原理图', '电路图',
+  '标题栏', '一般线性公差', '线性通差', '一般角度公差', '角度栏',
+  '内部形状', '内部走向', '实物核对', '配合高度', '轮廓度',
+  'housing', 'connector body', 'pin length', 'solder tail', 'terminal', 'metal shell', 'contact pin',
+];
 const TEST_KW = [
   '测试', '试验', '实测', '电测', '电性能', '耐压', '绝缘电阻', '绝缘阻抗',
   '接触电阻', '导通阻抗', '过渡电阻', '冲击电压', '拉力', '保持力', '插入力',
@@ -233,7 +251,7 @@ const REVISION_KW = [
   '选型', '变更', '母版', '图号', '料号', 'dwg.no', 'rev:', 'sheet:', '系列标题',
 ];
 const WIRING_KW = [
-  '接线', '线序', '线色', '芯色', '并线', '极性', '针位', '端位', '测通',
+  '接线', '线序', '针序', '线色', '芯色', '并线', '极性', '针位', '端位', '测通',
   '导通', '通路', '连通', '剥线', '汽剥', '上锡', '修剪', '剪净', '不接线',
   '开关通断', 'pin1', '1→1', '火线', '零线', '地线', '屏蔽通路', 'nc只表示',
   'nc', '线规', 'awg',
@@ -252,16 +270,46 @@ function hasAnyKeyword(text: string, keywords: string[]): boolean {
   return keywords.some((k) => text.includes(k));
 }
 
+function hasConcretePartOf(of: string | string[] | null | undefined): boolean {
+  if (!of) return false;
+  if (Array.isArray(of)) {
+    return of.some((entry) => {
+      const s = String(entry || '').trim();
+      return Boolean(s) && s !== '*' && !WHOLE_ALIASES.has(s.toLowerCase());
+    });
+  }
+  const s = String(of).trim();
+  return Boolean(s) && s !== '*' && !WHOLE_ALIASES.has(s.toLowerCase());
+}
+
+function isPcbReferenceFallback(
+  text: string,
+  itemId: string,
+  isDimension: boolean,
+  of: string | string[] | null | undefined,
+): boolean {
+  if (hasConcretePartOf(of)) return false;
+  if (hasAnyKeyword(text, PCB_ENTITY_CONFLICT_KW)) return false;
+  if (hasAnyKeyword(text, PCB_REFERENCE_KW)) return true;
+  if (isDimension && itemId && PCB_ID_RE.test(itemId)) return true;
+  return false;
+}
+
 export function resolveManualCategory(
-  item: Pick<IndependentVerifyItem, 'manual_category' | 'desc' | 'reason' | 'detail' | 'expected' | 'of'>,
+  item: Pick<IndependentVerifyItem, 'manual_category' | 'desc' | 'reason' | 'detail' | 'expected' | 'of'> & { id?: string },
 ): ManualCategory {
   const raw = String(item.manual_category || '').trim().toLowerCase();
   if (VALID_MANUAL_CATS.has(raw)) {
+    if (raw === 'pcb_reference' && hasConcretePartOf(item.of)) {
+      return 'geometry';
+    }
     return raw as ManualCategory;
   }
   const text = `${item.desc || ''} ${item.reason || item.detail || ''}`.toLowerCase();
   const isDimension = (item.expected !== null && item.expected !== undefined) || Boolean(item.of);
+  const itemId = String(item.id || '');
   if (isDimension) {
+    if (isPcbReferenceFallback(text, itemId, true, item.of)) return 'pcb_reference';
     if (hasAnyKeyword(text, GEOMETRY_KW)) return 'geometry';
     if (hasAnyKeyword(text, WIRING_KW)) return 'wiring';
     if (hasAnyKeyword(text, TEST_KW)) return 'test';
@@ -274,6 +322,7 @@ export function resolveManualCategory(
   if (hasAnyKeyword(text, COMPLIANCE_KW)) return 'compliance';
   if (hasAnyKeyword(text, REVISION_KW)) return 'revision';
   if (hasAnyKeyword(text, WIRING_KW)) return 'wiring';
+  if (isPcbReferenceFallback(text, itemId, false, item.of)) return 'pcb_reference';
   if (hasAnyKeyword(text, GEOMETRY_KW)) return 'geometry';
   return 'other';
 }
@@ -295,6 +344,7 @@ export type PartitionedReviewItems = {
   autoItems: IndependentVerifyItem[];
   geometryManual: IndependentVerifyItem[];
   wiringOtherManual: IndependentVerifyItem[];
+  pcbReferenceManual: IndependentVerifyItem[];
   nonGeometryManual: IndependentVerifyItem[];
   judgmentCount: number;
 };
@@ -303,6 +353,7 @@ export function partitionReviewItems(items: IndependentVerifyItem[]): Partitione
   const autoItems: IndependentVerifyItem[] = [];
   const geometryManual: IndependentVerifyItem[] = [];
   const wiringOtherManual: IndependentVerifyItem[] = [];
+  const pcbReferenceManual: IndependentVerifyItem[] = [];
   const nonGeometryManual: IndependentVerifyItem[] = [];
   let judgmentCount = 0;
 
@@ -315,6 +366,8 @@ export function partitionReviewItems(items: IndependentVerifyItem[]): Partitione
     const cat = resolveManualCategory(it);
     if (cat === 'geometry') {
       geometryManual.push(it);
+    } else if (cat === 'pcb_reference') {
+      pcbReferenceManual.push(it);
     } else if (NON_GEOMETRY_MANUAL_CATEGORIES.has(cat)) {
       nonGeometryManual.push(it);
     } else {
@@ -326,6 +379,7 @@ export function partitionReviewItems(items: IndependentVerifyItem[]): Partitione
     autoItems,
     geometryManual,
     wiringOtherManual,
+    pcbReferenceManual,
     nonGeometryManual,
     judgmentCount,
   };

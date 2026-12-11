@@ -1351,7 +1351,7 @@ def test_new_measures_validation_and_missing_part_or_param_errors():
 def test_manual_category_normalization_and_keyword_fallback():
     from app.reading_spec import VALID_MANUAL_CATEGORIES, normalize_and_validate_reading_spec
 
-    assert VALID_MANUAL_CATEGORIES == frozenset({"geometry", "wiring", "test", "compliance", "revision", "other"})
+    assert VALID_MANUAL_CATEGORIES == frozenset({"geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other"})
     drawing = _make_drawing(with_vector_boxes=True)
     raw = _valid_raw_spec()
     raw["dimensions"].extend(
@@ -1376,7 +1376,7 @@ def test_manual_category_normalization_and_keyword_fallback():
     dims = {d["id"]: d for d in spec["dimensions"]}
     assert dims["DM_MODEL"]["manual_category"] == "wiring"
     assert dims["DM_GEO"]["manual_category"] == "geometry"
-    assert dims["DM_BAD_CAT"]["manual_category"] == "geometry"
+    assert dims["DM_BAD_CAT"]["manual_category"] == "pcb_reference"
 
     notes = {n["id"]: n for n in spec["technical_notes"]}
     assert notes["N_REV"]["manual_category"] == "revision"
@@ -1389,6 +1389,77 @@ def test_manual_category_normalization_and_keyword_fallback():
     # Status hints must NEVER be mutated to not_applicable for manual items
     assert all(notes[k]["status_hint"] == "manual_required" for k in ("N_REV", "N_WIR", "N_COM", "N_TST", "N_GEO", "N_OTH", "N_MODEL"))
     assert notes["N_NA"]["status_hint"] == "not_applicable"
+
+
+def test_pcb_reference_classification_positive_and_negative_guards():
+    from app.reading_spec import classify_manual_category, normalize_and_validate_reading_spec
+
+    # Positive fallback cases (pure non-entity PCB layout / pad references)
+    assert classify_manual_category(None, "推荐PCB孔径，单排5孔", is_dimension=True, value=1.65) == "pcb_reference"
+    assert classify_manual_category(None, "信号焊盘宽", is_dimension=True, value=0.23) == "pcb_reference"
+    assert classify_manual_category(None, "Recommended layout land pattern pitch", is_dimension=True, value=0.5) == "pcb_reference"
+    assert classify_manual_category(None, "印制板布局推荐开孔尺寸", is_dimension=True, value=1.2) == "pcb_reference"
+    assert classify_manual_category(None, "固定槽孔宽", is_dimension=True, value=0.5, item_id="pcb_slot_w", of="*") == "pcb_reference"
+    assert classify_manual_category(None, "推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图", is_dimension=False) == "pcb_reference"
+
+    # Negative guards: items involving concrete model entity parts MUST NOT be classified as pcb_reference
+    assert classify_manual_category(None, "推荐PCB焊盘适配焊脚宽", is_dimension=True, value=0.3, of="pins") == "geometry"
+    assert classify_manual_category("pcb_reference", "引脚焊尾插入PCB长度", is_dimension=True, value=2.5, of="pins") == "geometry"
+    assert (
+        classify_manual_category(
+            None,
+            "PCB 推荐布局为元件侧俯视，公差 ±0.03 mm。固定焊片按每端一件登记，同端两个焊脚的内部连体情况需核对。",
+            "图中提供外视及焊盘布局，端部金属件内部形状需实物核对。",
+            is_dimension=False,
+            item_id="pcb",
+        )
+        == "geometry"
+    )
+    assert (
+        classify_manual_category(
+            None,
+            "线性通差0.0 ±0.35，0.00 ±0.25，0.000 ±0.10 mm。推荐PCB布局未注公差±0.05 mm。",
+            is_dimension=False,
+            item_id="tol",
+        )
+        == "geometry"
+    )
+    assert (
+        classify_manual_category(
+            None,
+            "推荐PCB布局未注公差±0.05 mm。标题栏一般线性公差按一、二、三位小数分别为±0.35、±0.25、±0.10 mm。",
+            is_dimension=False,
+            item_id="tolerances",
+        )
+        != "pcb_reference"
+    )
+    assert (
+        classify_manual_category(
+            None,
+            "Circuit 1 引线指向主视图最右针。PCB 布局从元件侧观察。",
+            "检查针序与视向。",
+            is_dimension=False,
+            item_id="N3",
+        )
+        == "wiring"
+    )
+    assert classify_manual_category(None, "壳体定位柱外径与PCB定位孔配合", is_dimension=True, value=0.75) == "geometry"
+
+    # End-to-end normalization preserves explicit pcb_reference and keeps measure='manual'
+    drawing = _make_drawing(with_vector_boxes=True)
+    raw = _valid_raw_spec()
+    raw["dimensions"].extend(
+        [
+            {"id": "pcb_layout", "desc": "推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图", "measure": "manual", "manual_category": "pcb_reference", "page": 1},
+            {"id": "pin_pcb_tail", "desc": "引脚焊尾长（适配PCB）", "value": 2.0, "measure": "manual", "of": "pins", "manual_category": "pcb_reference", "page": 1},
+        ]
+    )
+    spec = normalize_and_validate_reading_spec(raw, drawing)
+    dims = {d["id"]: d for d in spec["dimensions"]}
+    assert dims["pcb_layout"]["measure"] == "manual"
+    assert dims["pcb_layout"]["manual_category"] == "pcb_reference"
+    assert dims["pin_pcb_tail"]["measure"] == "manual"
+    assert dims["pin_pcb_tail"]["manual_category"] == "geometry"
 
 
 def test_hole_to_face_and_solid_span_spec_validation():

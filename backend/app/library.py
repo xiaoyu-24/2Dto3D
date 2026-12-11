@@ -11,6 +11,8 @@ import os
 import re
 from typing import Any
 
+from app.reading_spec import _OF_WHOLE_ALIASES
+
 DEFAULT_PIPELINE_SIGNATURE = "d2d-v1.0"
 
 # 5 blind holdout drawings (by original file SHA-256 hex) that must NEVER enter the approved
@@ -244,12 +246,52 @@ def count_review_warnings(
     }
 
 
-def _norm_target_key(val: Any) -> str:
+def _sole_single_solid_part_id(parts_map: dict[str, dict[str, Any]]) -> str | None:
+    """Return the sole part_id only when the spec has exactly one single-solid part."""
+    if len(parts_map) != 1:
+        return None
+    pid, part = next(iter(parts_map.items()))
+    exp = part.get("expected_solids")
+    if exp is not None:
+        try:
+            if int(exp) != 1:
+                return None
+        except (TypeError, ValueError):
+            return None
+    return pid
+
+
+def _norm_of_for_diff(val: Any, sole_part_id: str | None) -> Any:
+    """Normalize `of` for single-solid specs by treating '*', whole aliases, and sole_part_id as equivalent."""
     if val is None:
-        return ""
+        return None
+
+    def _map_token(raw_tok: Any) -> str:
+        s = str(raw_tok or "").strip()
+        if not s:
+            return ""
+        if sole_part_id is not None:
+            if s == "*" or s.lower() in _OF_WHOLE_ALIASES or s == sole_part_id:
+                return "*"
+        return s
+
     if isinstance(val, list):
-        return ",".join(sorted(str(x).strip() for x in val if str(x or "").strip()))
-    return str(val).strip()
+        mapped = [t for t in (_map_token(x) for x in val) if t]
+        if not mapped:
+            return []
+        if sole_part_id is not None and all(t == "*" for t in mapped):
+            return "*"
+        return sorted(mapped)
+    return _map_token(val)
+
+
+def _norm_target_key(val: Any, sole_part_id: str | None = None) -> str:
+    norm = _norm_of_for_diff(val, sole_part_id)
+    if norm is None:
+        return ""
+    if isinstance(norm, list):
+        return ",".join(norm)
+    return str(norm)
 
 
 def _values_equal(a: Any, b: Any, eps: float = 1e-6) -> bool:
@@ -308,13 +350,18 @@ def _desc_similarity(d1: Any, d2: Any) -> float:
     return difflib.SequenceMatcher(None, s1, s2).ratio()
 
 
-def _is_semantic_dim_rename(od: dict[str, Any], nd: dict[str, Any]) -> tuple[bool, float | None, float, float]:
+def _is_semantic_dim_rename(
+    od: dict[str, Any],
+    nd: dict[str, Any],
+    *,
+    sole_part_id: str | None = None,
+) -> tuple[bool, float | None, float, float]:
     """Return `(matched, iou, desc_sim, score)` if `od` and `nd` represent the same dimension renamed."""
     if str(od.get("measure") or "") != str(nd.get("measure") or ""):
         return False, None, 0.0, 0.0
-    if _norm_target_key(od.get("of")) != _norm_target_key(nd.get("of")):
+    if _norm_target_key(od.get("of"), sole_part_id) != _norm_target_key(nd.get("of"), sole_part_id):
         return False, None, 0.0, 0.0
-    if _norm_target_key(od.get("to")) != _norm_target_key(nd.get("to")):
+    if _norm_target_key(od.get("to"), sole_part_id) != _norm_target_key(nd.get("to"), sole_part_id):
         return False, None, 0.0, 0.0
     if not _values_equal(od.get("value"), nd.get("value")):
         return False, None, 0.0, 0.0
@@ -419,6 +466,10 @@ def compute_reading_spec_diff(
                     f"部件 `{pid}`：solids {op.get('expected_solids')}→{np.get('expected_solids')}，role {op.get('role')}→{np.get('role')}"
                 )
 
+    old_sole = _sole_single_solid_part_id(old_parts)
+    new_sole = _sole_single_solid_part_id(new_parts)
+    single_part_id = old_sole if (old_sole is not None and old_sole == new_sole) else None
+
     old_dims = {d["id"]: d for d in (old_s.get("dimensions") or []) if isinstance(d, dict) and d.get("id")}
     new_dims = {d["id"]: d for d in (new_s.get("dimensions") or []) if isinstance(d, dict) and d.get("id")}
 
@@ -434,11 +485,19 @@ def compute_reading_spec_diff(
         elif nd is None and od is not None:
             unmatched_old.append(did)
         elif od is not None and nd is not None:
-            key_fields = ("value", "tol", "measure", "rank", "of", "to", "source")
-            if any(od.get(k) != nd.get(k) for k in key_fields):
+            changed = (
+                not _values_equal(od.get("value"), nd.get("value"))
+                or not _tols_equal(od.get("tol"), nd.get("tol"))
+                or od.get("measure") != nd.get("measure")
+                or od.get("rank") != nd.get("rank")
+                or _norm_of_for_diff(od.get("of"), single_part_id) != _norm_of_for_diff(nd.get("of"), single_part_id)
+                or _norm_of_for_diff(od.get("to"), single_part_id) != _norm_of_for_diff(nd.get("to"), single_part_id)
+                or od.get("source") != nd.get("source")
+            )
+            if changed:
                 items.append(
                     {
-                        "field_path": f"dimensions[{did}].value" if od.get("value") != nd.get("value") else f"dimensions[{did}]",
+                        "field_path": f"dimensions[{did}].value" if not _values_equal(od.get("value"), nd.get("value")) else f"dimensions[{did}]",
                         "kind": "changed",
                         "item_id": did,
                         "desc": str(nd.get("desc") or od.get("desc") or did),
@@ -459,7 +518,7 @@ def compute_reading_spec_diff(
         od = old_dims[oid]
         for nid in unmatched_new:
             nd = new_dims[nid]
-            ok_rn, iou, sim, score = _is_semantic_dim_rename(od, nd)
+            ok_rn, iou, sim, score = _is_semantic_dim_rename(od, nd, sole_part_id=single_part_id)
             if ok_rn:
                 pair_candidates.append((score, oid, nid, iou, sim))
     pair_candidates.sort(key=lambda x: (-x[0], x[1], x[2]))

@@ -262,7 +262,7 @@ SUBMIT_READING_SPEC_TOOL = {
                                 "hole_diameter(单件内圆柱孔径)；hole_pitch(单件内圆柱孔相邻/首末孔距)；"
                                 "hole_to_face(内圆柱孔心到基准零件外包络面的垂直距离，正例：壳体圆孔中心到底面高度；反例：两零件面到面应用 face_offset、推荐 PCB 孔位应用 manual)；"
                                 "solid_span(多实体阵列沿指定方向的首末质心跨距/排距，正例：双排引脚排距或整排首末针中心跨距；反例：相邻针距应用 pitch、含外缘总宽应用 extent、单件孔排应用 hole_pitch)；"
-                                "manual(仅用于推荐 PCB 开孔/焊盘等模型中无实体的参考尺寸、复杂倒角或单件内部局部特征，并配 manual_category='geometry' 等)；"
+                                "manual(用于推荐 PCB 开孔/焊盘等模型中无实体的参考尺寸配 manual_category='pcb_reference'，以及复杂倒角或单件内部局部特征配 manual_category='geometry' 等)；"
                                 "not_applicable(纯工艺/电性能文字)。"
                             ),
                             "enum": [
@@ -310,8 +310,8 @@ SUBMIT_READING_SPEC_TOOL = {
                         "reason": {"type": "string"},
                         "manual_category": {
                             "type": ["string", "null"],
-                            "enum": ["geometry", "wiring", "test", "compliance", "revision", "other", None],
-                            "description": "当 measure='manual' 时必填或由平台兜底：geometry(几何疑点)/wiring(接线与针位)/test(试验与电性能)/compliance(材料合规与包装)/revision(版本与标题栏)/other(其他)",
+                            "enum": ["geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other", None],
+                            "description": "当 measure='manual' 时必填或由平台兜底：geometry(几何疑点)/wiring(接线与针位)/pcb_reference(推荐PCB布局与焊盘等非模型实体参考)/test(试验与电性能)/compliance(材料合规与包装)/revision(版本与标题栏)/other(其他)",
                         },
                     },
                     "required": ["id", "desc", "measure"],
@@ -330,7 +330,7 @@ SUBMIT_READING_SPEC_TOOL = {
                         "reason": {"type": "string"},
                         "manual_category": {
                             "type": ["string", "null"],
-                            "enum": ["geometry", "wiring", "test", "compliance", "revision", "other", None],
+                            "enum": ["geometry", "wiring", "pcb_reference", "test", "compliance", "revision", "other", None],
                         },
                     },
                 },
@@ -388,11 +388,11 @@ READING_SYSTEM_PROMPT = (
    - **区分 `extent` 与 `single_solid_extent` 及必选 `rank`**：`extent` 仅用于单实体零件或整组合成外部包络范围；当 `pins`/`terminals`/`contacts` 等**多实体阵列部件**标的是“单个实体长度/直径”而非整组排布总跨度时，必须设 `measure="single_solid_extent"`！`extent` 与 `single_solid_extent` 都**必须**显式指定 `rank`（`"min"` / `"mid"` / `"max"`），无法确定主次轴请改为 `measure="manual"`。
    - **严格规范 `of` 字段**：整体/装配尺寸的 `of` 必须填 `"*"`（**严禁**写 `"assembly"`、`"all"`、`null` 或对象字典 `{...}`）；局部尺寸与 6 类扩展测量填对应具体 `part_id` 字符串；切勿把对象字典传入 `of`。
    - **严格限制 `pitch` 适用范围**：`pitch` 仅用于至少 2 个独立实体部件的最小中心距（`expected_solids >= 2`）；单实体内部圆孔距请使用 `hole_pitch`（仅槽距或非圆局部特征距设 `manual`）。
-   - **模型中无对应实体的参考尺寸**：推荐 PCB 开孔（PCB 孔径、PCB 孔距、PCB 孔到板边）、推荐焊盘尺寸、对插面板推荐开孔等**模型中不存在对应实体**的参考尺寸，**必须**设为 `measure="manual"` 并标注 `manual_category="geometry"`，严禁硬套 `hole_diameter`/`hole_pitch`/`hole_to_face`/`gap` 等自动测量类型。
-   - 复杂倒角/圆角/配合/非实体参考尺寸请设为 `manual` 并标注 `manual_category`（`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
+   - **模型中无对应实体的参考尺寸**：推荐 PCB 开孔（PCB 孔径、PCB 孔距、PCB 孔到板边）、推荐焊盘尺寸、对插面板推荐开孔等**模型中不存在对应实体**的参考尺寸，**必须**设为 `measure="manual"` 并标注 `manual_category="pcb_reference"`，且**同一组 PCB 布局参考尽量合并成一条**（例如“推荐 PCB 布局：孔径 / 节距 / 焊盘宽见图”），不要逐个尺寸穷举；严禁硬套 `hole_diameter`/`hole_pitch`/`hole_to_face`/`gap` 等自动测量类型。
+   - 复杂倒角/圆角/配合/非实体参考尺寸请设为 `manual` 并标注 `manual_category`（`geometry`/`wiring`/`pcb_reference`/`test`/`compliance`/`revision`/`other`）；工艺文字或电性能说明设为 `not_applicable`（附 `reason`）。
    - 若存在分段尺寸累加等于总长（如 `D1` 由 `D2`、`D3` 组成），填写 `segment_ids`。
    - **公式推算尺寸**：若某项尺寸数值不在图纸上直接出现、而是由图面标注公式结合选定规格参数计算得出（例如壳长标注为 `2.00×N` 而 `N=16`），必须填写 `derived_from: {"formula": "2.00×N", "inputs": {"N": 16}}`；图纸直接标出具体数值的尺寸**不要**填写 `derived_from`。
-3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因，并标注 `manual_category`：`geometry`/`wiring`/`test`/`compliance`/`revision`/`other`）。
+3. 如实记录 `technical_notes`（默认 `status_hint="manual_required"`，说明需人工目视核对原因，并标注 `manual_category`：`geometry`/`wiring`/`pcb_reference`/`test`/`compliance`/`revision`/`other`）。
 4. **用户补充资料（描述与附件）出处与冲突优先级**：
    - 优先级固定为：**用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 常识推断**；
    - 凡采用用户描述或补充附件中的料号、部件或尺寸，该条目必须设 `source="user_supplied"` 并填写 `ref`（来自描述填 `"notes"`，来自第 n 个附件填 `"attachment:<n>"`，例如 `"attachment:1"`），**严禁**将用户资料项标成 `source="drawing"`；
@@ -413,10 +413,11 @@ def _clean_part_number(candidate: str | None, fallback: str) -> str:
     return (clean or "PART")[:140]
 
 
-_NON_GEOMETRY_MANUAL_CATEGORIES = frozenset({"test", "compliance", "revision"})
+_NON_GEOMETRY_MANUAL_CATEGORIES = frozenset({"pcb_reference", "test", "compliance", "revision"})
 _MANUAL_CATEGORY_LABELS = {
     "geometry": "几何疑点",
     "wiring": "接线与针位",
+    "pcb_reference": "推荐 PCB 布局 / 焊盘（非模型实体）",
     "test": "试验与电性能",
     "compliance": "材料合规与包装",
     "revision": "版本与标题栏",
@@ -433,6 +434,7 @@ def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
         "geometry": [],
         "wiring": [],
         "other": [],
+        "pcb_reference": [],
         "non_geometry": [],
     }
     for row in manual_rows:
@@ -442,9 +444,13 @@ def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
             str(row.get("reason") or row.get("detail") or ""),
             is_dimension=bool(row.get("expected") is not None or row.get("of")),
             value=row.get("expected"),
+            item_id=str(row.get("id") or ""),
+            of=row.get("of"),
         )
         item_copy = {**row, "_cat": cat}
-        if cat in _NON_GEOMETRY_MANUAL_CATEGORIES:
+        if cat == "pcb_reference":
+            buckets["pcb_reference"].append(item_copy)
+        elif cat in _NON_GEOMETRY_MANUAL_CATEGORIES:
             buckets["non_geometry"].append(item_copy)
         else:
             buckets[cat].append(item_copy)
@@ -457,6 +463,7 @@ def _render_manual_item_groups(iv: dict[str, Any]) -> list[str]:
         ("geometry", "几何疑点"),
         ("wiring", "接线与针位"),
         ("other", "其他人工项"),
+        ("pcb_reference", "推荐 PCB 布局 / 焊盘（非模型实体）"),
         ("non_geometry", "非 3D 几何范畴（试验/合规/版本）"),
     ]
     for key, title in sections:

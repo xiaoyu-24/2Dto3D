@@ -631,3 +631,106 @@ def test_l2_diff_detects_rename_on_flg8050_fixture_and_preserves_real_changes():
         assert num not in hint_txt
 
 
+def test_compute_reading_spec_diff_single_solid_of_equivalence_and_multi_part_negative():
+    from app.library import compute_reading_spec_diff
+    from app.reading_spec import normalize_and_validate_reading_spec
+
+    # Fixture mirroring Round 2 task #284 (FLG-8050) old vs new specs:
+    # single-solid part `flange_plate`; width_y/thickness_z swap '*' <-> 'flange_plate',
+    # solid_qty swaps 'flange_plate' <-> '*'; only length_x actually changes (80 -> 90).
+    old_spec = normalize_and_validate_reading_spec(
+        {
+            "part_number": {"value": "FLG-8050", "source": "drawing", "page": 1},
+            "title": "法兰安装板",
+            "unit": "mm",
+            "parts": [{"part_id": "flange_plate", "label": "法兰安装板", "role": "plate", "expected_solids": 1, "source": "drawing", "page": 1}],
+            "dimensions": [
+                {"id": "length_x", "desc": "板体 X 向总长", "value": 80.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1},
+                {"id": "width_y", "desc": "板体 Y 向总宽", "value": 50.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "mid", "of": "*", "source": "drawing", "page": 1},
+                {"id": "thickness_z", "desc": "板体 Z 向厚度 T", "value": 10.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "min", "of": "*", "source": "drawing", "page": 1},
+                {"id": "center_bore", "desc": "中心通孔", "value": 24.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 1, "source": "drawing", "page": 1},
+                {"id": "mount_bores", "desc": "安装孔", "value": 6.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 4, "source": "drawing", "page": 1},
+                {"id": "mount_pitch_x", "desc": "安装孔X距", "value": 64.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "x", "source": "drawing", "page": 1},
+                {"id": "mount_pitch_y", "desc": "安装孔Y距", "value": 34.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "y", "source": "drawing", "page": 1},
+                {"id": "solid_qty", "desc": "整件实体数量", "value": 1.0, "tol": [0.0, 0.0], "measure": "count", "of": "flange_plate", "source": "drawing", "page": 1},
+            ],
+            "technical_notes": [],
+        },
+        None,
+    )
+    new_spec = normalize_and_validate_reading_spec(
+        {
+            "part_number": {"value": "FLG-8050", "source": "drawing", "page": 1},
+            "title": "法兰安装板",
+            "unit": "mm",
+            "parts": [{"part_id": "flange_plate", "label": "法兰安装板", "role": "plate", "expected_solids": 1, "source": "drawing", "page": 1}],
+            "dimensions": [
+                {"id": "length_x", "desc": "板体 X 向总长", "value": 90.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "flange_plate", "source": "drawing", "page": 1},
+                {"id": "width_y", "desc": "板体 Y 向总宽", "value": 50.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "mid", "of": "flange_plate", "source": "drawing", "page": 1},
+                {"id": "thickness_z", "desc": "板体 Z 向厚度 T", "value": 10.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "min", "of": "flange_plate", "source": "drawing", "page": 1},
+                {"id": "center_bore", "desc": "中心通孔", "value": 24.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 1, "source": "drawing", "page": 1},
+                {"id": "mount_bores", "desc": "安装孔", "value": 6.0, "tol": [0.0, 0.0], "measure": "hole_diameter", "of": "flange_plate", "axis": "z", "count": 4, "source": "drawing", "page": 1},
+                {"id": "mount_pitch_x", "desc": "安装孔X距", "value": 64.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "x", "source": "drawing", "page": 1},
+                {"id": "mount_pitch_y", "desc": "安装孔Y距", "value": 34.0, "tol": [0.0, 0.0], "measure": "hole_pitch", "of": "flange_plate", "axis": "z", "mode": "span", "direction": "y", "source": "drawing", "page": 1},
+                {"id": "solid_qty", "desc": "整件实体数量", "value": 1.0, "tol": [0.0, 0.0], "measure": "count", "of": "*", "source": "drawing", "page": 1},
+            ],
+            "technical_notes": [],
+        },
+        None,
+    )
+
+    diff = compute_reading_spec_diff(old_spec, new_spec)
+    assert [(it["item_id"], it["kind"]) for it in diff["items"]] == [("length_x", "changed")]
+    assert diff["changed_item_ids"] == ["length_x"]
+
+    # Raw un-normalized whole alias ('assembly') is also equivalent to '*' and sole part_id
+    raw_alias_new = {
+        **new_spec,
+        "dimensions": [
+            {**d, "of": "assembly"} if d["id"] == "width_y" else d
+            for d in new_spec["dimensions"]
+        ],
+    }
+    diff_alias = compute_reading_spec_diff(old_spec, raw_alias_new)
+    assert [(it["item_id"], it["kind"]) for it in diff_alias["items"]] == [("length_x", "changed")]
+
+    # Negative 1: Multi-part assembly MUST NOT normalize '*' <-> part_id
+    multi_old = {
+        "part_number": {"value": "CON-2P", "source": "drawing", "page": 1},
+        "parts": [
+            {"part_id": "housing", "label": "外壳", "role": "outer_shell", "expected_solids": 1, "source": "drawing"},
+            {"part_id": "pins", "label": "引脚", "role": "pin", "expected_solids": 4, "source": "drawing"},
+        ],
+        "dimensions": [
+            {"id": "overall_len", "desc": "总长", "value": 20.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1},
+        ],
+    }
+    multi_new = {
+        **multi_old,
+        "dimensions": [
+            {"id": "overall_len", "desc": "总长", "value": 20.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "housing", "source": "drawing", "page": 1},
+        ],
+    }
+    diff_multi = compute_reading_spec_diff(multi_old, multi_new)
+    assert [(it["item_id"], it["kind"]) for it in diff_multi["items"]] == [("overall_len", "changed")]
+
+    # Negative 2: Single part with expected_solids > 1 (multi-solid array) MUST NOT normalize '*' <-> part_id
+    arr_old = {
+        "part_number": {"value": "PIN-ARRAY", "source": "drawing", "page": 1},
+        "parts": [
+            {"part_id": "pins", "label": "引脚阵列", "role": "pin", "expected_solids": 4, "source": "drawing"},
+        ],
+        "dimensions": [
+            {"id": "span_x", "desc": "总宽", "value": 10.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "*", "source": "drawing", "page": 1},
+        ],
+    }
+    arr_new = {
+        **arr_old,
+        "dimensions": [
+            {"id": "span_x", "desc": "总宽", "value": 10.0, "tol": [0.0, 0.0], "measure": "extent", "rank": "max", "of": "pins", "source": "drawing", "page": 1},
+        ],
+    }
+    diff_arr = compute_reading_spec_diff(arr_old, arr_new)
+    assert [(it["item_id"], it["kind"]) for it in diff_arr["items"]] == [("span_x", "changed")]
+
+
