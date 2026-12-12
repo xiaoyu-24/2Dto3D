@@ -27,7 +27,10 @@ from app.reading_review import _PN_WILDCARD_TOKEN_RE, _is_template_part_number_m
 from app.reading_spec import (
     VALID_MEASURES,
     normalize_and_validate_reading_spec,
+    normalize_tol,
 )
+
+_SIMPLE_EXTERNAL_MEASURES = frozenset({"extent", "single_solid_extent", "count", "exists", "pitch"})
 
 DEFAULT_ALLOWED_DOMAINS: tuple[str, ...] = (
     "te.com",
@@ -625,6 +628,44 @@ def verify_external_items(
     }
 
 
+def filter_cached_external_items(
+    accepted_items: list[dict[str, Any]],
+    reading_spec: dict[str, Any],
+) -> dict[str, Any]:
+    """Re-check cached external items against the current task's authoritative drawing/user facts."""
+    kept: list[dict[str, Any]] = []
+    discarded: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+    critical_conflicts: list[dict[str, Any]] = []
+
+    for idx, raw_item in enumerate(accepted_items or [], 1):
+        if not isinstance(raw_item, dict):
+            continue
+        conflict, is_critical = _find_authoritative_conflict(raw_item, reading_spec)
+        if conflict is not None:
+            conflicts.append(conflict)
+            if is_critical:
+                critical_conflicts.append(conflict)
+            discarded.append(
+                {
+                    "index": idx,
+                    "field": str(raw_item.get("field") or raw_item.get("description") or f"item_{idx}"),
+                    "url": str(raw_item.get("url") or ""),
+                    "reason_code": "conflict_with_drawing",
+                    "reason": conflict["detail"],
+                }
+            )
+            continue
+        kept.append(dict(raw_item))
+
+    return {
+        "accepted_items": kept,
+        "discarded_items": discarded,
+        "conflicts": conflicts,
+        "critical_conflicts": critical_conflicts,
+    }
+
+
 def _default_dns_resolver(host: str, port: int) -> list[str]:
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ips: list[str] = []
@@ -796,10 +837,18 @@ def apply_external_research_to_reading_spec(
 
         req_measure = str(item.get("measure") or "").strip()
         req_rank = str(item.get("rank") or "").strip() or None
-        if req_measure in VALID_MEASURES and req_measure not in ("manual", "not_applicable") and is_num and of_ref:
+        if req_measure in _SIMPLE_EXTERNAL_MEASURES and is_num and of_ref:
             if req_measure in ("extent", "single_solid_extent") and req_rank not in ("min", "mid", "max"):
                 measure = "manual"
                 rank = None
+            elif req_measure == "pitch":
+                part_solids = int((parts_by_id[of_ref].get("expected_solids") or 1))
+                if part_solids >= 2:
+                    measure = "pitch"
+                    rank = None
+                else:
+                    measure = "manual"
+                    rank = None
             else:
                 measure = req_measure
                 rank = req_rank if req_measure in ("extent", "single_solid_extent") else None
@@ -807,11 +856,16 @@ def apply_external_research_to_reading_spec(
             measure = "manual"
             rank = None
 
+        try:
+            safe_tol = normalize_tol(item.get("tol")) if item.get("tol") is not None else [0.0, 0.0]
+        except ValueError:
+            safe_tol = [0.0, 0.0]
+
         dim_entry: dict[str, Any] = {
             "id": did,
             "desc": str(item.get("description") or item.get("field") or did).strip(),
             "value": float(raw_val) if is_num else None,
-            "tol": item.get("tol") if item.get("tol") is not None else [0.0, 0.0],
+            "tol": safe_tol,
             "unit": str(item.get("unit") or updated.get("unit") or "mm").strip(),
             "measure": measure,
             "rank": rank,

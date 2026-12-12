@@ -186,6 +186,11 @@ export function normalizeBbox(bbox: unknown): [number, number, number, number] |
   return [x0, y0, x1, y1];
 }
 
+export function safeHttpsUrl(raw: string | null | undefined): string | null {
+  const s = String(raw || '').trim();
+  return /^https:\/\/\S+$/i.test(s) ? s : null;
+}
+
 export function formatNum(value: number): string {
   return Number(value).toFixed(4).replace(/\.?0+$/, '') || '0';
 }

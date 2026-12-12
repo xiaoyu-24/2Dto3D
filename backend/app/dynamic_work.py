@@ -23,6 +23,7 @@ from app.external_research import (
     archive_fetch_url,
     build_research_prompt_payload,
     compute_cache_key,
+    filter_cached_external_items,
     format_external_research_for_modeling,
     has_unresolved_l2_gaps,
     lookup_external_cache,
@@ -924,30 +925,34 @@ def run_dynamic_stage(
 
                 l2_unresolved = has_unresolved_l2_gaps(reading_spec, l2_entry_matched) if library_mode == "l2" else False
                 refresh_ext = bool(row.get("refresh_external"))
-                should_run, gate_reason = should_run_external_research(
+                eligible_for_ext, gate_reason = should_run_external_research(
                     settings=ext_settings,
                     reading_spec=reading_spec,
                     research_config=research_cfg,
                     library_mode=library_mode,
-                    has_valid_cache=cached_hit is not None,
+                    has_valid_cache=False,
                     refresh_external=refresh_ext,
                     l2_has_unresolved_gaps=l2_unresolved,
                 )
 
-                can_search_provider = (
-                    research_cfg is not None and normalize_web_search_mode(research_cfg.web_search_mode) != "none"
-                )
-                if (
-                    cached_hit is not None
-                    and not refresh_ext
-                    and bool(ext_settings.get("external_research_enabled"))
-                    and can_search_provider
-                    and ext_gaps
-                ):
+                if eligible_for_ext and cached_hit is not None and not refresh_ext:
                     cached_sha, cached_snap = cached_hit
-                    external_snapshot = {**cached_snap, "cached": True}
-                    external_research_sha_bytes = cached_sha
-                    accepted_cached = external_snapshot.get("accepted_items") or []
+                    rechecked = filter_cached_external_items(
+                        cached_snap.get("accepted_items") or [],
+                        reading_spec,
+                    )
+                    accepted_cached = rechecked["accepted_items"]
+                    new_disc = rechecked["discarded_items"]
+                    new_conf = rechecked["conflicts"]
+                    new_crit = rechecked["critical_conflicts"]
+                    external_snapshot = {
+                        **cached_snap,
+                        "cached": True,
+                        "accepted_items": accepted_cached,
+                        "discarded_items": list(cached_snap.get("discarded_items") or []) + new_disc,
+                        "conflicts": list(cached_snap.get("conflicts") or []) + new_conf,
+                        "critical_conflicts": list(cached_snap.get("critical_conflicts") or []) + new_crit,
+                    }
                     if accepted_cached:
                         reading_spec = apply_external_research_to_reading_spec(reading_spec, accepted_cached, drawing=drawing)
                         reading_version = int(reading_spec["version"])
@@ -958,6 +963,10 @@ def run_dynamic_stage(
                     with engine.begin() as conn:
                         if not live_stage(conn, stage):
                             return False
+                        if new_disc or new_conf:
+                            external_research_sha_bytes = put_bytes(conn, encode_json(external_snapshot))
+                        else:
+                            external_research_sha_bytes = cached_sha
                         conn.execute(
                             text("UPDATE dynamic_run SET external_research_sha=:esha WHERE task_id=:task"),
                             {"esha": external_research_sha_bytes, "task": stage["task_id"]},
@@ -967,11 +976,53 @@ def run_dynamic_stage(
                         {
                             "index": 1,
                             "kind": "external_research_cached",
-                            "summary": f"命中外部资料缓存（采纳 {len(accepted_cached)} 项，丢弃 {len(external_snapshot.get('discarded_items') or [])} 项，跳过重复联网）",
+                            "summary": (
+                                f"命中外部资料缓存（采纳 {len(accepted_cached)} 项，"
+                                f"丢弃 {len(external_snapshot.get('discarded_items') or [])} 项，"
+                                f"冲突 {len(new_conf)} 项，跳过重复联网）"
+                            ),
                             "elapsed_ms": 0,
                         }
                     ])
-                elif should_run and research_cfg is not None:
+                    if new_crit and pipeline_mode == "gate":
+                        if confirmation_used:
+                            phase_steps.append([
+                                {
+                                    "index": 1,
+                                    "kind": "external_conflicts_unconfirmed",
+                                    "summary": f"本任务已用完人工确认次数：{len(new_crit)} 项外部资料关键冲突已以图纸为准丢弃并继续建模",
+                                    "elapsed_ms": 0,
+                                }
+                            ])
+                        else:
+                            first_img = next(iter(manifest["images"].keys()), "page-1")
+                            formatted_conflicts = [
+                                {
+                                    "id": str(c.get("dimension_id") or c.get("field") or "external"),
+                                    "desc": str(c.get("desc") or c.get("field") or "外部资料冲突"),
+                                    "modeling_value": c.get("drawing_value"),
+                                    "reviewer_value": c.get("external_value"),
+                                    "note": str(c.get("detail") or ""),
+                                }
+                                for c in new_crit
+                            ]
+                            outcome = {
+                                "status": "needs_confirmation",
+                                "pending_question": {
+                                    "kind": "external_research_conflict",
+                                    "question": f"外部资料检索发现 {len(new_crit)} 项与图纸关键尺寸/型号/接线冲突（默认以图纸为准），请确认是否按原图执行或指定数值：",
+                                    "page": 1,
+                                    "image_key": first_img,
+                                    "choices": ["确认按原图执行"],
+                                    "conflicts": formatted_conflicts,
+                                },
+                                "steps": _reindex_steps(phase_steps),
+                                "zooms": phase_zooms,
+                                "usage": combined_usage(),
+                                "actual_model": config.model_name,
+                                "job_code": None,
+                            }
+                elif eligible_for_ext and research_cfg is not None:
                     outbound_payload = build_research_prompt_payload(reading_spec, ext_allowed)
                     research_client = make_client(research_cfg)
                     try:

@@ -12,6 +12,7 @@ import {
   formatNum,
   normalizeBbox,
   parseAttachmentRef,
+  safeHttpsUrl,
   type IndependentVerification,
   type IndependentVerifyItem,
   type PreviewOpenOptions,
@@ -1462,16 +1463,19 @@ export function DynamicDetail({
                         </div>
                         <div className="ext-evidence-source">
                           <span>文档：{ev.doc_title || '公开规格书'}</span>
-                          {ev.url && (
-                            <a
-                              href={ev.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              data-testid={`detail-ext-link-${refKey}`}
-                            >
-                              {ev.url}
-                            </a>
-                          )}
+                          {ev.url &&
+                            (safeHttpsUrl(ev.url) ? (
+                              <a
+                                href={safeHttpsUrl(ev.url)!}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid={`detail-ext-link-${refKey}`}
+                              >
+                                {ev.url}
+                              </a>
+                            ) : (
+                              <span className="mono">{ev.url}</span>
+                            ))}
                         </div>
                         {ev.cited_text && (
                           <blockquote className="ext-evidence-quote">{ev.cited_text}</blockquote>

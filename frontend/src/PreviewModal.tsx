@@ -8,6 +8,7 @@ import {
   normalizeBbox,
   parseAttachmentRef,
   resolveItemPartIds,
+  safeHttpsUrl,
   type IndependentVerification,
   type IndependentVerifyItem,
   type PartResolveResult,
@@ -678,14 +679,18 @@ export function PreviewModal({
               {activeExternalEvidence?.url && (
                 <div className="preview-external-evidence-url">
                   来源链接：
-                  <a
-                    href={activeExternalEvidence.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-testid="preview-ext-evidence-link"
-                  >
-                    {activeExternalEvidence.url}
-                  </a>
+                  {safeHttpsUrl(activeExternalEvidence.url) ? (
+                    <a
+                      href={safeHttpsUrl(activeExternalEvidence.url)!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="preview-ext-evidence-link"
+                    >
+                      {activeExternalEvidence.url}
+                    </a>
+                  ) : (
+                    <span className="mono">{activeExternalEvidence.url}</span>
+                  )}
                 </div>
               )}
               {activeExternalEvidence?.cited_text ? (

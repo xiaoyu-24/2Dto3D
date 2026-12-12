@@ -1168,3 +1168,106 @@ def test_domain_allowlist_validation():
         with pytest.raises(ValueError):
             normalize_and_validate_domains(bad)
 
+
+def test_apply_external_research_downgrades_complex_measures_single_solid_pitch_and_bad_tol():
+    from app.external_research import apply_external_research_to_reading_spec
+
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "unit": "mm",
+        "part_number": {"value": "MOLEX-43045", "source": "drawing", "page": 1},
+        "parts": [
+            {"part_id": "housing", "label": "壳体", "role": "outer_shell", "expected_solids": 1, "source": "drawing"},
+            {"part_id": "pins", "label": "插针", "role": "pin", "expected_solids": 4, "source": "drawing"},
+        ],
+        "dimensions": [],
+        "technical_notes": [],
+        "conflicts": [],
+    }
+    accepted = [
+        # Complex / unsupported measures without required extra params -> must downgrade to manual, never crash
+        {"ext_ref": "ext:1", "part_id": "housing", "field": "bore", "description": "孔径", "value": 3.0, "measure": "hole_diameter", "tol": {"plus": 0.1}, "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:2", "part_id": "housing", "field": "off", "description": "端面距", "value": 5.0, "measure": "face_offset", "tol": "±0.2", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:3", "part_id": "housing", "field": "g", "description": "间隙", "value": 0.5, "measure": "gap", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:4", "part_id": "pins", "field": "sp", "description": "首末跨距", "value": 9.0, "measure": "solid_span", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:5", "part_id": "housing", "field": "hp", "description": "孔距", "value": 4.0, "measure": "hole_pitch", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:6", "part_id": "housing", "field": "h2f", "description": "孔到边", "value": 2.5, "measure": "hole_to_face", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:7", "part_id": "housing", "field": "t", "description": "接触", "value": 1.0, "measure": "touch", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        # Single-solid part cannot use pitch -> must downgrade to manual
+        {"ext_ref": "ext:8", "part_id": "housing", "field": "bad_pitch", "description": "单实体节距", "value": 2.0, "measure": "pitch", "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        # Valid simple measures remain automated
+        {"ext_ref": "ext:9", "part_id": "housing", "field": "len", "description": "壳长", "value": 12.0, "measure": "extent", "rank": "max", "tol": [-0.2, 0.2], "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+        {"ext_ref": "ext:10", "part_id": "pins", "field": "pin_pitch", "description": "针距", "value": 3.0, "measure": "pitch", "tol": 0.1, "url": "https://molex.com/a", "doc_title": "Molex Spec"},
+    ]
+
+    upgraded = apply_external_research_to_reading_spec(spec, accepted)
+    by_ref = {d["ext_ref"]: d for d in upgraded["dimensions"]}
+    for ref in ("ext:1", "ext:2", "ext:3", "ext:4", "ext:5", "ext:6", "ext:7", "ext:8"):
+        assert by_ref[ref]["measure"] == "manual", f"{ref} should downgrade to manual"
+        assert by_ref[ref]["source"] == "external"
+    assert by_ref["ext:1"]["tol"] == [0.0, 0.0]
+    assert by_ref["ext:2"]["tol"] == [0.0, 0.0]
+    assert by_ref["ext:9"]["measure"] == "extent" and by_ref["ext:9"]["rank"] == "max" and by_ref["ext:9"]["tol"] == [-0.2, 0.2]
+    assert by_ref["ext:10"]["measure"] == "pitch" and by_ref["ext:10"]["tol"] == [-0.1, 0.1]
+
+
+def test_filter_cached_external_items_rechecks_authoritative_conflicts():
+    from app.external_research import filter_cached_external_items
+
+    current_spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "unit": "mm",
+        "part_number": {"value": "1-171825-2", "source": "drawing", "page": 1},
+        "parts": [{"part_id": "pins", "label": "插针", "role": "pin", "expected_solids": 4, "source": "drawing"}],
+        "dimensions": [
+            {
+                "id": "pin_tail_length",
+                "desc": "插针尾部长",
+                "value": 8.0,
+                "tol": [-0.2, 0.2],
+                "unit": "mm",
+                "measure": "extent",
+                "rank": "max",
+                "of": "pins",
+                "source": "user_supplied",
+                "ref": "notes",
+                "page": 1,
+                "critical": True,
+            }
+        ],
+        "technical_notes": [],
+        "conflicts": [],
+    }
+    cached_items = [
+        {
+            "ext_ref": "ext:1",
+            "part_id": "pins",
+            "field": "pin_tail_length",
+            "description": "插针尾部长",
+            "value": 6.5,
+            "unit": "mm",
+            "url": "https://www.te.com/spec.pdf",
+            "doc_title": "TE Spec",
+        },
+        {
+            "ext_ref": "ext:2",
+            "part_id": "pins",
+            "field": "pin_plating_zone",
+            "description": "镀金区长度",
+            "value": 2.5,
+            "unit": "mm",
+            "url": "https://www.te.com/spec.pdf",
+            "doc_title": "TE Spec",
+        },
+    ]
+
+    res = filter_cached_external_items(cached_items, current_spec)
+    assert [it["field"] for it in res["accepted_items"]] == ["pin_plating_zone"]
+    assert len(res["conflicts"]) == 1
+    assert len(res["critical_conflicts"]) == 1
+    assert len(res["discarded_items"]) == 1
+    assert res["discarded_items"][0]["reason_code"] == "conflict_with_drawing"
+
+
