@@ -1,3 +1,4 @@
+import json
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -15,6 +16,10 @@ from app.auth import (
     require_system_admin,
 )
 from app.db import engine, one, rows, task_concurrency_limit
+from app.external_research import (
+    normalize_and_validate_domains,
+    read_external_research_settings,
+)
 from app.queue import NON_CAD_STAGES
 
 router = APIRouter(prefix="/api")
@@ -48,6 +53,16 @@ class UpdateUserInput(BaseModel):
 
 class ConcurrencySettingsInput(BaseModel):
     max_concurrent_tasks: int = Field(ge=1, le=16)
+
+
+class ExternalResearchSettingsInput(BaseModel):
+    external_research_enabled: bool = False
+    research_profile_id: int | None = Field(default=None, gt=0)
+    research_allowed_domains: list[str] = Field(default_factory=list)
+    research_max_searches: int = Field(default=3, ge=1, le=10)
+    research_max_fetches: int = Field(default=5, ge=1, le=15)
+    research_archive_fetch: bool = True
+    research_cache_ttl_days: int = Field(default=180, ge=1, le=365)
 
 
 def _read_concurrency_state(conn) -> dict:
@@ -270,6 +285,66 @@ def update_concurrency_settings(data: ConcurrencySettingsInput, user: User):
             {"val": data.max_concurrent_tasks, "uid": user["id"]},
         )
         return _read_concurrency_state(conn)
+
+
+@router.get("/admin/settings/external-research")
+def get_external_research_settings(user: User):
+    require_system_admin(user)
+    with engine.connect() as conn:
+        return read_external_research_settings(conn)
+
+
+@router.put("/admin/settings/external-research")
+def update_external_research_settings(data: ExternalResearchSettingsInput, user: User):
+    require_system_admin(user)
+    try:
+        domains = normalize_and_validate_domains(data.research_allowed_domains)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+    with engine.begin() as conn:
+        ws_id = default_workspace_id(conn)
+        if data.research_profile_id is not None:
+            prof = one(
+                conn,
+                "SELECT id, enabled FROM project_model_profile WHERE id=:id AND project_id=:ws",
+                id=data.research_profile_id,
+                ws=ws_id,
+            )
+            if not prof or not bool(prof["enabled"]):
+                raise HTTPException(422, "指定的外部检索模型供应商不存在或未启用")
+        conn.execute(
+            text(
+                """INSERT INTO platform_setting (
+                       id, max_concurrent_tasks, updated_by,
+                       external_research_enabled, research_profile_id,
+                       research_allowed_domains_json, research_max_searches,
+                       research_max_fetches, research_archive_fetch,
+                       research_cache_ttl_days
+                   )
+                   VALUES (1, 2, :uid, :enabled, :pid, :domains, :max_s, :max_f, :arch, :ttl)
+                   ON DUPLICATE KEY UPDATE
+                     updated_by=VALUES(updated_by),
+                     external_research_enabled=VALUES(external_research_enabled),
+                     research_profile_id=VALUES(research_profile_id),
+                     research_allowed_domains_json=VALUES(research_allowed_domains_json),
+                     research_max_searches=VALUES(research_max_searches),
+                     research_max_fetches=VALUES(research_max_fetches),
+                     research_archive_fetch=VALUES(research_archive_fetch),
+                     research_cache_ttl_days=VALUES(research_cache_ttl_days)"""
+            ),
+            {
+                "uid": user["id"],
+                "enabled": 1 if data.external_research_enabled else 0,
+                "pid": data.research_profile_id,
+                "domains": json.dumps(domains, ensure_ascii=False),
+                "max_s": int(data.research_max_searches),
+                "max_f": int(data.research_max_fetches),
+                "arch": 1 if data.research_archive_fetch else 0,
+                "ttl": int(data.research_cache_ttl_days),
+            },
+        )
+        return read_external_research_settings(conn)
 
 
 def _multi_project_gone():

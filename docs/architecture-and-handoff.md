@@ -1,7 +1,7 @@
 # 平台架构、本轮升级汇总与开发交接指南
 
 - **更新日期**：2026-12-11
-- **基准代码**：`dev` 已集成核心闭环（前置 0 + 第 1、2A、3、6 步）、「减少不必要的人工确认」（`fb940b7`）、「逐文件描述与补充附件」（迁移 `015_task_supplements`）、「任务并发设置」（迁移 `016_worker_concurrency`）、**阶段 A 经审核正式库**（迁移 `017_approved_library`）、**阶段 B/B2 审核减负与新增自动测量**（默认 `NEW_MEASURES_MODE=shadow`），以及**准确性后续三轮收敛**（L3 `part_manifest` 扩展推断件、盲读受控归一与公式推算 `not_reviewable`、推荐 PCB 布局/焊盘独立分类 `pcb_reference` 与合并提示、L2 单实体 `of` 互换去噪）
+- **基准代码**：`dev` 已集成核心闭环（前置 0 + 第 1、2A、3、6 步）、「减少不必要的人工确认」（`fb940b7`）、「逐文件描述与补充附件」（迁移 `015_task_supplements`）、「任务并发设置」（迁移 `016_worker_concurrency`）、**阶段 A 经审核正式库**（迁移 `017_approved_library`）、**阶段 B/B2 审核减负与新增自动测量**（默认 `NEW_MEASURES_MODE=shadow`）、**准确性后续三轮收敛**，以及 **阶段 C 受控外部资料检索**（迁移 `018_external_research`，默认关闭，基于模型供应商自带联网搜索与第六类出处 `external`）
 - **定位**：面向后续开发者与 AI 代理的**唯一现行真相入口**，汇总当前系统架构、核心模块地图、不可违背的领域契约、测试/评测命令与下一阶段扩展入口。历史各阶段详细提案见 `docs/superpowers/plans/`，历次 20 图实测数据演进见 [2d-to-3d-accuracy-roadmap.md](2d-to-3d-accuracy-roadmap.md)。
 
 ---
@@ -47,19 +47,20 @@ flowchart LR
 | 文件 | 核心职责 |
 |---|---|
 | `backend/app/main.py` | FastAPI 入口、健康检查 `/api/health`、登录/会话 `/api/login` `/api/me`、全局批次/任务路由（`/api/batches*`、`/api/tasks*`）；旧 `/api/projects/{id}/batches` 返回 `410 Gone` |
-| `backend/app/auth.py` & `admin_routes.py` | 全局三角色鉴权（`admin` / `operator` / `reader`）、`view_scope`（`own` / `all`）、`require_workspace_access` / `require_owner_if_own`、用户管理 `/api/admin/users*`、任务并发设置 `/api/admin/settings/concurrency`、强制首次改密 `/api/me/password` |
+| `backend/app/auth.py` & `admin_routes.py` | 全局三角色鉴权（`admin` / `operator` / `reader`）、`view_scope`（`own` / `all`）、`require_workspace_access` / `require_owner_if_own`、用户管理 `/api/admin/users*`、任务并发设置 `/api/admin/settings/concurrency`、外部资料检索配置 `/api/admin/settings/external-research`、强制首次改密 `/api/me/password` |
 | `backend/app/model_family.py` | 模型家族归一化检测（`detect_model_family`）与跨家族断言（`assert_cross_family`），后端与评测共用同一口径 |
-| `backend/app/model_config.py` | 全局模型供应商 CRUD `/api/model-profiles*`、默认建模激活、默认评审激活（`activate-reviewer` / `DELETE /default-reviewer`）、密钥对称加密与连通性探针 |
+| `backend/app/model_config.py` & `deepseek_client.py` | 全局模型供应商 CRUD `/api/model-profiles*`、默认建模与默认评审激活、密钥对称加密、连通性探针与联网能力探针 `/api/model-profiles/{id}/probe-web-search`，以及 `DeepSeekClient.research()` 4 种供应商原生联网适配器（`anthropic_server_tool` / `openai_responses` / `qwen_enable_search` / `openrouter_web`）+ `none` 降级 |
+| `backend/app/external_research.py` | 阶段 C 受控外部资料检索编排：5 条件平台触发门槛、外发数据红线净化（仅发料号/厂家/品名/缺口，严禁发图/标题栏/客户/附件）、三道平台核验（出处真实+白名单域名、料号匹配、与图纸一致且纯图片禁数值）、防 SSRF 存档抓取（仅 HTTPS、DNS 公网校验、禁自动重定向逐跳复验≤3 跳、≤10 MiB、仅 PDF/HTML，存档不进交付包）、180 天缓存、不可变规格升版（`vN+ext` / `revision_reason="external_research"`）与防提示词注入上下文块 |
 | `backend/app/drawing_input.py` | `pdftotext -bbox-layout -cropbox -r 72` 矢量文字与坐标提取（兼容 `/Rotate 90/270`）、页类型判定（`vector` / `raster_or_outlined`）、`calibrate_bbox()` 矢量校准、红框裁切与补充附件渲染 `prepare_attachments()`（PDF 前 4 页、坏件跳过） |
 | `backend/app/supplements.py` | 逐文件描述与补充附件校验、规范化与序列化（PDF/PNG/JPG/WEBP、≤5 个、≤32 MiB/个），供上传入口、详情 CRUD 与 Worker 共用 |
-| `backend/app/reading_spec.py` | `reading-spec-v1` 校验、公差规范化、`_OF_WHOLE_ALIASES` 归一、4 类自洽校验、`user_supplied` 出处与 `ref` 校验（跳过主图矢量校准）、正式库推断依据 `basis="library:<id>"` 校验（仅限 `source=inferred`）、自动测量参数校验（原有 6 类 + B/B2 新增 6 类）、人工项分类 `manual_category`（`geometry`/`wiring`/`pcb_reference`/`test`/`compliance`/`revision`/`other`）及保守实体护栏关键词兜底（涉及具体模型实体零件或全局通差/接线时绝不归入 `pcb_reference`）、不可变人工确认升版 `apply_user_confirmation_to_reading_spec()` 与快捷按钮解析 `parse_confirmation_updates()` |
-| `backend/app/reading_review.py` | 零泄漏盲读提示词构造 + `find_leaked_tokens()` 防泄露守卫（`user_supplied` 项与补充资料永不进入盲读）、用户指定料号 `user_specified` 与通配系列料号不等长受控匹配（`1..n+2`）、大小写/字典兼容 `_extract_review_items_map()`、缺项 1 次零泄漏补全重试与 `review-diff-v1` 比对 |
-| `backend/app/agent_runner.py` | 三阶段编排（`READING_PIPELINE_MODE` 默认 `gate`，支持 `shadow` / `legacy`）、读图多规格自动选型（`variant_selection`）、补充资料与正式库 L2/L3 上下文注入（出处优先级：用户描述 > 主图纸标注 > 补充附件 > 正式库参考 > 常识推断）、每任务最多 1 次人工确认预算与幻觉调用防御、共用词表 `STANDARD_PART_ID_VOCABULARY`、读图 schema 支持全部自动测量与 `manual_category`、冻结规格/答复历史注入建模上下文与溯源验收报告生成（含正式库复用横幅/变化清单、「用户补充资料」、人工项分组统计且保持 `manual_required` 计数与分母不变） |
-| `backend/app/dynamic_work.py` & `dynamic_routes.py` | Worker 消费、接入正式库 L1 读图前零调用短路复用 / L2 同料号旧脚本与差异清单 / L3 同系列推断部件参考、附件预处理并入 `manifest["images"]`（`att-*`）、三阶段状态持久化（`reading_sha`/`reading_version`/`review_diff_sha`/`library_mode`/`library_refs_json`）、描述与附件 CRUD 接口（`/dynamic/notes`、`/attachments*`）、人工确认续跑 `/confirm`（自动写入 `reading_correction_log`）与重跑 `/rerun`（支持 `?bypass_library=1` 绕过 L1，修改资料重跑自动写纠正日志） |
-| `backend/app/m2_versions.py` | 成品版本列表/详情 `/api/versions*`、审核分屏图纸（含 `att-*` 附件页分类）与校验元数据 `/api/versions/{id}/drawing`、HTML 预览 `/api/artifacts/{id}-html/preview`、单件下载与全局 ZIP `/api/zip`（附件不进入交付包） |
-| `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha`、`review_diff_sha`、`dynamic_attachment.sha` 与 `library_entry` 引用计数检查；已入正式库任务/版本删除返回 `409`） |
+| `backend/app/reading_spec.py` | `reading-spec-v1` 校验、公差规范化、`_OF_WHOLE_ALIASES` 归一、4 类自洽校验、六类出处（含 `user_supplied` 与 `external` + `ext_ref`，均跳过主图矢量校准）、可选顶层 `manufacturer` 与 `knowledge_gaps` 校验、正式库推断依据 `basis="library:<id>"` 校验（仅限 `source=inferred`）、自动测量参数校验（原有 6 类 + B/B2 新增 6 类）、人工项分类 `manual_category` 及保守实体护栏关键词兜底、不可变人工确认升版 `apply_user_confirmation_to_reading_spec()` 与快捷按钮解析 `parse_confirmation_updates()` |
+| `backend/app/reading_review.py` | 零泄漏盲读提示词构造 + `find_leaked_tokens()` 防泄露守卫（`user_supplied` 与 `external` 项及补充资料永不进入盲读，`PROVENANCE_RE` 覆盖 `external`）、用户指定料号 `user_specified` 与通配系列料号不等长受控匹配（`1..n+2`）、大小写/字典兼容 `_extract_review_items_map()`、缺项 1 次零泄漏补全重试与 `review-diff-v1` 比对 |
+| `backend/app/agent_runner.py` | 三阶段编排（`READING_PIPELINE_MODE` 默认 `gate`，支持 `shadow` / `legacy`）、读图多规格自动选型（`variant_selection`）、补充资料与正式库 L2/L3 及外部资料（阶段 2.5）上下文注入（六级出处优先级：用户描述 > 主图纸标注 > 补充附件 > 外部资料 > 正式库参考 > 常识推断）、每任务最多 1 次人工确认预算与幻觉调用防御、共用词表 `STANDARD_PART_ID_VOCABULARY`、读图 schema 支持 `manufacturer` / `knowledge_gaps` / 全部自动测量与 `manual_category`、冻结规格/答复历史注入建模上下文与溯源验收报告生成（含正式库复用横幅/变化清单、「用户补充资料」、独立「外部资料」章节并注明未参与盲读、人工项分组统计且保持 `manual_required` 计数与分母不变） |
+| `backend/app/dynamic_work.py` & `dynamic_routes.py` | Worker 消费、接入正式库 L1/L2/L3、阶段 2.5 受控外部资料检索（`usage.phases.research`、缓存命中、关键冲突确认预算联动与 `none` 降级）、附件预处理并入 `manifest["images"]`（`att-*`）、三阶段状态持久化（`reading_sha`/`reading_version`/`review_diff_sha`/`external_research_sha`/`refresh_external`/`library_mode`/`library_refs_json`）、描述与附件 CRUD 接口、人工确认续跑 `/confirm` 与重跑 `/rerun`（支持 `?bypass_library=1` 与 `?refresh_external=1`） |
+| `backend/app/m2_versions.py` | 成品版本列表/详情 `/api/versions*`、审核分屏图纸（含 `att-*` 附件页分类）、外部资料引用摘要与校验元数据 `/api/versions/{id}/drawing`、HTML 预览 `/api/artifacts/{id}-html/preview`、单件下载与全局 ZIP `/api/zip`（附件与外部存档抓取文件均不进入交付包） |
+| `backend/app/task_deletion.py` | 删任务/删版本内容寻址垃圾回收（已纳入 `reading_sha`、`review_diff_sha`、`external_research_sha`、`external_evidence_cache.snapshot_sha`、`external_archive_blob.blob_sha`、`dynamic_attachment.sha` 与 `library_entry` 引用计数检查；已入正式库任务/版本删除返回 `409`） |
 | `backend/app/library.py` & `library_routes.py` | 阶段 A 经审核正式库：入库校验（排除 5 张盲测保留集与通配料号）、系列键推导、L1 精确零调用复用 / L2 同料号旧脚本与差异清单（含语义改名识别与单实体部件 `of` 在 `*`/整体别名/唯一 `part_id` 间互换等价去噪，多实体装配不归一）/ L3 同系列仅推断部件参考（`basis="library:N"`）、纠正日志（`reading_correction_log`）与自动回归集导出 |
-| `backend/migrations/versions/011`～`017` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements` → `016_worker_concurrency` → `017_approved_library`（新增 `library_entry`、`library_series_rule`、`reading_correction_log` 与 `dynamic_run` 复用列） |
+| `backend/migrations/versions/011`～`018` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements` → `016_worker_concurrency` → `017_approved_library` → `018_external_research`（新增 `project_model_profile.web_search_mode/web_search_probed_at`、`platform_setting` 外部检索列、`external_evidence_cache`、`external_archive_blob`、`dynamic_run.external_research_sha/refresh_external`） |
 | `backend/app/worker.py` & `queue.py` & `db.py` | 两级任务并发模型：环境变量 `TASK_CONCURRENCY_LIMIT`（1–16，本地默认 4、GCP 默认 3）决定 Worker `ThreadPoolExecutor` 大小、SQLAlchemy 连接池（`pool_size=2×limit+2, max_overflow=5`）与界面可调硬上限；数据库单行表 `platform_setting.max_concurrent_tasks` 为全局软上限，在 `claim()` 事务开头以 `FOR UPDATE` 锁定并按 `state='running' AND lease_until>UTC_TIMESTAMP(6)` 计数，等待人工确认（`waiting`）与排队（`ready`）不占名额，保持先来先到（`ORDER BY ready_at, id`）；SIGTERM 后按 `WORKER_DRAIN_SECONDS`（默认 60s）优雅排空 |
 
 ### 3.2 无网隔离 CAD 执行器（`cad_runner/`）
@@ -69,7 +70,7 @@ flowchart LR
 | `cad_runner/server.py` & `sandbox.py` | 无外网沙箱 HTTP 服务（`/health`、`/build`、`/audit`），以模块级 `BoundedSemaphore(CAD_MAX_JOBS)`（默认 2）限制并发建模/审计作业并支持 `CAD_QUEUE_WAIT_SECONDS`（默认 180s）排队超时返回繁忙提示（`/health` 免限流），透传 `reading_spec`、`independent_verify_mode`、`new_measures_mode`（默认 `shadow`）与 `require_part_manifest` |
 | `cad_runner/scripts/part_contract.py` | `PART_MANIFEST` 规范化与强校验（13 个规范 `role`、小写蛇形 `part_id`、`expected_solids` 核验） |
 | `cad_runner/scripts/internal_audit.py` | 阶段 2A 通用几何内部自查（孤立悬空实体、插针-导体脱芯检测、严重穿插检测） |
-| `cad_runner/scripts/independent_verify.py` | 阶段 3C & 阶段 B/B2 平台派生独立 STEP 5 态校验：原有 6 类自动测量（`extent`、`single_solid_extent`、`count`、`pitch`、`exists`、`touch`）+ 阶段 B/B2 新增 6 类自动测量（`face_offset`、`gap`、`hole_diameter`、`hole_pitch`、`hole_to_face`、`solid_span`，共 12 类自动测量，另加 `manual`/`not_applicable`）；新增 6 类受 `NEW_MEASURES_MODE`（默认 `shadow`，只观测打 `shadow=true` 不阻塞发布；可选 `gate`）控制；对 `drawing`/`user_confirmed`/`user_supplied` 均执行实测并透传 `ref` 与 `manual_category` |
+| `cad_runner/scripts/independent_verify.py` | 阶段 3C、阶段 B/B2 与阶段 C 平台派生独立 STEP 5 态校验：原有 6 类 + B/B2 新增 6 类自动测量（受 `NEW_MEASURES_MODE` 控制）；对 `drawing`/`user_confirmed`/`user_supplied` 均执行实测并按门禁阻断；对 `external` 项照常实测并输出 `ext_ref` 与 `non_blocking_external=True`，但初期一律不阻塞发布、不写入 `blocking_details` |
 | `cad_runner/scripts/harness_view.py` | 线束省略视图生成；按 `z ∈ [0, span]` 截段计算真实主缆半径并结合 `part_manifest` 角色精确拦截端头假贴片 |
 | `cad_runner/scripts/build_cad.py` | STEP 导出与回读、2A/3A/3C 门禁串联、离线 HTML 生成（向 `data.parts` 写入 `stepPart` 与 `partRole`）与 `refresh_html` |
 | `cad_runner/assets/viewer.html` | 离线单文件 Three.js 查看器：无条件 `meshes` 索引、CSP `default-src 'none'` 零外网，被动 `cad3d:` `postMessage` 联动桥（`ping`/`highlight`/`internalView`/`reset`） |
@@ -78,13 +79,13 @@ flowchart LR
 
 | 文件 | 核心职责 |
 |---|---|
-| `frontend/src/reviewLinkage.ts` | 审核联动单一逻辑源：五类出处徽章（`图纸事实`/`已审核规则`/`人工确认`/`用户资料`/`模型推断`）、`parseAttachmentRef()`、严格不猜测 `resolveItemPartIds()`、`normalizeBbox()`、`formatExpectedWithTol()`、人工项分组归类 `resolveManualCategory()` / `partitionReviewItems()` 与「只看需要我判断的」判定 `needsHumanJudgment()` |
-| `frontend/src/ManualItemGroups.tsx` | 阶段 B 独立校验分组与筛选组件（`DetailVerifyItemsView` / `PreviewGroupedRows`）：默认展开「几何疑点」与「接线与针位 / 其他人工项」、默认折叠「推荐 PCB 布局 / 焊盘（非模型实体）」与「非 3D 几何范畴（试验/合规/版本）」、提供「只看需要我判断的」等筛选器，同时展示 `shadow` 观测标签与阶段 A 的 `L2 变化` 行高亮 |
+| `frontend/src/reviewLinkage.ts` | 审核联动单一逻辑源：六类出处徽章（`图纸事实`/`已审核规则`/`人工确认`/`用户资料`/`外部资料`/`模型推断`）、`parseAttachmentRef()`、严格不猜测 `resolveItemPartIds()`（`external` 项严格返回 `none`，不猜测 3D 高亮）、`normalizeBbox()`、`formatExpectedWithTol()`、人工项分组归类 `resolveManualCategory()` / `partitionReviewItems()` 与「只看需要我判断的」判定 `needsHumanJudgment()` |
+| `frontend/src/ManualItemGroups.tsx` | 阶段 B/C 独立校验分组与筛选组件（`DetailVerifyItemsView` / `PreviewGroupedRows`）：默认展开「几何疑点」与「接线与针位 / 其他人工项」、默认折叠「推荐 PCB 布局 / 焊盘（非模型实体）」与「非 3D 几何范畴（试验/合规/版本）」、提供「只看需要我判断的」等筛选器，同时展示 `shadow` 观测标签、`L2 变化` 行高亮与第六类 `外部资料` 引用标识 |
 | `frontend/src/DrawingViewer.tsx` | 原图与附件查看器：平移/缩放/90° 旋转、像素锁定 `.dv-stage-layer` `bbox` 叠层（实线钴蓝「矢量精准」/ 虚线琥珀「视觉估测」）、附件页（`att-*`）无框展示与跨页居中缩放 |
-| `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、分组可筛选 5 态审核抽屉、面向 `admin`/`operator` 的「审核通过，纳入正式库」入口、`user_supplied` 附件切换/无原图提示与「无可靠零件对应」显式提示 |
-| `frontend/src/DynamicDetail.tsx` | 任务详情页：确认框、「补充资料」卡片（描述编辑、附件增删预览、保存并重跑、运行中禁用、`reader` 只读）、正式库复用徽章与入库/强制重建模入口、双读徽标、冲突对照表、分组可筛选 5 态独立校验表（含 L2 变化高亮）每行提供「定位原图」与「3D 联动」直达入口 |
+| `frontend/src/PreviewModal.tsx` | 分屏 2D↔3D 审核弹窗：保留 `iframe sandbox="allow-scripts"` 与 `event.source` 鉴权、`cad3d:ping` 握手与旧 HTML 降级、外观/内部视图切换、分组可筛选 5 态审核抽屉、面向 `admin`/`operator` 的「审核通过，纳入正式库」入口、`user_supplied` 附件切换/无原图提示、`external` 项引用证据面板（不画原图 bbox、不猜测 3D 高亮、安全外链 `rel="noopener noreferrer"`）与「无可靠零件对应」显式提示 |
+| `frontend/src/DynamicDetail.tsx` | 任务详情页：确认框、「补充资料」卡片、「外部资料」卡片（已采纳项、丢弃/冲突明细、缓存命中标识与 `canWrite` 专属「刷新外部资料并重跑」按钮）、正式库复用徽章与入库/强制重建模入口、双读徽标、冲突对照表、分组可筛选 5 态独立校验表每行提供「定位原图 / 查看引用」与「3D 联动」直达入口 |
 | `frontend/src/LibraryPanel.tsx` | 正式库页面（搜索/筛选/撤回/查看引用任务）、入库弹窗（显示未核对项与未确认分歧提示）、复用标识徽章与管理员「系列规则」配置卡片 |
-| `frontend/src/ModelConfigPanel.tsx`、`SystemConfigPanel.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置、独立「系统配置」页（承载任务并发在线调节与正式库系列规则卡片，仅 `admin` 可见）、全局成员三角色与范围管理 |
+| `frontend/src/ModelConfigPanel.tsx`、`SystemConfigPanel.tsx`、`ExternalResearchSettings.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置（含联网搜索模式配置与一键「探测联网能力」）、独立「系统配置」页（承载任务并发在线调节、「外部资料检索」总开关/模型/白名单/上限/存档抓取/缓存天数配置与正式库系列规则卡片，仅 `admin` 可见）、全局成员三角色与范围管理 |
 | `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、逐文件草稿上传面板（目标型号 / 描述 / 最多 5 个补充附件 + 统一描述批量填入）、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
 
 ### 3.4 离线评测套件（`eval/`）
@@ -115,11 +116,12 @@ flowchart LR
    - 所有浏览器自动化与人工验证统一使用 **Microsoft Edge**（Playwright 显式指定 `channel="msedge"`）。
 6. **保密与运维边界**：线上演示环境连接与运维命令以本机忽略文件 `docs/gcp-server.local.md` 为准，**严禁**将其内容、服务器 IP、用户名或任何凭据写入受 Git 跟踪的文档或代码。
 7. **每任务最多 1 次人工确认**：覆盖读图提问、评审分歧门禁与建模提问三个入口总和；预算用尽后未确认分歧须在报告和界面中如实标注；重跑重置预算。
-8. **用户补充资料、正式库与五类出处契约**：
-   - 出处徽章固定为五类：`图纸事实`（`drawing`）、`已审核规则`（`rule`）、`人工确认`（`user_confirmed`）、`用户资料`（`user_supplied`）、`模型推断`（`inferred`）；正式库参考项仍归入 `inferred` 并带 `basis="library:<id>"`（仅 `source=inferred` 允许），报告与界面附注「参考正式库 #N」，不新增额外徽章类型；
-   - 信息冲突优先级严格为：**用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 正式库参考 > 常识推断**；
-   - **用户资料不参与盲读，必须单独标注**：`user_notes` 与补充附件仅注入建模模型的读图与建模阶段，绝不传给跨家族评审模型；`user_supplied` 条目不进入 `select_key_review_items`，且验收报告必须单列「用户补充资料」与「以下 N 项来自用户资料，未参与盲读」；
-   - **附件不进入交付包**：离线 3D HTML、STEP 与批量 ZIP 不包含用户补充附件，交付物范围不变。
+8. **用户补充资料、外部资料、正式库与六类出处契约**：
+   - 出处徽章固定为六类：`图纸事实`（`drawing`）、`已审核规则`（`rule`）、`人工确认`（`user_confirmed`）、`用户资料`（`user_supplied`）、`外部资料`（`external`）、`模型推断`（`inferred`）；正式库参考项仍归入 `inferred` 并带 `basis="library:<id>"`（仅 `source=inferred` 允许），报告与界面附注「参考正式库 #N」，不新增第七类徽章；
+   - 信息冲突优先级严格为：**用户描述 > 主图纸标注 > 补充附件 > 外部资料 > 正式库参考 > 常识推断**；
+   - **用户资料与外部资料均不参与盲读，必须单独标注**：`user_notes` 与补充附件仅注入建模模型的读图与建模阶段，绝不传给跨家族评审模型；`user_supplied` 与 `external` 条目均不进入 `select_key_review_items`；验收报告单列「用户补充资料」（注明未参与盲读）与「外部资料」（文档标题、URL、检索日期、引用原文片段、丢弃/冲突摘要，并明确注明「以下 N 项来自外部资料，未参与盲读」）；
+   - **外部资料检索红线（阶段 C，迁移 `018_external_research`）**：默认关闭（`platform_setting.external_research_enabled=0`），使用模型供应商自带联网搜索（不接第三方搜索 API）；外发数据仅限「料号、厂家、品名、脱敏 `knowledge_gaps`」，图纸图片 base64、标题栏原文、客户名、用户描述与补充附件永不外发；所有外部项必须通过三道平台核验（出处真实+白名单域名、料号匹配、与图纸一致且纯图片禁数值）；`external` 尺寸项照常实测展示但初期一律不阻塞发布；前端点击 `external` 项展示引用面板、不画原图 bbox、不猜测 3D 高亮；
+   - **附件与存档抓取不进入交付包**：离线 3D HTML（保持 `default-src 'none'` 零外链）、STEP 与批量 ZIP 不包含用户补充附件或外部规格书存档快照；`cad-runner` 继续保持无外网（`cad_internal`）。
 9. **经审核正式库契约（阶段 A，迁移 `017_approved_library`）**：
    - **入库门禁与权限**：仅 `admin` / `operator` 可入库与撤回，`reader` 只读；仅 `admin` 可维护系列规则（`library_series_rule`）。入库要求任务为 `published`、料号具体无 `X`/`*` 通配、且按原图 SHA 硬排除 5 张盲测保留集；已入库任务/版本删除返回 `409`，必须先撤回；GC 引用计数保护 `reading_sha`、`job_code_sha` 与交付物 SHA。
    - **三档复用规则**：

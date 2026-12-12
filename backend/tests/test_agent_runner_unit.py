@@ -914,7 +914,7 @@ def test_acceptance_report_auto_variant_and_unconfirmed_conflicts():
 def test_reading_prompt_states_supplement_priority_and_user_supplied():
     from app.agent_runner import READING_SYSTEM_PROMPT
 
-    assert "用户描述中明确给出的值 > 主图纸标注 > 附件中读出的信息 > 常识推断" in READING_SYSTEM_PROMPT
+    assert "用户描述 > 主图纸标注 > 补充附件 > 外部资料 > 正式库参考 > 常识推断" in READING_SYSTEM_PROMPT
     assert "user_supplied" in READING_SYSTEM_PROMPT
     assert "attachment:" in READING_SYSTEM_PROMPT
     assert "notes" in READING_SYSTEM_PROMPT

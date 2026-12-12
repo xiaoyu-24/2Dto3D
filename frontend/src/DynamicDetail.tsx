@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, type LibraryEntry } from './api';
+import { api, type ExternalResearchEvidenceItem, type ExternalResearchSummary, type LibraryEntry } from './api';
 import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
 import { ApproveLibraryModal, LibraryReuseBadge, type LibraryRefsSnapshot } from './LibraryPanel';
 import {
@@ -12,6 +12,7 @@ import {
   formatNum,
   normalizeBbox,
   parseAttachmentRef,
+  safeHttpsUrl,
   type IndependentVerification,
   type IndependentVerifyItem,
   type PreviewOpenOptions,
@@ -153,6 +154,8 @@ type DynamicDetailData = {
   library_mode?: 'l1' | 'l2' | 'l3' | null;
   library_refs?: LibraryRefsSnapshot | null;
   library_entry?: LibraryEntry | null;
+  external_research?: ExternalResearchSummary | null;
+  refresh_external?: boolean;
   validation: {
     solids: number;
     step_sha256: string;
@@ -201,6 +204,10 @@ const stepLabels: Record<string, string> = {
   library_l1_reused: '正式库 L1 复用',
   library_l2: '正式库 L2 差异基线',
   library_l3: '正式库 L3 同系列参考',
+  external_research: '阶段 2.5·外部检索',
+  external_research_cached: '外部资料缓存命中',
+  external_research_skipped: '跳过外部检索',
+  external_conflicts_unconfirmed: '外部冲突·继续建模',
   model_turn: '模型推理',
   tool_text: '矢量文字',
   tool_zoom: '局部放大',
@@ -222,6 +229,8 @@ function stepTone(kind: string): string {
     kind === 'truncated_retry' ||
     kind === 'tool_zoom_capped' ||
     kind === 'review_conflicts_unconfirmed' ||
+    kind === 'external_conflicts_unconfirmed' ||
+    kind === 'external_research_skipped' ||
     kind === 'attachment_skipped'
   ) return 'is-warn';
   return '';
@@ -303,6 +312,8 @@ export function DynamicDetail({
   const [suppBusy, setSuppBusy] = useState(false);
   const [suppError, setSuppError] = useState('');
   const [approveModalOpen, setApproveModalOpen] = useState(false);
+  const [focusedExtRef, setFocusedExtRef] = useState<string | null>(null);
+  const extCardRef = useRef<HTMLElement | null>(null);
   const initializedTaskRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const shaTimerRef = useRef<number | null>(null);
@@ -327,6 +338,7 @@ export function DynamicDetail({
     setAttNewNote('');
     setSuppBusy(false);
     setSuppError('');
+    setFocusedExtRef(null);
     initializedTaskRef.current = null;
 
     let alive = true;
@@ -603,6 +615,25 @@ export function DynamicDetail({
       setSuppError((err as Error).message);
     } finally {
       setSuppBusy(false);
+    }
+  }
+
+  async function refreshExternalAndRerun() {
+    if (busy || !data || data.stage_state === 'running') return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api(`/tasks/${taskId}/dynamic/rerun?refresh_external=1`, {
+        method: 'POST',
+        body: JSON.stringify({ refresh_external: true }),
+      });
+      setNotice('已提交刷新外部资料并重跑任务（本次将跳过缓存重新联网检索）。');
+      setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
+    } catch (err) {
+      setError((err as Error).message || '刷新外部资料并重跑失败');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -1351,6 +1382,131 @@ export function DynamicDetail({
         </div>
       </section>
 
+      {/* 2.6 外部资料卡片 */}
+      {data.external_research && (
+        <section
+          ref={extCardRef}
+          className="external-research-card"
+          aria-label="外部资料"
+          data-testid="external-research-card"
+        >
+          <div className="supplements-card-head">
+            <div className="supplements-card-title-row">
+              <strong>外部资料</strong>
+              <span className="detail-source-badge is-external" data-source-kind="external">
+                外部资料
+              </span>
+              {data.external_research.cached && (
+                <span className="ext-meta-pill is-cached" data-testid="ext-cache-hit-badge">
+                  命中缓存
+                </span>
+              )}
+              {data.external_research.model_name && (
+                <span className="muted mono" style={{ fontSize: '0.82rem' }}>
+                  {data.external_research.model_name}
+                  {data.external_research.web_search_mode ? ` · ${data.external_research.web_search_mode}` : ''}
+                </span>
+              )}
+              {data.external_research.retrieved_at && (
+                <span className="muted num" style={{ fontSize: '0.82rem' }}>
+                  检索时间 {data.external_research.retrieved_at.replace('T', ' ').replace('Z', ' UTC')}
+                </span>
+              )}
+            </div>
+            {canWrite && (
+              <div className="supplements-card-actions">
+                <button
+                  type="button"
+                  className="secondary btn-sm"
+                  data-testid="refresh-external-rerun-btn"
+                  disabled={data.stage_state === 'running' || busy}
+                  onClick={() => void refreshExternalAndRerun()}
+                >
+                  {busy ? '正在提交…' : '刷新外部资料并重跑'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {data.external_research.status === 'unsupported' || data.external_research.status === 'skipped' ? (
+            <p className="muted" style={{ margin: '6px 0 0' }}>
+              {data.external_research.reason || '未执行外部检索'}
+            </p>
+          ) : (
+            <>
+              <p className="muted" style={{ margin: '6px 0 8px', fontSize: '0.86rem' }}>
+                已采纳 {data.external_research.accepted_items?.length ?? 0} 项（均未参与盲读、初期不阻塞发布）
+                {' · '}丢弃 {data.external_research.discarded_items?.length ?? 0} 项
+                {' · '}与图纸冲突 {data.external_research.conflicts?.length ?? 0} 项
+              </p>
+
+              {(data.external_research.accepted_items?.length ?? 0) > 0 && (
+                <div className="ext-evidence-list" data-testid="detail-ext-evidence-list">
+                  {data.external_research.accepted_items!.map((ev: ExternalResearchEvidenceItem, idx: number) => {
+                    const refKey = ev.ext_ref || `ext:${idx + 1}`;
+                    const isFocused = focusedExtRef === refKey;
+                    const valText =
+                      ev.value !== null && ev.value !== undefined
+                        ? `${ev.value}${ev.unit ? ` ${ev.unit}` : ''}`
+                        : '';
+                    return (
+                      <article
+                        key={refKey}
+                        data-testid={`detail-ext-item-${refKey}`}
+                        className={`ext-evidence-item ${isFocused ? 'is-focused' : ''}`}
+                      >
+                        <div className="ext-evidence-head">
+                          <code className="mono">{refKey}</code>
+                          <strong>{ev.description || ev.field || '外部资料项'}</strong>
+                          {valText && <span className="mono">{valText}</span>}
+                          {ev.doc_version && <span className="muted mono">{ev.doc_version}</span>}
+                        </div>
+                        <div className="ext-evidence-source">
+                          <span>文档：{ev.doc_title || '公开规格书'}</span>
+                          {ev.url &&
+                            (safeHttpsUrl(ev.url) ? (
+                              <a
+                                href={safeHttpsUrl(ev.url)!}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid={`detail-ext-link-${refKey}`}
+                              >
+                                {ev.url}
+                              </a>
+                            ) : (
+                              <span className="mono">{ev.url}</span>
+                            ))}
+                        </div>
+                        {ev.cited_text && (
+                          <blockquote className="ext-evidence-quote">{ev.cited_text}</blockquote>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              {((data.external_research.discarded_items?.length ?? 0) > 0 ||
+                (data.external_research.conflicts?.length ?? 0) > 0) && (
+                <details className="ext-discard-details" data-testid="detail-ext-discarded">
+                  <summary>
+                    查看核验丢弃与冲突明细（丢弃 {data.external_research.discarded_items?.length ?? 0} / 冲突{' '}
+                    {data.external_research.conflicts?.length ?? 0}）
+                  </summary>
+                  <ul className="review-meta-sublist">
+                    {(data.external_research.discarded_items || []).map((d, i) => (
+                      <li key={`disc-${i}`}>
+                        <code className="mono">{d.field || `项#${i + 1}`}</code>：{d.reason || d.reason_code || '核验未通过'}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
       {/* 3. Sticky 页签栏 */}
       <div className="detail-tabs" role="tablist" aria-label="任务详情分区">
         <button
@@ -1422,6 +1578,13 @@ export function DynamicDetail({
               const checkedPct = (iv.auto_checked_rate * 100).toFixed(1);
               const passPct = iv.auto_pass_rate !== null ? `${(iv.auto_pass_rate * 100).toFixed(1)}%` : 'N/A';
               const handleLocateOnDrawing = (it: IndependentVerifyItem) => {
+                if (String(it.source || '').trim().toLowerCase() === 'external') {
+                  setActiveHighlight(null);
+                  setFocusedExtRef(it.ext_ref || 'ext:1');
+                  setNotice('该项来自外部资料，无原图坐标框，已定位到上方「外部资料」引用面板');
+                  extCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  return;
+                }
                 if (String(it.source || '').trim().toLowerCase() === 'user_supplied') {
                   setActiveHighlight(null);
                   const attNo = parseAttachmentRef(it.ref);
