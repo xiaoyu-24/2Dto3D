@@ -264,7 +264,7 @@ SUBMIT_READING_SPEC_TOOL = {
                                 "count(实体数)；pitch(多实体最小相邻中心距)；exists/touch；"
                                 "face_offset(两零件外包络指定面沿同轴坐标差，正例：壳体安装面到引脚末端伸出量；反例：孔心到端面或单零件内部台阶)；"
                                 "gap(两独立零件 BRep 间精确最小净间隙，正例：护罩与引脚或两独立支架间的空气净空；反例：贴合接触件应用 touch、单零件槽宽应用 manual)；"
-                                "hole_diameter(单件内圆柱孔径)；hole_pitch(单件内圆柱孔相邻/首末孔距)；"
+                                "hole_diameter(单件内圆柱孔径)；hole_pitch(单件规则等距内圆柱孔阵的相邻/首末孔距，含错排双排孔；反例：非对称/不等距孔阵中仅单列或局部两孔距应用 manual)；"
                                 "hole_to_face(内圆柱孔心到基准零件外包络面的垂直距离，正例：壳体圆孔中心到底面高度；反例：两零件面到面应用 face_offset、推荐 PCB 孔位应用 manual)；"
                                 "solid_span(多实体阵列沿指定方向的首末质心跨距/排距，正例：双排引脚排距或整排首末针中心跨距；反例：相邻针距应用 pitch、含外缘总宽应用 extent、单件孔排应用 hole_pitch)；"
                                 "manual(用于推荐 PCB 开孔/焊盘等模型中无实体的参考尺寸配 manual_category='pcb_reference'，以及复杂倒角或单件内部局部特征配 manual_category='geometry' 等)；"
@@ -395,7 +395,9 @@ READING_SYSTEM_PROMPT = (
        - **反例**：两个本应贴合接触的零件（如插针与导体应使用 `touch`，不得写 `gap=0`）；同一零件自身切出的槽宽或内腔宽（非两零件间净空，应用 `manual`）；两零件端面沿特定轴的坐标差（应用 `face_offset`）。
        - **与 `extent`/`pitch` 区别**：`gap` 测两零件外表面间的最短净空距离，而非外包络尺寸（`extent`）或实体质心距（`pitch`）。
      - `hole_diameter`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔直径（可选 `count` 指定孔数，如安装通孔或中心孔直径）。
-     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的内圆柱孔相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）。
+     - `hole_pitch`：零件 `of` 上轴线平行于 `axis`（`x/y/z`）的**规则等距内圆柱孔阵**（单排、矩形多排、错排双排/三排如 D-SUB）的相邻孔距或首末跨距（必填 `mode="adjacent"` 或 `"span"`，二维孔阵可补 `direction` 指定沿 `x/y/z` 方向）：
+       - **正例**：同排相邻孔距（含错排双排孔，如 `mode="adjacent", direction="x"`）、两排孔排距（如 `mode="span", direction="y"`）或长排首末孔跨距（`mode="span"`）。
+       - **反例**：非对称/不等距孔阵（如梯形或圆周分布孔中不同排/列孔距本身不相等，仅标注其中单列或局部两孔距）**严禁**使用 `hole_pitch`，必须设为 `measure="manual"`（`manual_category="geometry"`）。
      - `hole_to_face`：零件 `of` 上内圆柱孔心（轴向 `axis` 取 `±x/±y/±z`）到基准零件 `to`（可与 `of` 相同）指定包围面 `to_face`（`±x/±y/±z`，须与 `axis` 垂直）的垂直距离，支持 `select`（`nearest` 默认 / `farthest` / `all`）与可选 `count`：
        - **正例**：壳体侧壁插口圆孔中心到底面的安装高度，如 `{"measure":"hole_to_face","of":"housing","axis":"+x","to":"housing","to_face":"-z","value":5.5}`；或安装板上圆孔中心到板边端面的边距。
        - **反例**：两零件外包络端面间距离（应用 `face_offset`）；非圆柱方孔/长圆槽到边距离（应用 `manual`）；推荐 PCB 开孔到板边距离（模型中无 PCB 实体，应用 `manual`）。

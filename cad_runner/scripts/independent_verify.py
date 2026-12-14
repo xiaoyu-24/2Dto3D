@@ -597,6 +597,24 @@ def _group_unique_coords(vals: list[float], merge_tol: float = 0.05) -> list[flo
     return [sum(g) / len(g) for g in groups]
 
 
+def _group_holes_by_coord(
+    holes: list[dict[str, Any]],
+    coord_idx: int,
+    merge_tol: float = 0.05,
+) -> list[list[dict[str, Any]]]:
+    """Group holes that share the same coordinate along an orthogonal axis (row/column grouping)."""
+    if not holes:
+        return []
+    ordered = sorted(holes, key=lambda h: h["center_3d"][coord_idx])
+    groups: list[list[dict[str, Any]]] = [[ordered[0]]]
+    for h in ordered[1:]:
+        if h["center_3d"][coord_idx] - groups[-1][0]["center_3d"][coord_idx] <= merge_tol:
+            groups[-1].append(h)
+        else:
+            groups.append([h])
+    return groups
+
+
 def _principal_axis_2d(pts: list[tuple[float, float]]) -> tuple[float, float]:
     """Return unit direction vector of the dominant 2D spread axis."""
     n = len(pts)
@@ -662,24 +680,46 @@ def measure_hole_pitch(
     lo = exp_f + tol[0] - 1e-6
     hi = exp_f + tol[1] + 1e-6
 
-    # Case 1: explicit direction coordinate projection (e.g. X or Y pitch on a 2D flange array)
+    # Case 1: explicit direction coordinate projection (e.g. X or Y pitch on a 2D flange or staggered array)
     if dir_key is not None:
-        idx_3d = {"x": 0, "y": 1, "z": 2}[dir_key]
-        unique_coords = _group_unique_coords([h["center_3d"][idx_3d] for h in selected_holes])
-        if len(unique_coords) < 2:
-            return "verified_fail", None, f"沿 {dir_key.upper()} 方向仅有 1 列孔心，无法测量孔距"
+        idx_3d = _AXIS_INDEX[dir_key]
         if mode_key == "span":
+            unique_coords = _group_unique_coords([h["center_3d"][idx_3d] for h in selected_holes])
+            if len(unique_coords) < 2:
+                return "verified_fail", None, f"沿 {dir_key.upper()} 方向仅有 1 列孔心，无法测量孔距"
             measured = round(unique_coords[-1] - unique_coords[0], 3)
             if lo <= measured <= hi:
                 return "verified_pass", measured, f"沿 {dir_key.upper()} 轴首末孔跨距 {measured}mm ∈ [{exp_f + tol[0]:g}, {exp_f + tol[1]:g}]"
             return "verified_fail", measured, f"沿 {dir_key.upper()} 轴首末孔跨距期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，实测 {measured}mm"
-        steps = [unique_coords[i + 1] - unique_coords[i] for i in range(len(unique_coords) - 1)]
+
+        # mode == "adjacent": group by the third orthogonal axis first so staggered multi-row
+        # arrays do not interleave adjacent rows; require every orthogonal group to have >= 2 holes
+        # so off-row singleton faults are never silently dropped.
+        perp_key = next(iter(VALID_AXES - {ax_key, dir_key}))
+        perp_groups = _group_holes_by_coord(selected_holes, _AXIS_INDEX[perp_key], merge_tol=0.05)
+        grouped_rows = 0
+        if perp_groups and all(len(grp) >= 2 for grp in perp_groups):
+            steps: list[float] = []
+            for grp in perp_groups:
+                coords = sorted(h["center_3d"][idx_3d] for h in grp)
+                steps.extend(coords[i + 1] - coords[i] for i in range(len(coords) - 1))
+            grouped_rows = len(perp_groups)
+        else:
+            # Fallback to 1D coordinate projection (e.g. measuring row-to-row pitch across staggered rows
+            # where each orthogonal coordinate only contains 1 hole).
+            unique_coords = _group_unique_coords([h["center_3d"][idx_3d] for h in selected_holes])
+            if len(unique_coords) < 2:
+                return "verified_fail", None, f"沿 {dir_key.upper()} 方向仅有 1 列孔心，无法测量孔距"
+            steps = [unique_coords[i + 1] - unique_coords[i] for i in range(len(unique_coords) - 1)]
+
+        scope_prefix = f"沿 {dir_key.upper()} 轴同排/同列相邻孔距" if grouped_rows > 1 else f"沿 {dir_key.upper()} 轴相邻孔距"
+        scope_count = f"{grouped_rows} 排/列共 {len(steps)} 段" if grouped_rows > 1 else f"{len(steps)} 段"
         if all(lo <= s <= hi for s in steps):
             measured = round(sum(steps) / len(steps), 3)
-            return "verified_pass", measured, f"沿 {dir_key.upper()} 轴相邻孔距全部命中（{len(steps)} 段，均值 {measured}mm）"
+            return "verified_pass", measured, f"{scope_prefix}全部命中（{scope_count}，均值 {measured}mm）"
         worst = max(steps, key=lambda v: 0.0 if lo <= v <= hi else (lo - v if v < lo else v - hi))
         measured = round(worst, 3)
-        return "verified_fail", measured, f"沿 {dir_key.upper()} 轴相邻孔距越界：期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，最偏 {measured}mm"
+        return "verified_fail", measured, f"{scope_prefix}越界（{scope_count}）：期望 {exp_f:g} [{tol[0]:+g}, {tol[1]:+g}]mm，最偏 {measured}mm"
 
     # Case 2: automatic 1D collinear vs 2D array via principal axis
     pts = [h["center_2d"] for h in selected_holes]

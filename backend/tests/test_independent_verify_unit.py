@@ -1406,6 +1406,201 @@ def test_independent_verify_pcb_reference_keeps_manual_required_and_denominator(
     assert iv["auto_pass_rate"] == 1.0
 
 
+def _staggered_dual_row_job(
+    *,
+    pitch_x: float = 2.77,
+    row_y: float = 2.84,
+    bad_top_last_dx: float = 0.0,
+    bad_top_last_dy: float = 0.0,
+):
+    """Build a D-SUB 15P-like 8+7 staggered dual-row perforated housing + asymmetric 4-hole block."""
+    half_y = row_y / 2.0
+    bottom_pts = [(round((i - 3) * pitch_x, 4), -half_y) for i in range(7)]
+    top_pts = [(round((i - 3.5) * pitch_x, 4), half_y) for i in range(8)]
+    if bad_top_last_dx or bad_top_last_dy:
+        lx, ly = top_pts[-1]
+        top_pts[-1] = (round(lx + bad_top_last_dx, 4), round(ly + bad_top_last_dy, 4))
+    all_pts = bottom_pts + top_pts
+    pts_literal = ", ".join(f"({x}, {y})" for x, y in all_pts)
+    return f"""
+import cadquery as cq
+
+PRODUCT = "IV-STAGGERED-PITCH"
+TITLE = "错排双排孔与非对称梯形孔距测试夹具"
+SOURCE = "test"
+EXPECTED_SOLIDS = 2
+PART_MANIFEST = {{
+    "dsub_housing": {{"label": "错排双排孔胶壳", "role": "insulator", "expected_solids": 1}},
+    "m8_housing": {{"label": "梯形四孔胶壳", "role": "insulator", "expected_solids": 1}},
+}}
+
+def build():
+    assy = cq.Assembly(name=PRODUCT)
+    dsub = (
+        cq.Workplane("XY")
+        .box(30.0, 12.0, 6.0)
+        .faces(">Z")
+        .workplane()
+        .pushPoints([{pts_literal}])
+        .hole(1.7)
+        .val()
+    )
+    # M8 4P-like asymmetric trapezoidal hole layout (X-axis holes), touching dsub_housing at y=6.0:
+    # column y=9.5 has Z spacing 3.40 (-1.7, +1.7); column y=11.45 has Z spacing 2.15 (-1.075, +1.075)
+    m8 = cq.Solid.makeBox(8.0, 8.0, 8.0, cq.Vector(-4.0, -4.0, -4.0))
+    for cy, cz in [(-0.5, -1.7), (-0.5, 1.7), (1.45, -1.075), (1.45, 1.075)]:
+        bore = cq.Solid.makeCylinder(0.55, 10.0, cq.Vector(-5.0, cy, cz), cq.Vector(1, 0, 0))
+        m8 = cq.Workplane(obj=m8).cut(cq.Workplane(obj=bore)).val()
+    m8 = m8.translate(cq.Vector(0.0, 10.0, 0.0))
+    assy.add(dsub, name="dsub_housing", color=cq.Color(0.25, 0.28, 0.35))
+    assy.add(m8, name="m8_housing", color=cq.Color(0.35, 0.3, 0.25))
+    return assy
+
+def checks(parts):
+    bb = parts["dsub_housing"].BoundingBox()
+    yield "胶壳长", bb.xlen, bb.xlen, 0.1
+"""
+
+
+@pytest.mark.skipif(not CAD_PYTHON.is_file(), reason="Local CadQuery venv not present")
+def test_hole_pitch_staggered_dual_row_pass_and_anti_watering_down_negatives():
+    from cad_runner.sandbox import run_cad_job
+
+    spec = {
+        "schema": "reading-spec-v1",
+        "version": 1,
+        "revision_reason": "initial_read",
+        "part_number": {"value": "IV-STAGGERED-PITCH", "source": "drawing", "page": 1, "bbox": None, "bbox_confidence": "not_applicable"},
+        "parts": [
+            {"part_id": "dsub_housing", "label": "错排双排孔胶壳", "role": "insulator", "expected_solids": 1, "source": "drawing", "page": 1},
+            {"part_id": "m8_housing", "label": "梯形四孔胶壳", "role": "insulator", "expected_solids": 1, "source": "drawing", "page": 1},
+        ],
+        "dimensions": [
+            {
+                "id": "D_SAME_ROW_ADJ",
+                "desc": "错排双排同排相邻孔距",
+                "value": 2.77,
+                "tol": [-0.05, 0.05],
+                "measure": "hole_pitch",
+                "of": "dsub_housing",
+                "axis": "z",
+                "mode": "adjacent",
+                "direction": "x",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_ROW_ADJ_Y",
+                "desc": "错排双排排距（adjacent 回退 1D 投影）",
+                "value": 2.84,
+                "tol": [-0.05, 0.05],
+                "measure": "hole_pitch",
+                "of": "dsub_housing",
+                "axis": "z",
+                "mode": "adjacent",
+                "direction": "y",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_LONG_ROW_SPAN",
+                "desc": "长排首末孔中心跨距",
+                "value": 19.39,
+                "tol": [-0.1, 0.1],
+                "measure": "hole_pitch",
+                "of": "dsub_housing",
+                "axis": "z",
+                "mode": "span",
+                "direction": "x",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_ROW_SPAN_Y",
+                "desc": "双排排距（span）",
+                "value": 2.84,
+                "tol": [-0.05, 0.05],
+                "measure": "hole_pitch",
+                "of": "dsub_housing",
+                "axis": "z",
+                "mode": "span",
+                "direction": "y",
+                "source": "drawing",
+                "page": 1,
+            },
+            {
+                "id": "D_M8_TRAPEZOID_SHORT_COL",
+                "desc": "非对称梯形四孔仅单列竖向距（算法绝不放水）",
+                "value": 2.15,
+                "tol": [-0.05, 0.05],
+                "measure": "hole_pitch",
+                "of": "m8_housing",
+                "axis": "x",
+                "mode": "adjacent",
+                "direction": "z",
+                "source": "drawing",
+                "page": 1,
+            },
+        ],
+        "technical_notes": [],
+    }
+
+    # 1. Nominal staggered dual-row: X adjacent (2.77), Y adjacent (2.84), X span (19.39), Y span (2.84) all PASS;
+    #    Asymmetric trapezoidal 4-hole layout MUST honestly FAIL with worst column pitch 3.40 mm (NOT 0.625 mm).
+    ok_res = run_cad_job(
+        _staggered_dual_row_job(),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert ok_res["ok"] is True, ok_res
+    by_id = {it["id"]: it for it in ok_res["validation"]["independent_verification"]["items"]}
+    assert by_id["D_SAME_ROW_ADJ"]["status"] == "verified_pass", by_id["D_SAME_ROW_ADJ"]
+    assert abs(by_id["D_SAME_ROW_ADJ"]["measured"] - 2.77) < 0.01
+    assert by_id["D_ROW_ADJ_Y"]["status"] == "verified_pass", by_id["D_ROW_ADJ_Y"]
+    assert abs(by_id["D_ROW_ADJ_Y"]["measured"] - 2.84) < 0.01
+    assert by_id["D_LONG_ROW_SPAN"]["status"] == "verified_pass", by_id["D_LONG_ROW_SPAN"]
+    assert abs(by_id["D_LONG_ROW_SPAN"]["measured"] - 19.39) < 0.01
+    assert by_id["D_ROW_SPAN_Y"]["status"] == "verified_pass", by_id["D_ROW_SPAN_Y"]
+    assert abs(by_id["D_ROW_SPAN_Y"]["measured"] - 2.84) < 0.01
+    assert by_id["D_M8_TRAPEZOID_SHORT_COL"]["status"] == "verified_fail", by_id["D_M8_TRAPEZOID_SHORT_COL"]
+    assert abs(by_id["D_M8_TRAPEZOID_SHORT_COL"]["measured"] - 3.4) < 0.01
+
+    # 2. Negative (anti-watering-down): bottom row intact (2.77), top row last hole shifted along X by +0.8 mm -> MUST FAIL!
+    bad_x_res = run_cad_job(
+        _staggered_dual_row_job(bad_top_last_dx=0.8),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert bad_x_res["ok"] is True, bad_x_res
+    bad_x_by_id = {it["id"]: it for it in bad_x_res["validation"]["independent_verification"]["items"]}
+    assert bad_x_by_id["D_SAME_ROW_ADJ"]["status"] == "verified_fail", bad_x_by_id["D_SAME_ROW_ADJ"]
+    assert abs(bad_x_by_id["D_SAME_ROW_ADJ"]["measured"] - 3.57) < 0.02
+
+    # 3. Negative (anti-watering-down): top row end hole shifted off-row along Y by +1.5 mm -> MUST NOT silently drop singleton!
+    bad_y_res = run_cad_job(
+        _staggered_dual_row_job(bad_top_last_dy=1.5),
+        python_executable=str(CAD_PYTHON),
+        timeout_seconds=90,
+        require_part_manifest=True,
+        reading_spec=spec,
+        independent_verify_mode="gate",
+        new_measures_mode="shadow",
+    )
+    assert bad_y_res["ok"] is True, bad_y_res
+    bad_y_by_id = {it["id"]: it for it in bad_y_res["validation"]["independent_verification"]["items"]}
+    assert bad_y_by_id["D_SAME_ROW_ADJ"]["status"] == "verified_fail", bad_y_by_id["D_SAME_ROW_ADJ"]
+    assert bad_y_by_id["D_ROW_ADJ_Y"]["status"] == "verified_fail", bad_y_by_id["D_ROW_ADJ_Y"]
+
+
+
 
 
 
