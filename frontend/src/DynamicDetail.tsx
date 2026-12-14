@@ -18,6 +18,7 @@ import {
   type PreviewOpenOptions,
 } from './reviewLinkage';
 import { DetailVerifyItemsView } from './ManualItemGroups';
+import type { ItemReviews } from './reviewLinkage';
 import { VersionFiles, type Version } from './Versions';
 
 type StepItem = {
@@ -167,6 +168,7 @@ type DynamicDetailData = {
   } | null;
   job_code: string | null;
   version: Version | null;
+  item_reviews?: ItemReviews;
 };
 
 type DetailTab = 'images' | 'validation' | 'steps' | 'code';
@@ -201,9 +203,9 @@ const stepLabels: Record<string, string> = {
   reading_validation_error: '读图规格修正',
   review_crosscheck: '阶段 2·评审盲读',
   review_conflicts_unconfirmed: '未确认分歧·继续建模',
-  library_l1_reused: '正式库 L1 复用',
-  library_l2: '正式库 L2 差异基线',
-  library_l3: '正式库 L3 同系列参考',
+  library_l1_reused: '标准库直接复用',
+  library_l2: '标准库改版复用',
+  library_l3: '标准库同系列参考',
   external_research: '阶段 2.5·外部检索',
   external_research_cached: '外部资料缓存命中',
   external_research_skipped: '跳过外部检索',
@@ -940,7 +942,7 @@ export function DynamicDetail({
             <LibraryReuseBadge libraryMode={data.library_mode} libraryRefs={data.library_refs} />
             {data.library_entry && (
               <span className="library-reuse-pill is-approved" data-testid="task-in-library-badge">
-                已入正式库 #{data.library_entry.id}
+                已入标准库 #{data.library_entry.id}
               </span>
             )}
             {isAutoVariant && autoSelectedPn && (
@@ -981,7 +983,7 @@ export function DynamicDetail({
               data-testid="approve-library-btn"
               onClick={() => setApproveModalOpen(true)}
             >
-              {data.library_entry ? '更新正式库' : '审核通过，纳入正式库'}
+              {data.library_entry ? '更新标准库' : '审核通过，纳入标准库'}
             </button>
           )}
           {canWrite && data.library_mode === 'l1' && data.stage_state !== 'running' && (
@@ -999,7 +1001,7 @@ export function DynamicDetail({
                     method: 'POST',
                     body: JSON.stringify({}),
                   });
-                  setNotice('已提交强制重新建模任务（本次将绕过正式库 L1 复用）。');
+                  setNotice('已提交强制重新建模任务（本次将跳过标准库直接复用）。');
                   const updated = await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`);
                   setData(updated);
                 } catch (err) {
@@ -1098,9 +1100,9 @@ export function DynamicDetail({
         </div>
       </div>
 
-      {/* 2.2 盲读说明与正式库参考摘要 */}
+      {/* 2.2 盲读说明与标准库参考摘要 */}
       {hasReviewOrLibraryNotices && (
-        <section className="review-meta-card" aria-label="盲读与正式库参考说明" data-testid="review-meta-card">
+        <section className="review-meta-card" aria-label="盲读与标准库参考说明" data-testid="review-meta-card">
           {pnNormalizedDetail && pnDiff && (
             <div className="review-meta-row" data-testid="review-pn-normalized-note">
               <span className="review-meta-tag is-normalized">料号归一</span>
@@ -1141,7 +1143,7 @@ export function DynamicDetail({
           {l2RenamedItems.length > 0 && (
             <div className="review-meta-block" data-testid="l2-renamed-list">
               <div className="review-meta-row">
-                <span className="review-meta-tag is-l2">L2 改名</span>
+                <span className="review-meta-tag is-l2">改版改名</span>
                 <span>以下尺寸项仅 ID 命名变化（数值与公差一致，不计为新增或移除）：</span>
               </div>
               <ul className="review-meta-sublist">
@@ -1157,7 +1159,7 @@ export function DynamicDetail({
           {l3InjectedParts.length > 0 && (
             <div className="review-meta-block" data-testid="l3-reference-list">
               <div className="review-meta-row">
-                <span className="review-meta-tag is-l3">L3 同系列参考</span>
+                <span className="review-meta-tag is-l3">同系列参考</span>
                 <span>
                   已参考同系列已审核内部件（均标 <code className="mono">source=inferred</code>，不含图纸标注尺寸）：
                 </span>
@@ -1636,6 +1638,7 @@ export function DynamicDetail({
                   </div>
                   <p className="iv-disclaimer">{iv.disclaimer}</p>
                   <DetailVerifyItemsView
+                    reviews={data.item_reviews}
                     items={iv.items}
                     hasImages={hasImages}
                     hasHtml={Boolean(data.version?.files.html)}
@@ -1793,7 +1796,7 @@ export function DynamicDetail({
           onClose={() => setApproveModalOpen(false)}
           onApproved={(entry) => {
             setApproveModalOpen(false);
-            setNotice(`已审核通过并纳入正式库条目 #${entry.id}（${entry.part_number}）。`);
+            setNotice(`已审核通过并纳入标准库 #${entry.id}（${entry.part_number}）。`);
             setData((prev) => (prev ? { ...prev, library_entry: entry } : prev));
           }}
         />

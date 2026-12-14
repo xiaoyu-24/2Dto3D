@@ -1,6 +1,6 @@
 # 平台架构、本轮升级汇总与开发交接指南
 
-- **更新日期**：2026-12-11
+- **更新日期**：2026-12-14
 - **基准代码**：`dev` 已集成核心闭环（前置 0 + 第 1、2A、3、6 步）、「减少不必要的人工确认」（`fb940b7`）、「逐文件描述与补充附件」（迁移 `015_task_supplements`）、「任务并发设置」（迁移 `016_worker_concurrency`）、**阶段 A 经审核正式库**（迁移 `017_approved_library`）、**阶段 B/B2 审核减负与新增自动测量**（默认 `NEW_MEASURES_MODE=shadow`）、**准确性后续三轮收敛**，以及 **阶段 C 受控外部资料检索**（迁移 `018_external_research`，默认关闭，基于模型供应商自带联网搜索与第六类出处 `external`）
 - **定位**：面向后续开发者与 AI 代理的**唯一现行真相入口**，汇总当前系统架构、核心模块地图、不可违背的领域契约、测试/评测命令与下一阶段扩展入口。历史各阶段详细提案见 `docs/superpowers/plans/`，历次 20 图实测数据演进见 [2d-to-3d-accuracy-roadmap.md](2d-to-3d-accuracy-roadmap.md)。
 
@@ -63,6 +63,21 @@ flowchart LR
 | `backend/migrations/versions/011`～`018` | `011_user_and_project_permissions` → `012_single_workspace` → `013_reviewer_model` → `014_reading_spec_verify` → `015_task_supplements` → `016_worker_concurrency` → `017_approved_library` → `018_external_research`（新增 `project_model_profile.web_search_mode/web_search_probed_at`、`platform_setting` 外部检索列、`external_evidence_cache`、`external_archive_blob`、`dynamic_run.external_research_sha/refresh_external`） |
 | `backend/app/worker.py` & `queue.py` & `db.py` | 两级任务并发模型：环境变量 `TASK_CONCURRENCY_LIMIT`（1–16，本地默认 4、GCP 默认 3）决定 Worker `ThreadPoolExecutor` 大小、SQLAlchemy 连接池（`pool_size=2×limit+2, max_overflow=5`）与界面可调硬上限；数据库单行表 `platform_setting.max_concurrent_tasks` 为全局软上限，在 `claim()` 事务开头以 `FOR UPDATE` 锁定并按 `state='running' AND lease_until>UTC_TIMESTAMP(6)` 计数，等待人工确认（`waiting`）与排队（`ready`）不占名额，保持先来先到（`ORDER BY ready_at, id`）；SIGTERM 后按 `WORKER_DRAIN_SECONDS`（默认 60s）优雅排空 |
 
+#### 成品逐项复核（迁移 `019_version_item_review`）
+
+`backend/app/item_reviews.py` 管理独立表 `version_item_review`。`(version_id, item_id)` 精确定位当前决定，`reviewed_by` 和 UTC `reviewed_at` 由服务端填写。重跑发布与 L1 复用会更新同一条 `m2_version`，所以读取和写入均校验由任务、版本、几何修订、发布时间、几何与校验摘要派生的 `revision_token`。新修订从待判断开始，旧决定不会自动套用。删除版本时外键级联清理。
+
+| 接口 | 约定 |
+|---|---|
+| `GET /api/versions/{version_id}/drawing` | 返回 `revision_token`、按检查项编号索引的 `item_reviews` 以及 `item_review_summary`。原始 `validation.independent_verification` 单独返回。 |
+| `PUT /api/versions/{version_id}/item-reviews/{item_id}` | 查询参数 `revision_token` 必填。正文含 `decision`（`confirmed` 或 `flagged`）和可选的 `note`（最多 4000 字）。 |
+| `DELETE /api/versions/{version_id}/item-reviews/{item_id}` | 查询参数同 PUT。撤销后返回 `review: null`，可重复撤销。两种写操作都返回最新 `item_review_summary`。 |
+| `GET /api/versions`、`GET /api/tasks/{task_id}/library/preview` | 共用 `item_review_summary`。入库预览的 `manual_required_count` 始终取原始人工总数，`unconfirmed_conflict_count` 仍按读图分歧计算。 |
+
+分屏写入会同时传查询参数 `expected_reviewed_at`，首次决定传空串，后续用原值（含微秒）。服务端锁定版本后检查修订和决定时间，过期返回 409。`admin`、`operator` 按工作区及 `own` / `all` 范围写入，`reader` 只读。任务详情也返回同修订的 `item_reviews`。
+
+`pending` 包括尚无决定的 `manual_required`、`verified_fail`、`unmatched`，含观测异常及默认折叠人工组。`confirmed` 与 `flagged` 分别汇总已人工确认和已标问题项，其他检查项也可标问题。人工子集的 `manual_pending + manual_confirmed + manual_flagged` 等于原始人工总数，未确认数为 `manual_pending + manual_flagged`。逐项复核独立于读图提问预算、自动校验分母和正式库准入条件。
+
 ### 3.2 无网隔离 CAD 执行器（`cad_runner/`）
 
 | 文件 | 核心职责 |
@@ -87,6 +102,8 @@ flowchart LR
 | `frontend/src/LibraryPanel.tsx` | 正式库页面（搜索/筛选/撤回/查看引用任务）、入库弹窗（显示未核对项与未确认分歧提示）、复用标识徽章与管理员「系列规则」配置卡片 |
 | `frontend/src/ModelConfigPanel.tsx`、`SystemConfigPanel.tsx`、`ExternalResearchSettings.tsx`、`ConcurrencySettings.tsx` & `AccessControlPanel.tsx` | 全局模型供应商与默认评审配置（含联网搜索模式配置与一键「探测联网能力」）、独立「系统配置」页（承载任务并发在线调节、「外部资料检索」总开关/模型/白名单/上限/存档抓取/缓存天数配置与正式库系列规则卡片，仅 `admin` 可见）、全局成员三角色与范围管理 |
 | `frontend/src/Workbench.tsx`、`Versions.tsx`、`main.tsx` | 单一全局工作台、逐文件草稿上传面板（目标型号 / 描述 / 最多 5 个补充附件 + 统一描述批量填入）、评测记录默认隐藏开关与「评测」徽标、成品库与全局预览状态透传 |
+
+从成品库「审核」进入后，原图和 3D 模型左右并排，下方为全宽清单，默认筛选「全部」。上下分隔条独立记忆高度，双击恢复 40%。行内可切换人工决定，修订弹窗集中维护已标问题、单项说明、正文、目标型号和附件。单项说明在保存意见或重跑时提交。模型选择仅对管理员展示。
 
 ### 3.4 离线评测套件（`eval/`）
 
@@ -157,7 +174,8 @@ python -m pytest --noconftest --basetemp=output/tmp-pytest `
 
 # 3. 容器后端全量集成测试（202 passed, 11 skipped）
 $env:M12_PDF_PATH = "D:/desktop/测试文件.pdf"
-docker compose -f compose.yaml -f compose.test.yaml run --rm tests `
+docker compose -f compose.yaml -f compose.test.yaml run --rm `
+  -v "${PWD}/cad_runner/scripts:/cad_runner/scripts:ro" tests `
   python -m pytest -v -p no:cacheprovider `
   --ignore=tests/test_cad_runner_unit.py `
   --ignore=tests/test_eval_score_unit.py `
@@ -166,6 +184,7 @@ docker compose -f compose.yaml -f compose.test.yaml run --rm tests `
   --ignore=tests/test_library_export_cli_unit.py
 
 # 4. 前端类型检查与生产构建
+node --test frontend/tests/reviewLinkage.test.mjs
 npm --prefix frontend run build
 
 # 5. 20 图跨家族全流程评测（需本机 eval/cases 与 eval/drawings）

@@ -346,11 +346,148 @@ export function isNonGeometryManualItem(item: IndependentVerifyItem): boolean {
 }
 
 export function needsHumanJudgment(item: IndependentVerifyItem): boolean {
-  if (item.status === 'verified_fail' || item.status === 'unmatched') return true;
-  if (item.status === 'manual_required') {
-    return !NON_GEOMETRY_MANUAL_CATEGORIES.has(resolveManualCategory(item));
+  return item.status === 'verified_fail' || item.status === 'unmatched' || item.status === 'manual_required';
+}
+
+export type ItemReview = {
+  decision: 'confirmed' | 'flagged';
+  note: string | null;
+  reviewed_by: number;
+  reviewed_by_login: string;
+  reviewed_at: string;
+};
+
+export type ItemReviews = Record<string, ItemReview>;
+export type ItemReviewSummary = {
+  pending: number;
+  confirmed: number;
+  flagged: number;
+  manual_pending: number;
+  manual_confirmed: number;
+  manual_flagged: number;
+};
+
+export type ReviewFilterMode = 'all' | 'judgment' | 'confirmed' | 'flagged' | 'issues' | 'manual' | 'pass';
+
+export const REVIEW_FILTERS: [ReviewFilterMode, string][] = [
+  ['all', '全部'], ['judgment', '只看需要我判断的'], ['confirmed', '已人工确认'],
+  ['flagged', '已标问题'], ['issues', '异常'], ['manual', '人工'], ['pass', '通过'],
+];
+
+export function filterReviewItems(items: IndependentVerifyItem[], mode: ReviewFilterMode, reviews: ItemReviews) {
+  switch (mode) {
+    case 'all': return items;
+    case 'judgment': return items.filter((it) => needsHumanJudgment(it) && !reviews[it.id]?.decision);
+    case 'confirmed':
+    case 'flagged': return items.filter((it) => reviews[it.id]?.decision === mode);
+    case 'issues': return items.filter((it) => it.status === 'verified_fail' || it.status === 'unmatched');
+    case 'manual': return items.filter((it) => it.status === 'manual_required');
+    case 'pass': return items.filter((it) => it.status === 'verified_pass');
   }
-  return false;
+}
+
+export function reviewGuidance(item: IndependentVerifyItem): string {
+  const reasons = [...new Set([item.reason?.trim(), item.detail?.trim()].filter(Boolean))];
+  const original = reasons.join(' · ');
+  if (!needsHumanJudgment(item)) return original;
+  const category = resolveManualCategory(item);
+  const part = Array.isArray(item.of) ? item.of.join('、') : item.of;
+  const target = part && part !== '*' ? ` ${part} ` : '';
+  let guidance: string;
+  if (item.source === 'external') guidance = '请对照外部引用原文与当前型号规格。';
+  else if (item.source === 'user_supplied') guidance = '请对照用户描述或补充附件核对该项。';
+  else if (item.status === 'unmatched') guidance = `请对照图纸核实${target}是否缺件或对应错误。`;
+  else if (item.status === 'verified_fail') guidance = '请核对尺寸基准、实测偏差和公差范围。';
+  else if (category === 'wiring') guidance = '请按原图逐一核对针位、线序与导通关系。';
+  else if (category === 'pcb_reference') guidance = '请对照原图的推荐 PCB 布局核对焊盘和孔位。';
+  else if (category === 'test') guidance = '请对照技术要求和试验记录核对指标。';
+  else if (category === 'compliance') guidance = '请对照材料规格和合规证明核查要求。';
+  else if (category === 'revision') guidance = '请核对标题栏中的图号、型号和版次。';
+  else {
+    const measures: Record<string, string> = {
+      hole_pitch: '孔中心距和孔排', hole_diameter: '孔径', hole_to_face: '孔心到端面距离',
+      gap: '最小间隙', face_offset: '端面间距', solid_span: '实体跨距',
+    };
+    const feature = measures[item.measure] || item.desc?.match(/螺纹|倒角|圆角|螺距|孔距|孔径/)?.[0];
+    guidance = feature || category === 'geometry'
+      ? `请对照原图和 3D 模型目视核对${target ? `${target}的` : ''}${feature || '局部几何'}。`
+      : '请逐条对照原图标注和技术要求。';
+  }
+  return [original, guidance].filter(Boolean).join(' ');
+}
+
+export type ReviewDiffSummary = {
+  status: string;
+  conflicts?: { id: string; desc?: string; modeling_value?: unknown; reviewer_value?: unknown }[];
+  summary?: { not_reviewable?: number };
+  item_diffs?: { id: string; status: string; not_reviewable_reason?: string }[];
+  part_number_diff?: { status?: string; note?: string };
+};
+
+export function reviewOverview(items: IndependentVerifyItem[], diff: ReviewDiffSummary | null, counts?: IndependentVerification['counts']) {
+  const manual = items.filter((it) => it.status === 'manual_required');
+  const groups = partitionReviewItems(manual);
+  const details = [
+    ['几何疑点', groups.geometryManual.length], ['接线/其他', groups.wiringOtherManual.length],
+    ['PCB 参考', groups.pcbReferenceManual.length], ['试验/合规/版次', groups.nonGeometryManual.length],
+  ].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`);
+  const failed = counts?.verified_fail ?? items.filter((it) => it.status === 'verified_fail').length;
+  const unmatched = counts?.unmatched ?? items.filter((it) => it.status === 'unmatched').length;
+  const passed = counts?.verified_pass ?? items.filter((it) => it.status === 'verified_pass').length;
+  const manualTotal = counts?.manual_required ?? manual.length;
+  const parts: string[] = [];
+  if (failed || unmatched) {
+    const observed = items.filter((it) => it.shadow && ['verified_fail', 'unmatched'].includes(it.status)).length;
+    parts.push(`自动校验异常 ${failed + unmatched} 项（未通过 ${failed}、未匹配 ${unmatched}${observed ? `，含观测 ${observed}` : ''}）`);
+  } else {
+    parts.push(passed ? '自动校验已全部通过' : '暂无自动测量结果');
+  }
+  const notRead = diff?.summary?.not_reviewable ?? diff?.item_diffs?.filter((it) => it.status === 'not_reviewable').length ?? 0;
+  const conflicts = diff?.conflicts?.length || 0;
+  if (!diff) parts.push('未执行二次盲读');
+  else if (diff.status === 'reviewer_error') parts.push('二次盲读执行失败');
+  else if (conflicts || diff.status === 'disputed') parts.push(conflicts ? `双读分歧 ${conflicts} 项` : '双读存在分歧');
+  else if (diff.status === 'consistent' && !notRead) parts.push('双读一致');
+  if (notRead) parts.push(`${notRead} 项公式推算值未经二次盲读`);
+  if (diff?.part_number_diff?.status === 'consistent_normalized') parts.push(diff.part_number_diff.note || '料号已归一');
+  if (manualTotal) parts.push(`需人工核对 ${manualTotal} 项${details.length ? `（${details.join('、')}）` : ''}`);
+  return parts.join(' · ');
+}
+
+function issuePrefix(item: IndependentVerifyItem, revision: string) {
+  return `- [${item.id}] ${revision} · `;
+}
+
+export function issueLine(item: IndependentVerifyItem, note: string | null, revision: string): string {
+  const expected = formatExpectedWithTol(item.expected, item.tol);
+  const measured = item.measured == null ? '未测出' : formatNum(item.measured);
+  const values = expected === '—' ? '' : `（期望 ${expected}，实测 ${measured}）`;
+  return `${issuePrefix(item, revision)}${item.desc || item.id}${values}：${note || '请核对并按图纸修正'}`.replace(/[\r\n]+/g, ' ');
+}
+
+export function removeIssueLine(draft: string, line: string): string {
+  const lines = draft.split('\n');
+  const index = lines.lastIndexOf(line);
+  if (index >= 0) lines.splice(index, 1);
+  return lines.join('\n');
+}
+
+export function restoreReviewDraft(items: IndependentVerifyItem[], reviews: ItemReviews, saved: string, revision: string) {
+  const autoLines = new Map<string, string>();
+  let draft = saved;
+  for (const item of items) {
+    const review = reviews[item.id];
+    if (review?.decision !== 'flagged') {
+      draft = removeIssueLine(draft, issueLine(item, null, revision));
+      continue;
+    }
+    const line = issueLine(item, review.note, revision);
+    const existing = draft.split('\n').find((text) => text.startsWith(issuePrefix(item, revision)));
+    if (existing && existing !== line) continue;
+    if (!existing) draft = draft ? `${draft}\n${line}` : line;
+    autoLines.set(item.id, line);
+  }
+  return { draft, autoLines };
 }
 
 export type PartitionedReviewItems = {

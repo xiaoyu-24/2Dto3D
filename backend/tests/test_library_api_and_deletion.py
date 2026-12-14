@@ -56,6 +56,7 @@ def _seed_published_dynamic_task(
     reading_spec: dict | None = None,
     review_diff: dict | None = None,
     job_code: str = "PART_MANIFEST = {}\n",
+    verification: dict | None = None,
 ):
     batch_id = client.post("/api/batches", json={"request_key": f"lib-seed-{uuid.uuid4().hex[:8]}"}).json()["id"]
     img = raw_drawing if raw_drawing is not None else _make_png()
@@ -101,6 +102,9 @@ def _seed_published_dynamic_task(
             "items": [],
         },
     }
+
+    if verification is not None:
+        validation["independent_verification"] = verification
 
     with engine.begin() as conn:
         if override_sha_hex:
@@ -176,6 +180,83 @@ def _seed_published_dynamic_task(
         "step_sha": step_sha,
         "report_sha": rep_sha,
     }
+
+
+def test_version_item_reviews_permissions_progress_and_revision(account, client):
+    iv = {
+        "counts": {"total": 4, "manual_required": 1, "verified_fail": 1, "verified_pass": 1,
+                   "not_applicable": 1, "unmatched": 0},
+        "items": [{"id": "D1", "status": "manual_required"},
+                  {"id": "d1", "status": "verified_fail", "shadow": True},
+                  {"id": "P", "status": "verified_pass"}, {"id": "N", "status": "not_applicable"}],
+        "auto_pass_rate": 0.5, "auto_checked_rate": 0.5,
+    }
+    seed = _seed_published_dynamic_task(client, verification=iv, review_diff={"status": "disputed", "conflicts": [{"id": "D1"}]})
+    vid = seed["version_id"]
+    drawing = f"/api/versions/{vid}/drawing"
+    preview = f"/api/tasks/{seed['task_id']}/library/preview"
+    url = f"/api/versions/{vid}/item-reviews/D1"
+    initial = client.get(drawing).json()
+    token = initial["revision_token"]
+    assert initial["item_reviews"] == {}
+    assert initial["item_review_summary"]["pending"] == 2
+    params = {"revision_token": token, "expected_reviewed_at": ""}
+    confirm = {"decision": "confirmed"}
+    def member(role, scope="all", csrf=True):
+        user = _create_member(account["project"], role, view_scope=scope)
+        return _login(user["login"], user["password"], with_csrf=csrf)
+
+    reader = member("reader")
+    admin = member("admin")
+    own = member("operator", "own")
+    assert own.get(drawing).status_code == 404
+    for actor, status in [(reader, 403), (own, 404), (member("operator", csrf=False), 403)]:
+        assert actor.put(url, params=params, json=confirm).status_code == status
+        assert actor.delete(url, params=params).status_code == status
+    assert client.put(url + "x", params=params, json=confirm).status_code == 404
+    assert client.put(url, params=params, json={"decision": "verified_pass"}).status_code == 422
+    assert client.put(url.replace("D1", "P"), params=params, json=confirm).status_code == 422
+    saved = client.put(url, params=params, json=confirm)
+    assert saved.status_code == 200, saved.text
+    current = reader.get(drawing).json()
+    review = current["item_reviews"]["D1"]
+    assert review["reviewed_by"] == account["id"] and review["reviewed_by_login"] == account["login"]
+    assert review["decision"] == "confirmed" and review["reviewed_at"].endswith("Z")
+    assert current["validation"]["independent_verification"] == iv
+    info = client.get(preview).json()
+    assert info["manual_required_count"] == info["unconfirmed_conflict_count"] == 1
+    assert info["can_approve"] and info["item_review_summary"]["manual_pending"] == 0
+    assert info["item_review_summary"]["manual_confirmed"] == 1
+    assert client.get("/api/versions").json()[0]["item_review_summary"] == current["item_review_summary"]
+    flag = {"decision": "flagged", "note": "请核对倒角"}
+    assert admin.put(url, params=params, json=flag).status_code == 409
+    assert admin.delete(url, params=params).status_code == 409
+    updated = admin.put(url, params={**params, "expected_reviewed_at": review["reviewed_at"]}, json=flag).json()
+    assert updated["review"]["note"] == flag["note"]
+    assert updated["item_review_summary"]["manual_flagged"] == 1
+    assert updated["item_review_summary"]["confirmed"] == 0
+    undo = {**params, "expected_reviewed_at": updated["review"]["reviewed_at"]}
+    assert client.delete(url, params=undo).json()["review"] is None
+    assert client.delete(url, params=undo).status_code == 200
+    assert client.get(preview).json()["item_review_summary"]["manual_pending"] == 1
+    shadow = url.replace("D1", "d1")
+    assert client.put(shadow, params=params, json=confirm).status_code == 200
+    assert client.get(preview).json()["item_review_summary"]["manual_pending"] == 1
+    assert client.delete(shadow, params={"revision_token": token}).status_code == 200
+    assert client.put(url, params=params, json=confirm).status_code == 200
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE m2_version SET geometry_revision='G2' WHERE id=:id"), {"id": vid})
+    new = client.get(drawing).json()
+    assert new["revision_token"] != token and new["item_reviews"] == {}
+    assert new["validation"]["independent_verification"] == iv
+    assert client.get(preview).json()["item_review_summary"]["manual_pending"] == 1
+    assert client.get("/api/versions").json()[0]["item_review_summary"]["confirmed"] == 0
+    assert client.put(url, params=params, json=confirm).status_code == 409
+    assert client.delete(url, params=params).status_code == 409
+    assert client.put(url, params={**params, "revision_token": new["revision_token"]}, json=flag).status_code == 200
+    assert client.delete(f"/api/versions/{vid}").status_code == 200
+    with engine.connect() as conn:
+        assert not one(conn, "SELECT 1 FROM version_item_review WHERE version_id=:vid", vid=vid)
 
 
 def test_library_permissions_validations_and_same_origin(account, client):

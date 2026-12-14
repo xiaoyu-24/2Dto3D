@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from './api';
+import type { ItemReviewSummary } from './reviewLinkage';
 
 type Artifact = { id: string; filename: string; sha256: string; byte_count: number };
+export type VersionReviewSummary = {
+  total: number;
+  verified_pass: number;
+  verified_fail: number;
+  manual_required: number;
+  unmatched: number;
+  not_applicable: number;
+  auto_pass_rate: number | null;
+  review_status: string | null;
+  conflict_count: number;
+};
+
 export type Version = {
   id: number;
   task_id?: number;
@@ -16,9 +29,23 @@ export type Version = {
   version: string;
   geometry_revision: string;
   state: string;
+  task_state?: string | null;
+  library_entry_id?: number | null;
+  review_summary?: VersionReviewSummary | null;
+  item_review_summary?: ItemReviewSummary;
+  has_notes?: boolean;
   geometry_sha256: string | null;
   files: Record<string, Artifact>;
 };
+
+type VersionReviewFilter = 'all' | 'pending' | 'issues' | 'approved';
+
+function versionHasReviewIssues(v: Version): boolean {
+  if (v.item_review_summary?.flagged) return true;
+  const s = v.review_summary;
+  if (!s) return false;
+  return s.verified_fail > 0 || s.unmatched > 0 || s.review_status === 'disputed';
+}
 
 const FILE_ORDER = ['html', 'step', 'report'] as const;
 const labels: Record<string, string> = { html: 'HTML', step: 'STEP', report: '验收报告' };
@@ -110,6 +137,7 @@ function VersionRowMenu({
   busy,
   onToggle,
   onClose,
+  onOpenTask,
   onDelete,
 }: {
   version: Version;
@@ -118,6 +146,7 @@ function VersionRowMenu({
   busy: boolean;
   onToggle: () => void;
   onClose: () => void;
+  onOpenTask?: (taskId: number) => void;
   onDelete: () => void;
 }) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -169,7 +198,8 @@ function VersionRowMenu({
   }, [isOpen, onClose]);
 
   const hasFiles = FILE_ORDER.some((k) => Boolean(version.files[k]));
-  if (!hasFiles && !canWrite) return null;
+  const hasTaskLink = Boolean(onOpenTask && version.task_id);
+  if (!hasFiles && !hasTaskLink && !canWrite) return null;
 
   return (
     <div className="row-menu-wrap">
@@ -196,6 +226,23 @@ function VersionRowMenu({
             transform: coords.openUp ? 'translateY(-100%)' : undefined,
           }}
         >
+          {hasTaskLink && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="row-menu-item"
+                data-testid={`version-open-task-${version.id}`}
+                onClick={() => {
+                  onClose();
+                  onOpenTask!(version.task_id!);
+                }}
+              >
+                查看任务详情 / 修改资料
+              </button>
+              {hasFiles && <div className="row-menu-sep" role="separator" />}
+            </>
+          )}
           {FILE_ORDER.map((kind) => {
             const file = version.files[kind];
             if (!file) return null;
@@ -215,7 +262,7 @@ function VersionRowMenu({
           })}
           {canWrite && (
             <>
-              {hasFiles && <div className="row-menu-sep" role="separator" />}
+              {(hasFiles || hasTaskLink) && <div className="row-menu-sep" role="separator" />}
               <button
                 type="button"
                 role="menuitem"
@@ -241,19 +288,26 @@ export function Versions({
   isAdmin = false,
   currentUserId,
   viewScope = 'all',
+  refreshKey = 0,
+  onReview,
   onPreview,
+  onOpenTask,
   onDeleted,
 }: {
   canWrite: boolean;
   isAdmin?: boolean;
   currentUserId?: number;
   viewScope?: 'all' | 'own';
-  onPreview?: (version: Version) => void;
+  refreshKey?: number;
+  onReview?: (version: Version, list: Version[]) => void;
+  onPreview?: (version: Version, list?: Version[]) => void;
+  onOpenTask?: (taskId: number) => void;
   onDeleted?: () => void;
 }) {
   const [partFilter, setPartFilter] = useState('');
   const [versionFilter, setVersionFilter] = useState('');
   const [filters, setFilters] = useState('');
+  const [reviewFilter, setReviewFilter] = useState<VersionReviewFilter>('all');
   const [includeEval, setIncludeEval] = useState(false);
   const [versions, setVersions] = useState<Version[]>([]);
   const [selected, setSelected] = useState<number[]>([]);
@@ -282,7 +336,7 @@ export function Versions({
       active = false;
       window.clearInterval(timer);
     };
-  }, [filters, includeEval]);
+  }, [filters, includeEval, refreshKey]);
 
   useEffect(() => {
     if (!pendingDelete) return;
@@ -296,7 +350,21 @@ export function Versions({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [pendingDelete, busy]);
 
-  const selectableIds = versions.filter((v) => Object.keys(v.files).length > 0).map((v) => v.id);
+  const reviewCounts = {
+    all: versions.length,
+    pending: versions.filter((v) => !v.library_entry_id).length,
+    issues: versions.filter(versionHasReviewIssues).length,
+    approved: versions.filter((v) => Boolean(v.library_entry_id)).length,
+  };
+
+  const visibleVersions = versions.filter((v) => {
+    if (reviewFilter === 'pending') return !v.library_entry_id;
+    if (reviewFilter === 'issues') return versionHasReviewIssues(v);
+    if (reviewFilter === 'approved') return Boolean(v.library_entry_id);
+    return true;
+  });
+
+  const selectableIds = visibleVersions.filter((v) => Object.keys(v.files).length > 0).map((v) => v.id);
   const allSelected = selectableIds.length > 0 && selectableIds.every((id) => selected.includes(id));
 
   function toggleAll(checked: boolean) {
@@ -317,6 +385,7 @@ export function Versions({
   function resetFilters() {
     setPartFilter('');
     setVersionFilter('');
+    setReviewFilter('all');
     setError('');
     setNotice('');
     setSelected([]);
@@ -370,7 +439,8 @@ export function Versions({
     }
   }
 
-  const hasFilters = Boolean(filters || partFilter.trim() || versionFilter.trim());
+  const hasFilters = Boolean(filters || partFilter.trim() || versionFilter.trim() || reviewFilter !== 'all');
+  const reviewableList = visibleVersions.filter((v) => Boolean(v.files.html));
 
   return (
     <>
@@ -378,7 +448,7 @@ export function Versions({
         <div className="versions-head">
           <div className="versions-head-title">
             <h2>3D 成品结果库</h2>
-            <span className="count num">共 {versions.length} 条</span>
+            <span className="count num">共 {visibleVersions.length} 条</span>
             {viewScope === 'own' && <span className="scope-chip">仅看本人上传</span>}
           </div>
           <form className="versions-inline-filter" onSubmit={applyFilters}>
@@ -421,6 +491,33 @@ export function Versions({
           </form>
         </div>
 
+        <div className="versions-review-bar" role="group" aria-label="审核状态筛选" data-testid="versions-review-filterbar">
+          {(
+            [
+              { key: 'all', label: '全部', count: reviewCounts.all },
+              { key: 'pending', label: '待审核', count: reviewCounts.pending },
+              { key: 'issues', label: '有异常 / 存疑', count: reviewCounts.issues },
+              { key: 'approved', label: '已入标准库', count: reviewCounts.approved },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              className={`versions-review-chip ${reviewFilter === tab.key ? 'is-active' : ''} ${
+                tab.key === 'issues' && tab.count > 0 ? 'has-alert' : ''
+              }`}
+              data-testid={`versions-filter-${tab.key}`}
+              onClick={() => {
+                setReviewFilter(tab.key);
+                setSelected([]);
+              }}
+            >
+              <span>{tab.label}</span>
+              <span className="num">{tab.count}</span>
+            </button>
+          ))}
+        </div>
+
         {notice && (
           <p className="notice" role="status">
             {notice}
@@ -432,7 +529,7 @@ export function Versions({
           </p>
         )}
 
-        {versions.length ? (
+        {visibleVersions.length ? (
           <div className="table-scroll versions-table-wrap">
             <table className="versions-table">
               <thead>
@@ -450,16 +547,30 @@ export function Versions({
                   <th>料号</th>
                   <th>版本 / 修订</th>
                   <th>提交时间</th>
+                  <th>审核与校验</th>
                   <th>状态</th>
                   <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {versions.map((item) => {
+                {visibleVersions.map((item) => {
                   const timeStamp = item.batch_created_at || item.published_at;
                   const isChecked = selected.includes(item.id);
+                  const summary = item.review_summary;
+                  const progress = item.item_review_summary;
+                  const issueCount = summary ? summary.verified_fail + summary.unmatched : 0;
+                  const isRerunning = item.task_state === 'queued' || item.task_state === 'running';
+                  const canOpenReview = Boolean(item.files.html && (onReview || onPreview));
+                  const triggerReview = () => {
+                    if (!item.files.html) return;
+                    if (onReview) {
+                      onReview(item, reviewableList);
+                    } else if (onPreview) {
+                      onPreview(item, reviewableList);
+                    }
+                  };
                   return (
-                    <tr key={item.id} className={isChecked ? 'is-checked-row' : ''}>
+                    <tr key={item.id} className={isChecked ? 'is-checked-row' : ''} data-testid={`version-row-${item.id}`}>
                       <td className="col-check">
                         <input
                           type="checkbox"
@@ -477,9 +588,20 @@ export function Versions({
                       </td>
                       <td>
                         <div className="versions-part-cell">
-                          <strong className="cell-ellipsis mono" title={item.part_number}>
-                            {item.part_number}
-                          </strong>
+                          {canOpenReview ? (
+                            <button
+                              type="button"
+                              className="versions-part-link cell-ellipsis mono"
+                              title={`点击进入审核：${item.part_number}`}
+                              onClick={triggerReview}
+                            >
+                              {item.part_number}
+                            </button>
+                          ) : (
+                            <strong className="cell-ellipsis mono" title={item.part_number}>
+                              {item.part_number}
+                            </strong>
+                          )}
                           {item.is_eval && (
                             <span className="eval-badge" data-testid="eval-badge">
                               评测
@@ -494,12 +616,61 @@ export function Versions({
                         {formatBatchTime(timeStamp)}
                       </td>
                       <td>
+                        <div className="versions-review-cell" data-testid={`version-review-cell-${item.id}`}>
+                          <div className="versions-review-badges">
+                            {item.library_entry_id ? (
+                              <span className="versions-audit-pill is-approved" data-testid={`version-approved-badge-${item.id}`}>
+                                已入标准库 #{item.library_entry_id}
+                              </span>
+                            ) : isRerunning ? (
+                              <span className="versions-audit-pill is-running">修改重跑中</span>
+                            ) : (
+                              <span className="versions-audit-pill is-pending">待审核</span>
+                            )}
+                            {item.has_notes && <span className="versions-audit-pill is-note">含修改说明</span>}
+                          </div>
+                          {summary && (
+                            <div className="versions-review-metrics num">
+                              <span className="is-pass">通过 {summary.verified_pass}</span>
+                              {issueCount > 0 && <span className="is-issue">异常 {issueCount}</span>}
+                              {summary.manual_required > 0 && (
+                                <span className="is-manual">
+                                  原始人工 {summary.manual_required}
+                                  {progress && ` · 已确认 ${progress.manual_confirmed} · 未确认 ${progress.manual_pending + progress.manual_flagged}`}
+                                </span>
+                              )}
+                              {progress && progress.flagged > 0 && <span className="is-issue">已标问题 {progress.flagged}</span>}
+                              {summary.review_status === 'disputed' ? (
+                                <span className="is-issue">双读存疑</span>
+                              ) : summary.review_status === 'consistent' ? (
+                                <span className="is-muted">双读一致</span>
+                              ) : !summary.review_status ? <span className="is-muted">未执行二次盲读</span> : null}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td>
                         <span className={`status ${item.state}`}>{states[item.state] || item.state}</span>
                       </td>
                       <td className="col-actions">
                         <div className="task-actions-cell">
+                          {canOpenReview && (
+                            <button
+                              type="button"
+                              className="btn-sm versions-review-btn"
+                              data-testid={`version-review-btn-${item.id}`}
+                              onClick={triggerReview}
+                            >
+                              {item.library_entry_id ? '复审' : '审核'}
+                            </button>
+                          )}
                           {onPreview && item.files.html && (
-                            <button type="button" className="secondary btn-sm" onClick={() => onPreview(item)}>
+                            <button
+                              type="button"
+                              className="secondary btn-sm"
+                              data-testid={`version-preview-btn-${item.id}`}
+                              onClick={() => onPreview(item, reviewableList)}
+                            >
                               预览 3D
                             </button>
                           )}
@@ -510,6 +681,7 @@ export function Versions({
                             busy={busy}
                             onToggle={() => setOpenMenuId((prev) => (prev === item.id ? null : item.id))}
                             onClose={() => setOpenMenuId(null)}
+                            onOpenTask={onOpenTask}
                             onDelete={() => setPendingDelete(item)}
                           />
                         </div>
