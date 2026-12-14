@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { fileExt, MAX_ATTACHMENTS, MAX_FILE_BYTES, useAttachmentPaste } from './attachments';
 import {
   evaluateReviewerOption,
   resolveReviewerValidationError,
@@ -22,17 +23,11 @@ export type DraftFile = {
   uploadError?: string;
 };
 
-export const MAX_FILE_BYTES = 32 * 1024 * 1024;
-export const MAX_ATTACHMENTS = 5;
+export { fileExt, MAX_ATTACHMENTS, MAX_FILE_BYTES } from './attachments';
 export const MAX_USER_NOTES_LEN = 4000;
 export const MAX_ATTACHMENT_NOTE_LEN = 200;
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp']);
-
-export function fileExt(name: string): string {
-  const idx = name.lastIndexOf('.');
-  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : '';
-}
 
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -125,10 +120,13 @@ export function UploadStudio({
     }
   }, [activeIndex]);
 
-  if (!canWrite) return null;
-
   const safeIndex = drafts.length > 0 ? Math.min(activeIndex, drafts.length - 1) : 0;
   const activeDraft = drafts[safeIndex] ?? null;
+  const attachmentInputRef = useAttachmentPaste(
+    canWrite && activeDraft && !uploadBusy ? (files) => onAddDraftAttachments(safeIndex, files) : null,
+  );
+
+  if (!canWrite) return null;
 
   const oversizeCount = drafts.filter((d) => d.file.size > MAX_FILE_BYTES).length;
   const failedCount = drafts.filter((d) => Boolean(d.uploadError)).length;
@@ -673,11 +671,12 @@ export function UploadStudio({
                       <span>
                         {activeDraft.attachments.length >= MAX_ATTACHMENTS
                           ? `已达上限 ${MAX_ATTACHMENTS} 个补充附件`
-                          : '＋ 拖拽补充资料到此处，或点击选择附件（订购编码表、规格书、实物照、局部放大图等）'}
+                          : '＋ 粘贴、拖拽或点击选择附件（订购编码表、规格书、实物照、局部放大图等）'}
                       </span>
                       <input
                         className="sr-only"
                         type="file"
+                        ref={attachmentInputRef}
                         data-testid="studio-att-input"
                         accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
                         multiple
