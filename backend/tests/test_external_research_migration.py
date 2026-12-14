@@ -75,6 +75,14 @@ def test_018_external_research_migration_idempotent_and_downgrade():
         try:
             _alembic(backend_dir, tmp_db, "upgrade", "017_approved_library")
             _alembic(backend_dir, tmp_db, "upgrade", "018_external_research")
+            _alembic(backend_dir, tmp_db, "upgrade", "019_version_item_review")
+            with tmp_eng.connect() as conn:
+                assert {"version_id", "item_id", "decision", "reviewed_by", "reviewed_at", "note", "revision_token"} <= _table_columns(conn, tmp_db, "version_item_review")
+                assert conn.execute(text("SELECT COUNT(*) FROM version_item_review")).scalar() == 0
+            _alembic(backend_dir, tmp_db, "downgrade", "018_external_research")
+            with tmp_eng.connect() as conn:
+                assert not _table_exists(conn, tmp_db, "version_item_review")
+                assert _table_exists(conn, tmp_db, "external_evidence_cache")
             # Re-running upgrade to head must remain idempotent
             _alembic(backend_dir, tmp_db, "upgrade", "head")
 

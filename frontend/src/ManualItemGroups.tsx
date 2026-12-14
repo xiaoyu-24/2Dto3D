@@ -6,16 +6,21 @@ import {
   MANUAL_CATEGORY_META,
   needsHumanJudgment,
   partitionReviewItems,
+  reviewGuidance,
+  filterReviewItems,
+  REVIEW_FILTERS,
+  type ItemReview,
+  type ItemReviews,
+  type ReviewFilterMode,
   resolveItemPartIds,
   resolveManualCategory,
   VERIFY_STATUS_META,
   type IndependentVerifyItem,
 } from './reviewLinkage';
 
-export type ReviewFilterMode = 'all' | 'judgment' | 'issues' | 'manual' | 'pass';
-
 type DetailVerifyItemsViewProps = {
   items: IndependentVerifyItem[];
+  reviews?: ItemReviews;
   hasImages: boolean;
   hasHtml: boolean;
   changedItemIds?: string[];
@@ -30,6 +35,7 @@ function renderDetailRows(
     hasHtml: boolean;
     showCategoryTag?: boolean;
     changedItemIdSet?: Set<string>;
+    reviews: ItemReviews;
     onLocate: (item: IndependentVerifyItem) => void;
     onLink3D: (item: IndependentVerifyItem) => void;
   },
@@ -39,7 +45,8 @@ function renderDetailRows(
     const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
     const isL2Changed = Boolean(opts.changedItemIdSet?.has(it.id));
     const targetTxt = Array.isArray(it.of) ? it.of.join(', ') : (it.of || '无可靠零件对应');
-    const reasonText = (it.detail || it.reason || '').trim();
+    const reasonText = reviewGuidance(it);
+    const review = opts.reviews[it.id];
     const confLabel =
       srcMeta.kind === 'user_supplied'
         ? it.ref === 'notes'
@@ -59,7 +66,7 @@ function renderDetailRows(
       >
         <td>
           <code className="mono">{it.id}</code> <strong>{it.desc}</strong>
-          {isL2Changed && <span className="library-diff-tag">L2 变化</span>}
+          {isL2Changed && <span className="library-diff-tag">改版变化</span>}
           {it.shadow && <span className="manual-shadow-pill">观测</span>}
           {opts.showCategoryTag && catMeta && (
             <span className={`manual-cat-pill ${catMeta.cls}`}>{catMeta.label}</span>
@@ -79,6 +86,7 @@ function renderDetailRows(
         <td>
           <div className="detail-iv-status">
             <span className={`status ${st.statusCls}`}>{st.label}</span>
+            {review?.decision && <strong>{review.decision === 'confirmed' ? '已人工确认' : '已标问题'} · {review.reviewed_by_login}</strong>}
             {reasonText && <span className="detail-iv-reason">{reasonText}</span>}
           </div>
         </td>
@@ -112,6 +120,7 @@ function renderDetailRows(
 
 function DetailTable({
   rows,
+  reviews,
   hasImages,
   hasHtml,
   showCategoryTag,
@@ -120,6 +129,7 @@ function DetailTable({
   onLink3D,
 }: {
   rows: IndependentVerifyItem[];
+  reviews: ItemReviews;
   hasImages: boolean;
   hasHtml: boolean;
   showCategoryTag?: boolean;
@@ -143,7 +153,7 @@ function DetailTable({
           </tr>
         </thead>
         <tbody>
-          {renderDetailRows(rows, { hasImages, hasHtml, showCategoryTag, changedItemIdSet, onLocate, onLink3D })}
+          {renderDetailRows(rows, { reviews, hasImages, hasHtml, showCategoryTag, changedItemIdSet, onLocate, onLink3D })}
         </tbody>
       </table>
     </div>
@@ -152,6 +162,7 @@ function DetailTable({
 
 export function DetailVerifyItemsView({
   items,
+  reviews = {},
   hasImages,
   hasHtml,
   changedItemIds,
@@ -165,27 +176,7 @@ export function DetailVerifyItemsView({
   const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
   const changedItemIdSet = useMemo(() => new Set(changedItemIds || []), [changedItemIds]);
 
-  const stats = useMemo(() => {
-    let issues = 0;
-    let manual = 0;
-    let pass = 0;
-    let judgment = 0;
-    for (const it of items) {
-      if (it.status === 'verified_fail' || it.status === 'unmatched') issues += 1;
-      if (it.status === 'manual_required') manual += 1;
-      if (it.status === 'verified_pass') pass += 1;
-      if (needsHumanJudgment(it)) judgment += 1;
-    }
-    return { issues, manual, pass, judgment };
-  }, [items]);
-
-  const filtered = useMemo(() => {
-    if (filter === 'all') return items;
-    if (filter === 'judgment') return items.filter(needsHumanJudgment);
-    if (filter === 'issues') return items.filter((it) => it.status === 'verified_fail' || it.status === 'unmatched');
-    if (filter === 'manual') return items.filter((it) => it.status === 'manual_required');
-    return items.filter((it) => it.status === 'verified_pass');
-  }, [items, filter]);
+  const filtered = filterReviewItems(items, filter, reviews);
 
   const groups = useMemo(() => partitionReviewItems(filtered), [filtered]);
   const hasManualGroups =
@@ -197,46 +188,20 @@ export function DetailVerifyItemsView({
   return (
     <div className="detail-iv-grouped" data-testid="detail-iv-grouped">
       <div className="detail-iv-filterbar" role="group" aria-label="校验项筛选">
-        <button
-          type="button"
-          className={`detail-filter-chip ${filter === 'all' ? 'is-active' : ''}`}
-          data-testid="detail-filter-all"
-          onClick={() => setFilter('all')}
-        >
-          全部 ({items.length})
-        </button>
-        <button
-          type="button"
-          className={`detail-filter-chip ${filter === 'judgment' ? 'is-active' : ''}`}
-          data-testid="detail-filter-judgment"
-          onClick={() => setFilter('judgment')}
-        >
-          只看需要我判断的 ({stats.judgment})
-        </button>
-        <button
-          type="button"
-          className={`detail-filter-chip ${filter === 'issues' ? 'is-active' : ''}`}
-          data-testid="detail-filter-issues"
-          onClick={() => setFilter('issues')}
-        >
-          异常 ({stats.issues})
-        </button>
-        <button
-          type="button"
-          className={`detail-filter-chip ${filter === 'manual' ? 'is-active' : ''}`}
-          data-testid="detail-filter-manual"
-          onClick={() => setFilter('manual')}
-        >
-          人工 ({stats.manual})
-        </button>
-        <button
-          type="button"
-          className={`detail-filter-chip ${filter === 'pass' ? 'is-active' : ''}`}
-          data-testid="detail-filter-pass"
-          onClick={() => setFilter('pass')}
-        >
-          通过 ({stats.pass})
-        </button>
+        {REVIEW_FILTERS.map(([mode, label]) => (
+          <button key={mode} type="button" className={`detail-filter-chip ${filter === mode ? 'is-active' : ''}`}
+            data-testid={`detail-filter-${mode}`} aria-pressed={filter === mode}
+            onClick={() => {
+              setFilter(mode);
+              const expand = ['judgment', 'confirmed', 'flagged'].includes(mode);
+              setGeometryOpen(true);
+              setWiringOtherOpen(true);
+              setPcbRefOpen(expand);
+              setNonGeometryOpen(expand);
+            }}>
+            {label} ({filterReviewItems(items, mode, reviews).length})
+          </button>
+        ))}
       </div>
 
       {filtered.length === 0 ? (
@@ -254,6 +219,7 @@ export function DetailVerifyItemsView({
               )}
               <DetailTable
                 rows={groups.autoItems}
+                reviews={reviews}
                 hasImages={hasImages}
                 hasHtml={hasHtml}
                 changedItemIdSet={changedItemIdSet}
@@ -280,6 +246,7 @@ export function DetailVerifyItemsView({
                 <div data-testid="manual-group-geometry-body">
                   <DetailTable
                     rows={groups.geometryManual}
+                    reviews={reviews}
                     hasImages={hasImages}
                     hasHtml={hasHtml}
                     changedItemIdSet={changedItemIdSet}
@@ -307,6 +274,7 @@ export function DetailVerifyItemsView({
                 <div data-testid="manual-group-wiring-other-body">
                   <DetailTable
                     rows={groups.wiringOtherManual}
+                    reviews={reviews}
                     hasImages={hasImages}
                     hasHtml={hasHtml}
                     showCategoryTag
@@ -338,6 +306,7 @@ export function DetailVerifyItemsView({
                 <div data-testid="manual-group-pcb-reference-body">
                   <DetailTable
                     rows={groups.pcbReferenceManual}
+                    reviews={reviews}
                     hasImages={hasImages}
                     hasHtml={hasHtml}
                     changedItemIdSet={changedItemIdSet}
@@ -368,6 +337,7 @@ export function DetailVerifyItemsView({
                 <div data-testid="manual-group-non-geometry-body">
                   <DetailTable
                     rows={groups.nonGeometryManual}
+                    reviews={reviews}
                     hasImages={hasImages}
                     hasHtml={hasHtml}
                     showCategoryTag
@@ -390,6 +360,11 @@ type PreviewGroupedRowsProps = {
   availablePartIds: string[];
   selectedItemId: string | null;
   onSelect: (item: IndependentVerifyItem) => void;
+  canWrite?: boolean;
+  reviews: ItemReviews;
+  busyItems: Set<string>;
+  expandAll: boolean;
+  onDecision: (item: IndependentVerifyItem, decision: ItemReview['decision'] | null) => void;
 };
 
 export function PreviewGroupedRows({
@@ -397,11 +372,16 @@ export function PreviewGroupedRows({
   availablePartIds,
   selectedItemId,
   onSelect,
+  canWrite = false,
+  reviews,
+  busyItems,
+  expandAll,
+  onDecision,
 }: PreviewGroupedRowsProps) {
   const [geometryOpen, setGeometryOpen] = useState(true);
   const [wiringOtherOpen, setWiringOtherOpen] = useState(true);
-  const [pcbRefOpen, setPcbRefOpen] = useState(false);
-  const [nonGeometryOpen, setNonGeometryOpen] = useState(false);
+  const [pcbRefOpen, setPcbRefOpen] = useState(expandAll);
+  const [nonGeometryOpen, setNonGeometryOpen] = useState(expandAll);
 
   const groups = useMemo(() => partitionReviewItems(items), [items]);
 
@@ -414,7 +394,12 @@ export function PreviewGroupedRows({
     const srcMeta = getSourceBadgeMeta(it.source, it.rule_version);
     const resolved = resolveItemPartIds(it, availablePartIds);
     const isSelected = selectedItemId === it.id;
-    const reasonText = (it.detail || it.reason || '').trim();
+    const reasonText = reviewGuidance(it);
+    const review = reviews[it.id];
+    const flagged = review?.decision === 'flagged';
+    const confirmed = review?.decision === 'confirmed';
+    const busy = busyItems.has(it.id);
+    const requiresReview = needsHumanJudgment(it);
     const partDisplay =
       resolved.kind === 'parts'
         ? resolved.partIds.join(', ')
@@ -430,11 +415,12 @@ export function PreviewGroupedRows({
         key={it.id}
         data-testid={`review-item-row-${it.id}`}
         tabIndex={0}
-        className={`preview-review-row ${isSelected ? 'is-selected' : ''} ${
+        className={`preview-review-row ${isSelected ? 'is-selected' : ''} ${flagged ? 'is-flagged' : ''} ${
           it.status === 'verified_fail' || it.status === 'unmatched' ? 'is-issue' : ''
         }`}
         onClick={() => onSelect(it)}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             onSelect(it);
@@ -465,17 +451,35 @@ export function PreviewGroupedRows({
             {srcMeta.label}
           </span>
         </td>
-        <td className="mono num">{formatExpectedWithTol(it.expected, it.tol)}</td>
-        <td className="mono num">
-          {it.measured !== null && it.measured !== undefined ? formatNum(it.measured) : '—'}
-        </td>
         <td className={resolved.kind === 'none' ? 'preview-unmapped-part' : 'mono'}>
           {partDisplay}
         </td>
+        <td className="mono num">{formatExpectedWithTol(it.expected, it.tol)}</td>
+        <td className="mono num">{it.measured == null ? '—' : formatNum(it.measured)}</td>
+        <td><span className={`preview-check-pill ${st.pillCls}`}>{it.status === 'manual_required' ? '需人工核对' : st.label}</span></td>
+        <td className={`preview-reason-text ${requiresReview ? 'needs-review' : ''}`}>{reasonText || '—'}</td>
         <td>
-          <div className="preview-status-cell">
-            <span className={`preview-check-pill ${st.pillCls}`}>{st.label}</span>
-            {reasonText && <span className="preview-reason-text">{reasonText}</span>}
+          <div className="preview-status-cell" aria-busy={busy}>
+            {review?.decision ? (
+              <span className={confirmed ? 'review-confirmed' : 'review-flagged'} title={`${new Date(review.reviewed_at).toLocaleString('zh-CN')} ${review.note || ''}`}>
+                {confirmed ? '已人工确认' : '已标问题'} · {review.reviewed_by_login}
+              </span>
+            ) : requiresReview && <span className="review-pending">待确认</span>}
+            {canWrite && it.id && (
+              <div className="preview-status-row" onClick={(e) => e.stopPropagation()}>
+                {requiresReview && <button type="button" disabled={busy} className="preview-confirm-btn"
+                  data-testid={`review-confirm-item-${it.id}`} aria-pressed={confirmed}
+                  onClick={() => onDecision(it, confirmed ? null : 'confirmed')}>
+                  {confirmed ? '撤销确认' : '确认无误'}
+                </button>}
+                <button type="button" disabled={busy} aria-pressed={flagged}
+                  className={`preview-flag-btn ${flagged ? 'is-flagged' : ''}`}
+                  data-testid={`review-flag-item-${it.id}`} title={flagged ? '取消标记' : '加入修改意见'}
+                  onClick={() => onDecision(it, flagged ? null : 'flagged')}>
+                  {flagged ? '已标问题' : '标为问题'}
+                </button>
+              </div>
+            )}
           </div>
         </td>
       </tr>
@@ -485,7 +489,7 @@ export function PreviewGroupedRows({
   if (items.length === 0) {
     return (
       <tr>
-        <td colSpan={6} style={{ textAlign: 'center', color: '#9fb0c7', padding: '12px' }}>
+        <td colSpan={8} style={{ textAlign: 'center', color: '#9fb0c7', padding: '12px' }}>
           当前筛选条件下无检查项。
         </td>
       </tr>
@@ -499,7 +503,7 @@ export function PreviewGroupedRows({
       {groups.geometryManual.length > 0 && (
         <>
           <tr className="preview-group-row is-geometry">
-            <td colSpan={6}>
+            <td colSpan={8}>
               <button
                 type="button"
                 className="preview-group-toggle"
@@ -519,7 +523,7 @@ export function PreviewGroupedRows({
       {groups.wiringOtherManual.length > 0 && (
         <>
           <tr className="preview-group-row">
-            <td colSpan={6}>
+            <td colSpan={8}>
               <button
                 type="button"
                 className="preview-group-toggle"
@@ -539,7 +543,7 @@ export function PreviewGroupedRows({
       {groups.pcbReferenceManual.length > 0 && (
         <>
           <tr className="preview-group-row is-non-geometry">
-            <td colSpan={6}>
+            <td colSpan={8}>
               <button
                 type="button"
                 className="preview-group-toggle"
@@ -560,7 +564,7 @@ export function PreviewGroupedRows({
       {groups.nonGeometryManual.length > 0 && (
         <>
           <tr className="preview-group-row is-non-geometry">
-            <td colSpan={6}>
+            <td colSpan={8}>
               <button
                 type="button"
                 className="preview-group-toggle"

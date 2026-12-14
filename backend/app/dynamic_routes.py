@@ -8,6 +8,7 @@ from sqlalchemy import text
 from app.auth import current_user, require_owner_if_own, require_workspace_access
 from app.db import engine, one, rows
 from app.external_research import summarize_external_research_for_api
+from app.item_reviews import load_item_reviews, revision_token
 from app.library import (
     compute_reading_spec_diff,
     extract_drawing_version,
@@ -97,6 +98,7 @@ def dynamic_detail(task_id: int, user: User):
         ext_snapshot = json.loads(ext_raw) if ext_raw else None
         attachments = [serialize_attachment(a) for a in load_task_attachments(conn, task_id)]
         ver = one(conn, VERSION_SELECT + " WHERE v.task_id=:task", task=task_id)
+        reviews = load_item_reviews(conn, {ver["id"]: revision_token(ver)})[ver["id"]] if ver else {}
         lib_entry = get_active_library_entry_for_task(conn, task_id)
 
     modeling_name = row["model_name"] or row["mp_model_name"]
@@ -148,6 +150,7 @@ def dynamic_detail(task_id: int, user: User):
         "answered_at": row["answered_at"].isoformat(timespec="seconds") + "Z" if row["answered_at"] else None,
         "usage": json.loads(row["usage_json"]) if row["usage_json"] else None,
         "validation": validation,
+        "item_reviews": reviews,
         "reading_version": int(row.get("reading_version") or 0),
         "reading_spec": reading_spec,
         "review_diff": review_diff,

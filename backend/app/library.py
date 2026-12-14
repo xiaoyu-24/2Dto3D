@@ -1446,12 +1446,14 @@ def get_active_library_entry_for_task(conn, task_id: int) -> dict[str, Any] | No
 
 def build_approval_preview(conn, task_id: int) -> dict[str, Any]:
     from fastapi import HTTPException
+    from app.item_reviews import load_item_reviews, review_summary, revision_token
 
     task = _one(
         conn,
         """SELECT t.id AS task_id, t.state AS task_state, s.sha AS drawing_sha, s.filename,
                   r.part_number, r.title, r.reading_sha, r.review_diff_sha, r.validation_sha, r.job_code_sha,
-                  v.id AS version_id, v.state AS version_state, v.published_at
+                  v.id AS version_id, v.state AS version_state, v.published_at,
+                  v.version, v.geometry_revision, v.geometry_sha, v.checklist_sha
            FROM product_task t
            JOIN source_file s ON s.id = t.source_id
            JOIN dynamic_run r ON r.task_id = t.id
@@ -1465,6 +1467,8 @@ def build_approval_preview(conn, task_id: int) -> dict[str, Any]:
     review_diff = _read_json_blob(conn, task.get("review_diff_sha"))
     validation = _read_json_blob(conn, task.get("validation_sha"))
     warnings = count_review_warnings(validation, reading_spec, review_diff)
+    vid = task["version_id"]
+    reviews = load_item_reviews(conn, {vid: revision_token(task)})[vid] if vid else {}
     rules = list_series_rules(conn)
     pn = normalize_part_number(task.get("part_number"))
     suggested_series = derive_series_key(pn, reading_spec=reading_spec, review_diff=review_diff, rules=rules) if pn else None
@@ -1511,6 +1515,7 @@ def build_approval_preview(conn, task_id: int) -> dict[str, Any]:
         "suggested_drawing_version": suggested_version,
         "suggested_series_key": suggested_series,
         "manual_required_count": warnings["manual_required"],
+        "item_review_summary": review_summary((validation or {}).get("independent_verification"), reviews),
         "unconfirmed_conflict_count": warnings["unconfirmed_conflicts"],
         "is_holdout": is_holdout,
         "can_approve": block_reason is None,

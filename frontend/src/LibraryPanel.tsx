@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   approveTaskToLibrary,
   createLibrarySeriesRule,
@@ -34,6 +34,12 @@ function fmtTime(iso: string | null | undefined): string {
   return iso.replace('T', ' ').replace('Z', '').slice(0, 16);
 }
 
+const REUSE_MODE_TEXT: Record<string, string> = {
+  l1: '直接复用（同图同料号）',
+  l2: '同料号改版复用',
+  l3: '同系列结构参考',
+};
+
 export function LibraryReuseBadge({
   libraryMode,
   libraryRefs,
@@ -50,9 +56,9 @@ export function LibraryReuseBadge({
         className="library-reuse-pill is-l1"
         data-testid="library-reuse-badge"
         data-library-mode="l1"
-        title={first ? `L1 精确复用正式库条目 #${first.id}（0 模型调用）` : 'L1 精确复用正式库'}
+        title={first ? `同图同料号直接复用标准成品 #${first.id}（0 模型调用）` : '直接复用标准库成品'}
       >
-        L1 复用{first ? ` #${first.id}` : ''}
+        直接复用{first ? ` #${first.id}` : ''}
       </span>
     );
   }
@@ -64,9 +70,9 @@ export function LibraryReuseBadge({
         className="library-reuse-pill is-l2"
         data-testid="library-reuse-badge"
         data-library-mode="l2"
-        title={first ? `L2 基于正式库 #${first.id} 旧脚本修改（变化 ${diffCount} 项）` : 'L2 基于正式库修改'}
+        title={first ? `基于标准库 #${first.id} 旧版改建（变化 ${diffCount} 项）` : '基于标准库旧版改建'}
       >
-        L2 基于 {first ? `#${first.id}` : '正式库'} 修改{diffCount > 0 ? ` (${diffCount}项变化)` : ''}
+        基于 {first ? `#${first.id}` : '标准库'} 改版{diffCount > 0 ? ` (${diffCount}项变化)` : ''}
       </span>
     );
   }
@@ -77,9 +83,9 @@ export function LibraryReuseBadge({
         className="library-reuse-pill is-l3"
         data-testid="library-reuse-badge"
         data-library-mode="l3"
-        title={`L3 同系列参考：${ids || '正式库'}`}
+        title={`参考同系列标准成品内部结构：${ids || '标准库'}`}
       >
-        L3 参考 {ids || '同系列'}
+        参考同系列 {ids || '结构'}
       </span>
     );
   }
@@ -131,7 +137,7 @@ export function ApproveLibraryModal({
     e.preventDefault();
     if (!preview || !preview.can_approve) return;
     if (preview.existing_active_entry && !replaceExisting) {
-      setError('请先勾选「确认替换旧条目」');
+      setError('请先勾选「确认更新旧版标准成品」');
       return;
     }
     setSubmitting(true);
@@ -145,7 +151,7 @@ export function ApproveLibraryModal({
       });
       onApproved(entry);
     } catch (err) {
-      setError((err as Error).message || '纳入正式库失败');
+      setError((err as Error).message || '纳入标准库失败');
     } finally {
       setSubmitting(false);
     }
@@ -166,7 +172,7 @@ export function ApproveLibraryModal({
         aria-modal="true"
         aria-labelledby="approve-library-title"
       >
-        <h3 id="approve-library-title">审核通过，纳入正式库</h3>
+        <h3 id="approve-library-title">审核通过，纳入标准库</h3>
         {loading ? (
           <p className="muted">正在检查任务入库条件…</p>
         ) : !preview ? (
@@ -179,8 +185,8 @@ export function ApproveLibraryModal({
               <span>
                 料号 <code className="mono">{preview.part_number || '缺失'}</code>
               </span>
-              <span>
-                原图 SHA <code className="mono">{preview.drawing_sha256.slice(0, 12)}…</code>
+              <span title={`原图 SHA-256：${preview.drawing_sha256}`}>
+                图纸编号 <code className="mono">{preview.drawing_sha256.slice(0, 12)}…</code>
               </span>
             </div>
 
@@ -190,10 +196,21 @@ export function ApproveLibraryModal({
               </p>
             ) : (
               <>
-                <div className="library-warning-box" data-testid="approve-warning-box">
-                  仍有 <strong>{preview.manual_required_count}</strong> 项需人工核对、
-                  <strong>{preview.unconfirmed_conflict_count}</strong> 项未确认分歧，确认已核对？
+                <div data-testid="approve-review-progress">
+                  原始人工 {preview.manual_required_count} 项 · 已人工确认 {preview.item_review_summary?.manual_confirmed ?? 0} 项
+                  {' · '}未确认 {preview.manual_required_count - (preview.item_review_summary?.manual_confirmed ?? 0)} 项
                 </div>
+                {Boolean((preview.item_review_summary?.pending ?? preview.manual_required_count) ||
+                  preview.item_review_summary?.flagged || preview.unconfirmed_conflict_count) && (
+                  <div className="library-warning-box" data-testid="approve-warning-box">
+                    {[
+                      (preview.item_review_summary?.pending ?? preview.manual_required_count) > 0 &&
+                        `待判断 ${preview.item_review_summary?.pending ?? preview.manual_required_count} 项`,
+                      Boolean(preview.item_review_summary?.flagged) && `已标问题 ${preview.item_review_summary?.flagged} 项`,
+                      preview.unconfirmed_conflict_count > 0 && `未确认分歧 ${preview.unconfirmed_conflict_count} 项`,
+                    ].filter(Boolean).join(' · ')}。请核对后再入库。
+                  </div>
+                )}
 
                 {preview.existing_active_entry && (
                   <label className="delete-option-box is-danger" data-testid="approve-replace-box">
@@ -204,8 +221,8 @@ export function ApproveLibraryModal({
                       onChange={(e) => setReplaceExisting(e.target.checked)}
                     />
                     <span>
-                      同料号与同原图已存在生效条目 #{preview.existing_active_entry.id}（审核人{' '}
-                      {preview.existing_active_entry.approved_by_login}），确认替换旧条目（旧条目将自动撤回）
+                      该料号与图纸已有使用中的标准成品 #{preview.existing_active_entry.id}（审核人{' '}
+                      {preview.existing_active_entry.approved_by_login}），确认用本次结果更新（旧版将自动停用）
                     </span>
                   </label>
                 )}
@@ -224,12 +241,12 @@ export function ApproveLibraryModal({
                 </label>
 
                 <label>
-                  系列键（自动推导，可修改；留空则仅参与 L1/L2）
+                  所属系列（自动识别，可修改；留空则仅匹配同料号）
                   <input
                     type="text"
                     data-testid="approve-series-key"
                     maxLength={160}
-                    placeholder="例如 WLDCF9-03X110059"
+                    placeholder="例如 M8-CONNECTOR 或 WLDCF9-03"
                     value={seriesKey}
                     disabled={submitting}
                     onChange={(e) => setSeriesKey(e.target.value)}
@@ -237,7 +254,7 @@ export function ApproveLibraryModal({
                 </label>
 
                 <label>
-                  审核备注（可选，写入纠正日志）
+                  审核备注（可选）
                   <textarea
                     rows={3}
                     data-testid="approve-note"
@@ -266,7 +283,7 @@ export function ApproveLibraryModal({
                 data-testid="approve-library-submit"
                 disabled={submitting || !preview.can_approve || (Boolean(preview.existing_active_entry) && !replaceExisting)}
               >
-                {submitting ? '正在入库…' : preview.existing_active_entry ? '确认替换并入库' : '确认纳入正式库'}
+                {submitting ? '正在入库…' : preview.existing_active_entry ? '确认更新并入库' : '确认纳入标准库'}
               </button>
             </div>
           </form>
@@ -305,7 +322,7 @@ export function SeriesRulesCard() {
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
     if (!pattern.trim() || !seriesKey.trim()) {
-      setError('请填写料号正则与系列键');
+      setError('请填写料号匹配规则与所属系列名称');
       return;
     }
     setBusy(true);
@@ -348,12 +365,12 @@ export function SeriesRulesCard() {
     <section className="card library-series-card" data-testid="series-rules-card">
       <div className="section-title">
         <div>
-          <h2>正式库系列规则</h2>
+          <h2>标准库 · 产品系列归类规则</h2>
         </div>
         <span className="count num">{rules.length} 条</span>
       </div>
       <p className="muted" style={{ marginTop: 0 }}>
-        当图纸本身不含通配料号模板时，按顺序用下方正则表达式推导系列键，用于 L3 同系列结构参考。
+        自动将同系列的不同料号归为一组，后续新图纸建模时可参考同系列已审核成品的内部结构。
       </p>
 
       {notice && (
@@ -371,7 +388,7 @@ export function SeriesRulesCard() {
         <input
           type="text"
           data-testid="series-rule-pattern"
-          placeholder="料号正则（例如 ^WLDCF9-03）"
+          placeholder="料号匹配规则（正则，如 ^WLDCF9-03）"
           value={pattern}
           disabled={busy}
           maxLength={160}
@@ -380,7 +397,7 @@ export function SeriesRulesCard() {
         <input
           type="text"
           data-testid="series-rule-key"
-          placeholder="系列键（例如 WLDCF9-03）"
+          placeholder="归入系列名称（例如 WLDCF9-03）"
           value={seriesKey}
           disabled={busy}
           maxLength={160}
@@ -410,8 +427,8 @@ export function SeriesRulesCard() {
             <thead>
               <tr>
                 <th>ID</th>
-                <th>料号正则</th>
-                <th>系列键</th>
+                <th>料号匹配规则</th>
+                <th>所属系列</th>
                 <th>备注</th>
                 <th>创建人</th>
                 <th>操作</th>
@@ -460,8 +477,10 @@ export function LibraryPanel({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'revoked'>('active');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [expandedId, setExpandedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<LibraryEntryDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailReqRef = useRef(0);
   const [revokeTarget, setRevokeTarget] = useState<LibraryEntry | null>(null);
   const [revokeReason, setRevokeReason] = useState('');
   const [revokeBusy, setRevokeBusy] = useState(false);
@@ -477,7 +496,7 @@ export function LibraryPanel({
       });
       setEntries(list);
     } catch (err) {
-      setError((err as Error).message || '加载正式库失败');
+      setError((err as Error).message || '加载标准库失败');
     } finally {
       setLoading(false);
     }
@@ -487,16 +506,32 @@ export function LibraryPanel({
     void load();
   }, [load]);
 
-  async function openDetail(entryId: number) {
+  async function toggleDetail(entryId: number) {
+    if (expandedId === entryId) {
+      detailReqRef.current += 1;
+      setExpandedId(null);
+      setDetail(null);
+      setDetailLoading(false);
+      return;
+    }
+    const reqId = ++detailReqRef.current;
+    setExpandedId(entryId);
+    setDetail(null);
     setDetailLoading(true);
     setError('');
     try {
       const d = await getLibraryEntryDetail(entryId);
-      setDetail(d);
+      if (detailReqRef.current === reqId) {
+        setDetail(d);
+      }
     } catch (err) {
-      setError((err as Error).message || '加载条目详情失败');
+      if (detailReqRef.current === reqId) {
+        setError((err as Error).message || '加载使用记录失败');
+      }
     } finally {
-      setDetailLoading(false);
+      if (detailReqRef.current === reqId) {
+        setDetailLoading(false);
+      }
     }
   }
 
@@ -504,14 +539,14 @@ export function LibraryPanel({
     e.preventDefault();
     if (!revokeTarget) return;
     if (!revokeReason.trim()) {
-      setError('请填写撤回原因');
+      setError('请填写停用原因');
       return;
     }
     setRevokeBusy(true);
     setError('');
     try {
       const updated = await revokeLibraryEntry(revokeTarget.id, revokeReason.trim());
-      setNotice(`已撤回正式库条目 #${updated.id}（${updated.part_number}）。`);
+      setNotice(`已停用标准成品 #${updated.id}（${updated.part_number}）。`);
       setRevokeTarget(null);
       setRevokeReason('');
       if (detail?.id === updated.id) {
@@ -519,7 +554,7 @@ export function LibraryPanel({
       }
       await load();
     } catch (err) {
-      setError((err as Error).message || '撤回失败');
+      setError((err as Error).message || '停用失败');
     } finally {
       setRevokeBusy(false);
     }
@@ -530,7 +565,10 @@ export function LibraryPanel({
       <section className="card">
         <div className="section-title">
           <div>
-            <h2>经审核正式库</h2>
+            <h2>标准库</h2>
+            <p className="muted" style={{ margin: '4px 0 0' }}>
+              存放已审核通过的标准成品；新上传相同或同系列图纸时，系统会自动复用或参考。
+            </p>
           </div>
           <span className="count num">{entries.length} 条</span>
         </div>
@@ -539,14 +577,14 @@ export function LibraryPanel({
           <input
             type="search"
             data-testid="library-search"
-            placeholder="搜索料号、系列键或文件名"
+            placeholder="搜索料号、所属系列或文件名"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
           <input
             type="text"
             data-testid="library-series-filter"
-            placeholder="按系列键筛选"
+            placeholder="按所属系列筛选"
             value={seriesFilter}
             onChange={(e) => setSeriesFilter(e.target.value)}
           />
@@ -556,9 +594,9 @@ export function LibraryPanel({
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'revoked')}
           >
-            <option value="active">仅生效中</option>
-            <option value="revoked">已撤回</option>
-            <option value="all">全部状态</option>
+            <option value="active">使用中</option>
+            <option value="revoked">已停用</option>
+            <option value="all">全部</option>
           </select>
           <button type="button" className="secondary btn-sm" onClick={() => void load()}>
             刷新
@@ -577,157 +615,186 @@ export function LibraryPanel({
         )}
 
         {loading ? (
-          <p className="muted">正在加载正式库条目…</p>
+          <p className="muted">正在加载标准库成品…</p>
         ) : entries.length === 0 ? (
           <p className="muted" data-testid="library-empty">
-            暂无符合条件的正式库条目。
+            暂无符合条件的标准库成品。
           </p>
         ) : (
           <div className="table-scroll">
             <table className="val-table" data-testid="library-table">
               <thead>
                 <tr>
-                  <th>条目</th>
+                  <th>编号</th>
                   <th>料号</th>
-                  <th>系列键</th>
+                  <th>所属系列</th>
                   <th>版次</th>
                   <th>状态</th>
                   <th>审核人 / 时间</th>
-                  <th>备注 / 撤回原因</th>
+                  <th>备注 / 停用原因</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                {entries.map((entry) => (
-                  <tr key={entry.id} data-testid={`library-row-${entry.id}`}>
-                    <td className="mono">#{entry.id}</td>
-                    <td>
-                      <strong className="mono">{entry.part_number}</strong>
-                      {entry.filename && <div className="muted small-text">{entry.filename}</div>}
-                    </td>
-                    <td className="mono">{entry.series_key || '—'}</td>
-                    <td className="mono">{entry.drawing_version || '—'}</td>
-                    <td>
-                      <span className={`status ${entry.status === 'active' ? 'published' : 'failed'}`}>
-                        {entry.status === 'active' ? '生效中' : '已撤回'}
-                      </span>
-                    </td>
-                    <td>
-                      <div>{entry.approved_by_login || `#${entry.approved_by}`}</div>
-                      <div className="muted small-text mono">{fmtTime(entry.approved_at)}</div>
-                    </td>
-                    <td>
-                      {entry.status === 'revoked'
-                        ? `撤回：${entry.revoke_reason || '—'}`
-                        : entry.approval_note || '—'}
-                    </td>
-                    <td>
-                      <div className="library-row-actions">
-                        <button
-                          type="button"
-                          className="secondary btn-sm"
-                          data-testid={`library-detail-btn-${entry.id}`}
-                          onClick={() => void openDetail(entry.id)}
-                        >
-                          引用任务
-                        </button>
-                        {canWrite && entry.status === 'active' && (
-                          <button
-                            type="button"
-                            className="danger btn-sm"
-                            data-testid={`library-revoke-btn-${entry.id}`}
-                            onClick={() => {
-                              setRevokeTarget(entry);
-                              setRevokeReason('');
-                            }}
-                          >
-                            撤回
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {entries.map((entry) => {
+                  const isExpanded = expandedId === entry.id;
+                  const entryDetail = detail?.id === entry.id ? detail : null;
+                  return (
+                    <Fragment key={entry.id}>
+                      <tr
+                        data-testid={`library-row-${entry.id}`}
+                        className={isExpanded ? 'library-row-expanded' : ''}
+                      >
+                        <td className="mono">#{entry.id}</td>
+                        <td>
+                          <strong className="mono">{entry.part_number}</strong>
+                          {entry.filename && <div className="muted small-text">{entry.filename}</div>}
+                        </td>
+                        <td className="mono">{entry.series_key || '—'}</td>
+                        <td className="mono">{entry.drawing_version || '—'}</td>
+                        <td>
+                          <span className={`status ${entry.status === 'active' ? 'published' : 'failed'}`}>
+                            {entry.status === 'active' ? '使用中' : '已停用'}
+                          </span>
+                        </td>
+                        <td>
+                          <div>{entry.approved_by_login || `#${entry.approved_by}`}</div>
+                          <div className="muted small-text mono">{fmtTime(entry.approved_at)}</div>
+                        </td>
+                        <td>
+                          {entry.status === 'revoked'
+                            ? `停用：${entry.revoke_reason || '—'}`
+                            : entry.approval_note || '—'}
+                        </td>
+                        <td>
+                          <div className="library-row-actions">
+                            <button
+                              type="button"
+                              className={`${isExpanded ? '' : 'secondary '}btn-sm`}
+                              data-testid={`library-detail-btn-${entry.id}`}
+                              aria-expanded={isExpanded}
+                              title={isExpanded ? '点击收起使用记录' : '点击向下展开查看哪些新图纸用过这条标准成品'}
+                              onClick={() => void toggleDetail(entry.id)}
+                            >
+                              {isExpanded ? '收起记录 ▴' : '使用记录 ▾'}
+                            </button>
+                            {canWrite && entry.status === 'active' && (
+                              <button
+                                type="button"
+                                className="danger btn-sm"
+                                data-testid={`library-revoke-btn-${entry.id}`}
+                                title="停用后不再用于新图纸自动复用，不影响历史成品"
+                                onClick={() => {
+                                  setRevokeTarget(entry);
+                                  setRevokeReason('');
+                                }}
+                              >
+                                停用
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr className="library-detail-row" data-testid={`library-detail-row-${entry.id}`}>
+                          <td colSpan={8}>
+                            <div className="library-inline-detail" data-testid="library-detail-card">
+                              {detailLoading && !entryDetail ? (
+                                <p className="muted" style={{ margin: 0 }}>正在加载使用记录…</p>
+                              ) : entryDetail ? (
+                                <>
+                                  <div className="library-inline-detail-head">
+                                    <div className="library-modal-meta">
+                                      <strong>标准成品 #{entryDetail.id} 的使用记录</strong>
+                                      <span>来源任务 #{entryDetail.source_task_id}</span>
+                                      <span
+                                        className="muted"
+                                        title={`管线签名：${entryDetail.pipeline_signature} · 原图 SHA-256：${entryDetail.drawing_sha256}`}
+                                      >
+                                        图纸编号 <code className="mono">{entryDetail.drawing_sha256.slice(0, 12)}…</code>
+                                      </span>
+                                    </div>
+                                    <div className="library-row-actions">
+                                      {onOpenTask && (
+                                        <button
+                                          type="button"
+                                          className="secondary btn-sm"
+                                          onClick={() => onOpenTask(entryDetail.source_task_id)}
+                                        >
+                                          查看来源任务
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        className="secondary btn-sm"
+                                        onClick={() => void toggleDetail(entry.id)}
+                                      >
+                                        收起
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {entryDetail.referencing_tasks.length === 0 ? (
+                                    <p className="muted" style={{ margin: '8px 0 0' }}>
+                                      尚无其他图纸复用或参考过这条标准成品。
+                                    </p>
+                                  ) : (
+                                    <div className="table-scroll" style={{ marginTop: 10 }}>
+                                      <table className="val-table">
+                                        <thead>
+                                          <tr>
+                                            <th>任务编号</th>
+                                            <th>复用方式</th>
+                                            <th>料号</th>
+                                            <th>文件名</th>
+                                            <th>状态</th>
+                                            <th>操作</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {entryDetail.referencing_tasks.map((rt) => (
+                                            <tr key={rt.task_id}>
+                                              <td className="mono">#{rt.task_id}</td>
+                                              <td>
+                                                <span className={`library-reuse-pill is-${rt.library_mode}`}>
+                                                  {REUSE_MODE_TEXT[rt.library_mode] || rt.library_mode.toUpperCase()}
+                                                </span>
+                                              </td>
+                                              <td className="mono">{rt.part_number || '—'}</td>
+                                              <td>{rt.filename || '—'}</td>
+                                              <td>{rt.state}</td>
+                                              <td>
+                                                {onOpenTask && (
+                                                  <button
+                                                    type="button"
+                                                    className="secondary btn-sm"
+                                                    onClick={() => onOpenTask(rt.task_id)}
+                                                  >
+                                                    查看任务
+                                                  </button>
+                                                )}
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <p className="muted" style={{ margin: 0 }}>未能加载使用记录，请重试。</p>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </section>
-
-      {(detail || detailLoading) && (
-        <section className="card" data-testid="library-detail-card">
-          <div className="section-title">
-            <div>
-              <h2>{detail ? `条目 #${detail.id} · ${detail.part_number} 的引用记录` : '正在加载引用记录…'}</h2>
-            </div>
-            <button type="button" className="secondary btn-sm" onClick={() => setDetail(null)}>
-              关闭
-            </button>
-          </div>
-          {detail && (
-            <>
-              <div className="library-modal-meta" style={{ marginBottom: 12 }}>
-                <span>源任务 #{detail.source_task_id}</span>
-                <span>签名 <code className="mono">{detail.pipeline_signature}</code></span>
-                <span>原图 SHA <code className="mono">{detail.drawing_sha256.slice(0, 12)}…</code></span>
-                {onOpenTask && (
-                  <button
-                    type="button"
-                    className="secondary btn-sm"
-                    onClick={() => onOpenTask(detail.source_task_id)}
-                  >
-                    打开源任务
-                  </button>
-                )}
-              </div>
-              {detail.referencing_tasks.length === 0 ? (
-                <p className="muted">尚无其他任务引用过此条目。</p>
-              ) : (
-                <div className="table-scroll">
-                  <table className="val-table">
-                    <thead>
-                      <tr>
-                        <th>任务 ID</th>
-                        <th>复用档位</th>
-                        <th>料号</th>
-                        <th>文件名</th>
-                        <th>状态</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {detail.referencing_tasks.map((rt) => (
-                        <tr key={rt.task_id}>
-                          <td className="mono">#{rt.task_id}</td>
-                          <td>
-                            <span className={`library-reuse-pill is-${rt.library_mode}`}>
-                              {rt.library_mode.toUpperCase()}
-                            </span>
-                          </td>
-                          <td className="mono">{rt.part_number || '—'}</td>
-                          <td>{rt.filename || '—'}</td>
-                          <td>{rt.state}</td>
-                          <td>
-                            {onOpenTask && (
-                              <button
-                                type="button"
-                                className="secondary btn-sm"
-                                onClick={() => onOpenTask(rt.task_id)}
-                              >
-                                查看任务
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </>
-          )}
-        </section>
-      )}
 
       {revokeTarget && canWrite && (
         <div
@@ -738,18 +805,18 @@ export function LibraryPanel({
           }}
         >
           <div className="confirm-dialog" data-testid="revoke-library-modal" role="dialog" aria-modal="true">
-            <h3>撤回正式库条目 #{revokeTarget.id}</h3>
+            <h3>停用标准成品 #{revokeTarget.id}</h3>
             <p className="muted">
-              料号 <code className="mono">{revokeTarget.part_number}</code> 撤回后，新任务不再命中该条目；历史已交付任务不受影响。
+              料号 <code className="mono">{revokeTarget.part_number}</code> 停用后，新上传的图纸将不再自动复用或参考它；历史已生成的 3D 成品不受影响。
             </p>
             <form onSubmit={(e) => void confirmRevoke(e)} className="library-form">
               <label>
-                撤回原因（必填）
+                停用原因（必填）
                 <textarea
                   rows={3}
                   required
                   data-testid="revoke-reason-input"
-                  placeholder="请填写撤回原因"
+                  placeholder="请填写停用原因（例如：发现尺寸误差、已出新改版图纸等）"
                   value={revokeReason}
                   disabled={revokeBusy}
                   onChange={(e) => setRevokeReason(e.target.value)}
@@ -760,7 +827,7 @@ export function LibraryPanel({
                   取消
                 </button>
                 <button type="submit" className="danger" data-testid="confirm-revoke-btn" disabled={revokeBusy || !revokeReason.trim()}>
-                  {revokeBusy ? '正在撤回…' : '确认撤回'}
+                  {revokeBusy ? '正在停用…' : '确认停用'}
                 </button>
               </div>
             </form>

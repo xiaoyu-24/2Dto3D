@@ -1,3 +1,5 @@
+import type { ItemReview, ItemReviewSummary } from './reviewLinkage';
+
 export class ApiError extends Error {
   constructor(message: string, public status: number) { super(message); }
 }
@@ -24,6 +26,17 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
 
 export function getConcurrency(): Promise<ConcurrencySettings> {
   return api<ConcurrencySettings>('/admin/settings/concurrency');
+}
+
+export function changeItemReview(
+  versionId: number, itemId: string, token: string, current: ItemReview | undefined,
+  decision: ItemReview['decision'] | null, note?: string | null,
+) {
+  const params = new URLSearchParams({ revision_token: token, expected_reviewed_at: current?.reviewed_at ?? '' });
+  return api<{ review: ItemReview | null; item_review_summary: ItemReviewSummary }>(
+    `/versions/${versionId}/item-reviews/${encodeURIComponent(itemId)}?${params}`,
+    decision ? { method: 'PUT', body: JSON.stringify({ decision, note }) } : { method: 'DELETE' },
+  );
 }
 
 export function saveConcurrency(maxConcurrentTasks: number): Promise<ConcurrencySettings> {
@@ -77,6 +90,7 @@ export type LibraryApprovalPreview = {
   suggested_drawing_version: string | null;
   suggested_series_key: string | null;
   manual_required_count: number;
+  item_review_summary?: ItemReviewSummary;
   unconfirmed_conflict_count: number;
   is_holdout: boolean;
   can_approve: boolean;

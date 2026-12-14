@@ -303,10 +303,13 @@ function Workspace({
   const [detail, setDetail] = useState<Task | null>(null);
   const [focusConfirmTaskId, setFocusConfirmTaskId] = useState<number | null>(null);
   const [previewVersion, setPreviewVersion] = useState<Version | null>(null);
+  const [previewList, setPreviewList] = useState<Version[]>([]);
   const [previewOptions, setPreviewOptions] = useState<PreviewOpenOptions | undefined>(undefined);
+  const [versionsRefreshKey, setVersionsRefreshKey] = useState(0);
 
-  function openPreview(version: Version, options?: PreviewOpenOptions) {
+  function openPreview(version: Version, options?: PreviewOpenOptions, list?: Version[]) {
     setPreviewOptions(options);
+    setPreviewList(list && list.length > 0 ? list : [version]);
     setPreviewVersion(version);
   }
   const [versionCache, setVersionCache] = useState<Record<number, Version>>({});
@@ -1089,7 +1092,7 @@ function Workspace({
     workbench: '任务与批次',
     upload: '上传转化',
     versions: '3D 成品库',
-    library: '正式库',
+    library: '标准库',
     model: '模型供应商',
     access: '用户与权限',
     system: '系统配置',
@@ -1180,16 +1183,16 @@ function Workspace({
             type="button"
             className={`nav-button ${activeTab === 'library' ? 'active' : ''}`}
             data-testid="nav-library"
-            data-tooltip="正式库"
-            title={railExpanded ? undefined : '正式库'}
-            aria-label="正式库"
+            data-tooltip="标准库"
+            title={railExpanded ? undefined : '标准库'}
+            aria-label="标准库"
             onClick={() => setActiveTab('library')}
           >
             <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M3 2.5h10a1 1 0 011 1v9a1 1 0 01-1 1H3a1 1 0 01-1-1v-9a1 1 0 011-1z" stroke="currentColor" strokeWidth="1.4" />
               <path d="M5.5 8l1.7 1.7L10.8 6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
-            <span className="nav-label">正式库</span>
+            <span className="nav-label">标准库</span>
           </button>
           {isAdmin && (
             <button
@@ -1388,7 +1391,7 @@ function Workspace({
                 setMobileNavOpen(false);
               }}
             >
-              正式库
+              标准库
             </button>
             {isAdmin && (
               <button
@@ -1475,7 +1478,13 @@ function Workspace({
               isAdmin={isAdmin}
               currentUserId={user.id}
               viewScope={viewScope}
-              onPreview={(v) => openPreview(v)}
+              refreshKey={versionsRefreshKey}
+              onReview={(v, list) => openPreview(v, { initialCompareOpen: true, initialChecksOpen: true }, list)}
+              onPreview={(v, list) => openPreview(v, undefined, list)}
+              onOpenTask={(tid) => {
+                setActiveTab('workbench');
+                openTask(tid);
+              }}
               onDeleted={() => {
                 void refreshBatchesAndDetails(progressScope, includeEval);
               }}
@@ -1675,13 +1684,32 @@ function Workspace({
 
       {previewVersion && (
         <PreviewModal
+          key={`${previewVersion.id}-${previewVersion.version}-${previewVersion.geometry_revision}`}
           version={previewVersion}
           canWrite={canWrite}
+          isAdmin={isAdmin}
+          profiles={isAdmin ? profiles : []}
+          defaultReviewer={modelCfg?.default_reviewer ?? null}
+          defaultModelFamily={modelCfg?.model_family ?? null}
+          versionList={previewList}
+          onSelectVersion={(nextVer) => setPreviewVersion(nextVer)}
+          onOpenTaskDetail={(tid) => {
+            setPreviewVersion(null);
+            setPreviewList([]);
+            setPreviewOptions(undefined);
+            setActiveTab('workbench');
+            openTask(tid);
+          }}
+          onVersionMutated={() => {
+            setVersionsRefreshKey((k) => k + 1);
+            void refreshBatchesAndDetails(progressScope, includeEval);
+          }}
           initialCompareOpen={previewOptions?.initialCompareOpen}
           initialChecksOpen={previewOptions?.initialChecksOpen}
           initialFocusItemId={previewOptions?.initialFocusItemId}
           onClose={() => {
             setPreviewVersion(null);
+            setPreviewList([]);
             setPreviewOptions(undefined);
           }}
         />
