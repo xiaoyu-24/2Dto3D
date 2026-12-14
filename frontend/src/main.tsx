@@ -1,6 +1,7 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError } from './api';
+import { isSupportedDrawing } from './attachments';
 import { AccessControlPanel } from './AccessControlPanel';
 import { LibraryPanel } from './LibraryPanel';
 import { ModelConfigPanel, type ModelConfigState, type ModelProfile } from './ModelConfigPanel';
@@ -9,7 +10,6 @@ import { ChangePasswordModal, ForcePasswordChangeModal, type AuthUser } from './
 import { PreviewModal } from './PreviewModal';
 import type { PreviewOpenOptions } from './reviewLinkage';
 import {
-  fileExt,
   isImageFile,
   MAX_ATTACHMENTS,
   MAX_FILE_BYTES,
@@ -42,8 +42,6 @@ const ROLE_TEXT: Record<string, string> = {
   reader: '只读查看员',
 };
 
-const ALLOWED_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
-const ALLOWED_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 const ACTIVE_BATCH_POLL_LIMIT = 8;
 
 const SHA256_K = new Uint32Array([
@@ -142,11 +140,6 @@ async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
     return Array.from(new Uint8Array(hash), (n) => n.toString(16).padStart(2, '0')).join('');
   }
   return sha256HexFallback(buffer);
-}
-
-function isSupportedDrawing(file: File): boolean {
-  const ext = fileExt(file.name);
-  return ALLOWED_EXTS.has(ext) || ALLOWED_MIMES.has(file.type);
 }
 
 function fileMatchesFilter(file: TaskFile, filter: StatusBucket): boolean {

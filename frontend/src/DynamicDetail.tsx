@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { MAX_ATTACHMENTS, uploadTaskAttachments, useAttachmentPaste } from './attachments';
 import { api, type ExternalResearchEvidenceItem, type ExternalResearchSummary, type LibraryEntry } from './api';
 import { DrawingViewer, type DrawingHighlight, type DrawingImageItem } from './DrawingViewer';
 import { ApproveLibraryModal, LibraryReuseBadge, type LibraryRefsSnapshot } from './LibraryPanel';
@@ -173,12 +174,8 @@ type DynamicDetailData = {
 
 type DetailTab = 'images' | 'validation' | 'steps' | 'code';
 
-const MAX_DETAIL_ATTACHMENTS = 5;
-const MAX_DETAIL_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 const MAX_DETAIL_NOTES_LEN = 4000;
 const MAX_DETAIL_ATT_NOTE_LEN = 200;
-const ALLOWED_ATT_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
-const ALLOWED_ATT_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
 
 function formatBytesCompact(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return '';
@@ -186,12 +183,6 @@ function formatBytesCompact(bytes: number | null | undefined): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
-}
-
-function isSupportedAttachmentFile(file: File): boolean {
-  const idx = file.name.lastIndexOf('.');
-  const ext = idx >= 0 ? file.name.slice(idx + 1).toLowerCase() : '';
-  return ALLOWED_ATT_EXTS.has(ext) || ALLOWED_ATT_MIMES.has(file.type);
 }
 
 const stepLabels: Record<string, string> = {
@@ -546,37 +537,22 @@ export function DynamicDetail({
     }
   }
 
-  async function handleUploadAttachment(file: File | null) {
-    if (!file || suppBusy || !data || data.stage_state === 'running') return;
+  const attachmentInputRef = useAttachmentPaste(canWrite && !rerunOpen ? handleUploadAttachments : null);
+
+  async function handleUploadAttachments(files: File[]) {
+    if (!files.length || !canWrite || suppBusy || !data || data.stage_state === 'running') return;
     setSuppError('');
     setNotice('');
-    const currentCount = data.attachments?.length ?? 0;
-    if (currentCount >= MAX_DETAIL_ATTACHMENTS) {
-      setSuppError(`单份图纸最多上传 ${MAX_DETAIL_ATTACHMENTS} 个补充附件`);
-      return;
-    }
-    if (!isSupportedAttachmentFile(file)) {
-      setSuppError(`不支持的附件格式：${file.name}（仅支持 PDF / PNG / JPG / WEBP）`);
-      return;
-    }
-    if (file.size > MAX_DETAIL_ATTACHMENT_BYTES) {
-      setSuppError(`单个补充附件不能超过 32 MiB：${file.name}`);
-      return;
-    }
     setSuppBusy(true);
     try {
-      const fd = new FormData();
-      fd.append('file', file);
-      if (attNewNote.trim()) fd.append('note', attNewNote.trim());
-      await api(`/tasks/${taskId}/attachments`, {
-        method: 'POST',
-        body: fd,
-      });
+      const { uploaded, error } = await uploadTaskAttachments(taskId, files, data.attachments?.length ?? 0, attNewNote);
+      setSuppError(error);
+      if (!uploaded) return;
       setAttNewNote('');
       setNotice('补充附件已保存，将在下次运行生效。');
       setData(await api<DynamicDetailData>(`/tasks/${taskId}/dynamic`));
     } catch (err) {
-      setSuppError((err as Error).message);
+      setSuppError((prev) => [prev, (err as Error).message].filter(Boolean).join('；'));
     } finally {
       setSuppBusy(false);
     }
@@ -1183,7 +1159,7 @@ export function DynamicDetail({
           <div className="supplements-card-title-row">
             <strong>补充资料</strong>
             <span className="muted num">
-              附件 {data.attachments?.length ?? 0}/{MAX_DETAIL_ATTACHMENTS}
+              附件 {data.attachments?.length ?? 0}/{MAX_ATTACHMENTS}
             </span>
           </div>
           {canWrite && (
@@ -1333,7 +1309,7 @@ export function DynamicDetail({
               })}
             </ul>
           ) : (
-            <p className="supplements-notes-text muted">暂无补充附件</p>
+            <p className="supplements-notes-text muted">暂无补充附件，可点击添加或直接按 Ctrl+V 粘贴截图</p>
           )}
 
           {canWrite && (
@@ -1349,33 +1325,36 @@ export function DynamicDetail({
                 disabled={
                   data.stage_state === 'running' ||
                   suppBusy ||
-                  (data.attachments?.length ?? 0) >= MAX_DETAIL_ATTACHMENTS
+                  (data.attachments?.length ?? 0) >= MAX_ATTACHMENTS
                 }
               />
               <label
                 className={`secondary btn-sm supplements-add-att-btn ${
                   data.stage_state === 'running' ||
                   suppBusy ||
-                  (data.attachments?.length ?? 0) >= MAX_DETAIL_ATTACHMENTS
+                  (data.attachments?.length ?? 0) >= MAX_ATTACHMENTS
                     ? 'is-disabled'
                     : ''
                 }`}
+                title="支持选择多份文件，或在页面内直接按 Ctrl+V 粘贴截图"
               >
                 <span>添加附件</span>
                 <input
                   className="sr-only"
                   type="file"
+                  ref={attachmentInputRef}
                   data-testid="detail-att-file-input"
                   accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                  multiple
                   disabled={
                     data.stage_state === 'running' ||
                     suppBusy ||
-                    (data.attachments?.length ?? 0) >= MAX_DETAIL_ATTACHMENTS
+                    (data.attachments?.length ?? 0) >= MAX_ATTACHMENTS
                   }
                   onChange={(e) => {
-                    const picked = e.target.files?.[0] ?? null;
+                    const picked = Array.from(e.target.files ?? []);
                     e.target.value = '';
-                    void handleUploadAttachment(picked);
+                    void handleUploadAttachments(picked);
                   }}
                 />
               </label>

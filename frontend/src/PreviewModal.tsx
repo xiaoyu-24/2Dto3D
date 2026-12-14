@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MAX_ATTACHMENTS, uploadTaskAttachments, useAttachmentPaste } from './attachments';
 import {
   api,
   ApiError,
@@ -51,18 +52,8 @@ type PreviewAttachmentMeta = {
   created_at: string | null;
 };
 
-const MAX_REVIEW_ATTACHMENTS = 5;
-const MAX_REVIEW_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 const MAX_REVIEW_NOTES_LEN = 4000;
 const MAX_REVIEW_ATT_NOTE_LEN = 200;
-const ALLOWED_REVIEW_ATT_EXTS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp']);
-const ALLOWED_REVIEW_ATT_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
-
-function isSupportedReviewAttachment(file: File): boolean {
-  const idx = file.name.lastIndexOf('.');
-  const ext = idx >= 0 ? file.name.slice(idx + 1).toLowerCase() : '';
-  return ALLOWED_REVIEW_ATT_EXTS.has(ext) || ALLOWED_REVIEW_ATT_MIMES.has(file.type);
-}
 
 function formatAttSize(bytes?: number | null): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes))) return '';
@@ -853,35 +844,24 @@ export function PreviewModal({
     }
   }
 
-  async function handleUploadReviewAttachment(file: File | null) {
-    if (!file || !taskId || reviseBusy || isTaskRunning) return;
+  const attachmentInputRef = useAttachmentPaste(reviseOpen && canWrite ? handleUploadReviewAttachments : null);
+
+  async function handleUploadReviewAttachments(files: File[]) {
+    if (!files.length || !canWrite || !taskId || reviseBusy || isTaskRunning) return;
     setReviseError('');
     setReviseNotice('');
-    const currentCount = drawingData?.attachments?.length ?? 0;
-    if (currentCount >= MAX_REVIEW_ATTACHMENTS) {
-      setReviseError(`单份图纸最多上传 ${MAX_REVIEW_ATTACHMENTS} 个补充附件`);
-      return;
-    }
-    if (!isSupportedReviewAttachment(file)) {
-      setReviseError(`不支持的附件格式：${file.name}（仅支持 PDF / PNG / JPG / WEBP）`);
-      return;
-    }
-    if (file.size > MAX_REVIEW_ATTACHMENT_BYTES) {
-      setReviseError(`单个补充附件不能超过 32 MiB：${file.name}`);
-      return;
-    }
     setReviseBusy(true);
     try {
-      const fd = new FormData();
-      fd.append('file', file);
-      if (attNewNote.trim()) fd.append('note', attNewNote.trim());
-      await api(`/tasks/${taskId}/attachments`, { method: 'POST', body: fd });
+      const currentCount = drawingData?.attachments?.length ?? 0;
+      const { uploaded, error } = await uploadTaskAttachments(taskId, files, currentCount, attNewNote);
+      setReviseError(error);
+      if (!uploaded) return;
       setAttNewNote('');
       setReviseNotice('补充附件已上传，点击「保存修改并立即重跑」后将纳入建模参考。');
       await refreshAttachments();
       onVersionMutated?.();
     } catch (err) {
-      setReviseError((err as Error).message || '上传补充附件失败');
+      setReviseError((prev) => [prev, (err as Error).message].filter(Boolean).join('；'));
     } finally {
       setReviseBusy(false);
     }
@@ -1663,7 +1643,7 @@ export function PreviewModal({
 
                 <div className="preview-revise-section">
                   <div className="preview-revise-label">
-                    补充参考附件（{drawingData?.attachments?.length ?? 0}/{MAX_REVIEW_ATTACHMENTS}）
+                    补充参考附件（{drawingData?.attachments?.length ?? 0}/{MAX_ATTACHMENTS}）
                   </div>
                   {drawingData?.attachments && drawingData.attachments.length > 0 ? (
                     <ul className="preview-revise-att-list" data-testid="preview-revise-att-list">
@@ -1695,7 +1675,7 @@ export function PreviewModal({
                       ))}
                     </ul>
                   ) : (
-                    <p className="preview-revise-empty">暂无补充附件，可上传局部放大图、规格书或实物截图</p>
+                    <p className="preview-revise-empty">暂无补充附件，可点击上传或直接按 Ctrl+V 粘贴截图、局部放大图或规格书</p>
                   )}
                   <div className="preview-revise-att-upload">
                     <input
@@ -1707,33 +1687,36 @@ export function PreviewModal({
                       disabled={
                         reviseBusy ||
                         isTaskRunning ||
-                        (drawingData?.attachments?.length ?? 0) >= MAX_REVIEW_ATTACHMENTS
+                        (drawingData?.attachments?.length ?? 0) >= MAX_ATTACHMENTS
                       }
                     />
                     <label
                       className={`preview-action-btn ${
                         reviseBusy ||
                         isTaskRunning ||
-                        (drawingData?.attachments?.length ?? 0) >= MAX_REVIEW_ATTACHMENTS
+                        (drawingData?.attachments?.length ?? 0) >= MAX_ATTACHMENTS
                           ? 'is-disabled'
                           : ''
                       }`}
+                      title="支持选择多份文件，或在弹窗内直接按 Ctrl+V 粘贴截图"
                     >
                       <span>上传附件</span>
                       <input
                         className="sr-only"
                         type="file"
+                        ref={attachmentInputRef}
                         data-testid="preview-revise-att-input"
                         accept="application/pdf,.pdf,image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+                        multiple
                         disabled={
                           reviseBusy ||
                           isTaskRunning ||
-                          (drawingData?.attachments?.length ?? 0) >= MAX_REVIEW_ATTACHMENTS
+                          (drawingData?.attachments?.length ?? 0) >= MAX_ATTACHMENTS
                         }
                         onChange={(e) => {
-                          const picked = e.target.files?.[0] ?? null;
+                          const picked = Array.from(e.target.files ?? []);
                           e.target.value = '';
-                          void handleUploadReviewAttachment(picked);
+                          void handleUploadReviewAttachments(picked);
                         }}
                       />
                     </label>
