@@ -1315,6 +1315,17 @@ def test_new_measures_prompt_and_schema_positive_negative_examples_and_pcb_guida
         assert orig_field in dim_props
 
 
+def test_reading_prompt_and_schema_exclude_asymmetric_local_subset_from_hole_pitch():
+    from app.agent_runner import READING_SYSTEM_PROMPT, SUBMIT_READING_SPEC_TOOL
+
+    dim_props = SUBMIT_READING_SPEC_TOOL["input_schema"]["properties"]["dimensions"]["items"]["properties"]
+    measure_desc = dim_props["measure"].get("description") or ""
+    assert "错排" in READING_SYSTEM_PROMPT
+    assert "非对称" in READING_SYSTEM_PROMPT and "局部" in READING_SYSTEM_PROMPT
+    assert "错排" in measure_desc and "非对称" in measure_desc
+
+
+
 
 
 
